@@ -1,0 +1,304 @@
+import { test, expect, afterAll } from "bun:test";
+import { mkdtemp, writeFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { CONFIG_TEMPLATE, ConfigError, loadConfig, validateConfig } from "../src/config";
+
+const dir = await mkdtemp(join(tmpdir(), "shepherd-config-test-"));
+afterAll(() => rm(dir, { recursive: true, force: true }));
+
+async function writeConfig(name: string, content: string): Promise<string> {
+  const p = join(dir, name);
+  await writeFile(p, content);
+  return p;
+}
+
+test("loads a minimal valid config and applies defaults", async () => {
+  const p = await writeConfig(
+    "minimal.yaml",
+    `gates:
+  tests:
+    command: "bun test"
+`,
+  );
+  const c = loadConfig(p);
+  expect(c.gates.tests?.command).toBe("bun test");
+  expect(c.sandbox?.mode).toBe("docker");
+  expect(c.sandbox?.network).toBe("none");
+  expect(c.enforcement).toBe("report-only");
+  expect(c.fixLoop.maxIterations).toBe(3);
+  expect(c.permissions).toEqual([]);
+});
+
+test("missing file → ConfigError", () => {
+  expect(() => loadConfig(join(dir, "nope.yaml"))).toThrow(ConfigError);
+});
+
+test("non-mapping YAML → ConfigError", async () => {
+  const p = await writeConfig("scalar.yaml", "just a string");
+  expect(() => loadConfig(p)).toThrow(ConfigError);
+});
+
+test("unknown top-level key → ConfigError (strict: typos must not disable gates)", async () => {
+  const p = await writeConfig(
+    "typo.yaml",
+    `gates:
+  tests:
+    command: "bun test"
+typset:
+  command: "x"
+`,
+  );
+  expect(() => loadConfig(p)).toThrow(ConfigError);
+});
+
+test("unknown gate sub-key → ConfigError", () => {
+  expect(() => validateConfig({ gates: { tests: { command: "x", commmand: "y" } } })).toThrow(ConfigError);
+});
+
+test("gate section without command → ConfigError", async () => {
+  const p = await writeConfig("nocommand.yaml", "gates:\n  tests: {}\n");
+  expect(() => loadConfig(p)).toThrow(ConfigError);
+});
+
+test("empty image string treated as unset", async () => {
+  const p = await writeConfig("emptyimage.yaml", "sandbox:\n  mode: docker\n  image: \"\"\n");
+  const c = loadConfig(p);
+  expect(c.sandbox?.image).toBeUndefined();
+});
+
+test("invalid sandbox mode → ConfigError", async () => {
+  const p = await writeConfig("badmode.yaml", "sandbox:\n  mode: podman\n");
+  expect(() => loadConfig(p)).toThrow(ConfigError);
+});
+
+test("permissions validated, ordered preserved", async () => {
+  const p = await writeConfig(
+    "perms.yaml",
+    `permissions:
+  - action: "edit"
+    effect: "allow"
+  - action: "bash"
+    resource: "rm -rf *"
+    effect: "deny"
+`,
+  );
+  const c = loadConfig(p);
+  expect(c.permissions).toHaveLength(2);
+  expect(c.permissions[0]?.action).toBe("edit");
+  expect(c.permissions[1]?.resource).toBe("rm -rf *");
+});
+
+test("invalid permission effect → ConfigError", async () => {
+  const p = await writeConfig("badperm.yaml", "permissions:\n  - action: \"x\"\n    effect: \"maybe\"\n");
+  expect(() => loadConfig(p)).toThrow(ConfigError);
+});
+
+test("fixLoop overrides merge with defaults", async () => {
+  const p = await writeConfig("fixloop.yaml", "fixLoop:\n  maxIterations: 5\n");
+  const c = loadConfig(p);
+  expect(c.fixLoop.maxIterations).toBe(5);
+  expect(c.fixLoop.loopWindow).toBe(10); // default preserved
+});
+
+test("coverage + aiReview shapes validated", async () => {
+  const p = await writeConfig(
+    "m3.yaml",
+    `gates:
+  coverage:
+    enabled: true
+    command: "bun test --coverage"
+    timeoutMs: 600000
+    minOverall: 80
+    minDiff: 90
+  aiReview:
+    enabled: true
+    criteria:
+      - "correctness"
+`,
+  );
+  const c = loadConfig(p);
+  expect(c.gates.coverage?.command).toBe("bun test --coverage");
+  expect(c.gates.coverage?.minOverall).toBe(80);
+  expect(c.gates.coverage?.minDiff).toBe(90);
+  expect(c.gates.coverage?.timeoutMs).toBe(600000);
+  expect(c.gates.aiReview?.criteria).toEqual(["correctness"]);
+});
+
+test("coverage.enabled must be boolean", async () => {
+  const p = await writeConfig("badcov.yaml", "gates:\n  coverage:\n    enabled: \"yes\"\n");
+  expect(() => loadConfig(p)).toThrow(ConfigError);
+});
+
+test("coverage enabled without command → ConfigError (strict: a gate that verifies nothing)", () => {
+  expect(() =>
+    validateConfig({ gates: { coverage: { enabled: true, minOverall: 80 } } }),
+  ).toThrow(/command: required when coverage is enabled/);
+  // Disabled coverage needs no command (it is skipped, not run).
+  const off = validateConfig({ gates: { coverage: { enabled: false } } });
+  expect(off.gates.coverage?.command).toBeUndefined();
+});
+
+test("coverage thresholds are 0–100 percentages", () => {
+  const base = { enabled: true, command: "x" };
+  expect(validateConfig({ gates: { coverage: { ...base, minOverall: 0 } } }).gates.coverage?.minOverall).toBe(0);
+  expect(validateConfig({ gates: { coverage: { ...base, minDiff: 100 } } }).gates.coverage?.minDiff).toBe(100);
+  expect(() => validateConfig({ gates: { coverage: { ...base, minOverall: 101 } } })).toThrow(
+    /between 0 and 100/,
+  );
+  expect(() => validateConfig({ gates: { coverage: { ...base, minDiff: -1 } } })).toThrow(
+    /between 0 and 100/,
+  );
+  expect(() => validateConfig({ gates: { coverage: { ...base, minOverall: "80" } } })).toThrow(ConfigError);
+});
+
+test("unknown coverage/aiReview keys → ConfigError", () => {
+  expect(() => validateConfig({ gates: { coverage: { enabled: true, command: "x", minCover: 80 } } })).toThrow(
+    ConfigError,
+  );
+  expect(() => validateConfig({ gates: { aiReview: { enabled: true, prompt: "x" } } })).toThrow(ConfigError);
+});
+
+test("security allowlist parsed", async () => {
+  const p = await writeConfig(
+    "sec.yaml",
+    `gates:
+  security:
+    enabled: true
+    allowlist:
+      - "tests/fixtures/**"
+`,
+  );
+  const c = loadConfig(p);
+  expect(c.gates.security?.allowlist).toEqual(["tests/fixtures/**"]);
+});
+
+// ── M2: enforcement, fix loop, policy rails, providers ──────────────────
+
+test("enforcement accepts only report-only or enforce", async () => {
+  const bad = await writeConfig("enf-bad.yaml", "enforcement: bogus\n");
+  expect(() => loadConfig(bad)).toThrow(ConfigError);
+  const ok = await writeConfig("enf-ok.yaml", "enforcement: enforce\n");
+  expect(loadConfig(ok).enforcement).toBe("enforce");
+  expect(validateConfig({}).enforcement).toBe("report-only");
+});
+
+test("fixLoop.enabled is boolean-only and defaults true", () => {
+  expect(validateConfig({}).fixLoop.enabled).toBe(true);
+  expect(validateConfig({ fixLoop: { enabled: false } }).fixLoop.enabled).toBe(false);
+  expect(() => validateConfig({ fixLoop: { enabled: "yes" } })).toThrow(ConfigError);
+});
+
+test("blanket shell allow rules are rejected; resource prefixes are not", () => {
+  expect(() => validateConfig({ permissions: [{ action: "run_command", effect: "allow" }] })).toThrow(ConfigError);
+  expect(() => validateConfig({ permissions: [{ action: "*", effect: "allow" }] })).toThrow(ConfigError);
+  const scoped = validateConfig({
+    permissions: [{ action: "run_command", resource: "cargo test", effect: "allow" }],
+  });
+  expect(scoped.permissions[0]?.resource).toBe("cargo test");
+});
+
+test("allow rules may not reference banned interpreters; deny rules may", () => {
+  expect(() =>
+    validateConfig({ permissions: [{ action: "run_command", resource: "bash -c", effect: "allow" }] }),
+  ).toThrow(/banned interpreter/);
+  expect(() => validateConfig({ permissions: [{ action: "*", resource: "node", effect: "allow" }] })).toThrow(
+    /banned interpreter/,
+  );
+  // Deny rules referencing interpreters are valid hardening, not a bypass.
+  const hardened = validateConfig({ permissions: [{ action: "run_command", resource: "node", effect: "deny" }] });
+  expect(hardened.permissions[0]?.effect).toBe("deny");
+});
+
+test("defaultProvider must reference a configured provider", async () => {
+  const dangling = await writeConfig("dp-dangling.yaml", "defaultProvider: anthropic\nproviders: {}\n");
+  expect(() => loadConfig(dangling)).toThrow(/not present in providers/);
+  const ok = await writeConfig(
+    "dp-ok.yaml",
+    `providers:
+  anthropic:
+    apiKeyEnv: MY_KEY
+defaultProvider: anthropic
+`,
+  );
+  expect(loadConfig(ok).defaultProvider).toBe("anthropic");
+  expect(loadConfig(ok).providers.anthropic?.apiKeyEnv).toBe("MY_KEY");
+  expect(validateConfig({}).defaultProvider).toBeUndefined();
+});
+
+test("CONFIG_TEMPLATE validates and carries the M2 defaults", () => {
+  const raw = Bun.YAML.parse(CONFIG_TEMPLATE) as Record<string, unknown>;
+  const c = validateConfig(raw);
+  expect(c.defaultProvider).toBe("anthropic");
+  expect(c.defaultModel).toBe("claude-opus-5-5");
+  expect(c.fixLoop.enabled).toBe(true);
+  expect(c.providers.anthropic?.apiKeyEnv).toBe("ANTHROPIC_API_KEY");
+});
+
+test(".shepherd.example.yaml loads as a valid enforce-ready config", () => {
+  const c = loadConfig(join(import.meta.dir, "..", ".shepherd.example.yaml"));
+  expect(c.defaultProvider).toBe("anthropic");
+  expect(c.defaultModel).toBe("claude-opus-5-5");
+  expect(c.enforcement).toBe("report-only");
+  expect(c.fixLoop.maxIterations).toBe(3);
+});
+
+test("dogfood .shepherd.yaml loads with no providers (fix loop inactive)", () => {
+  const c = loadConfig(join(import.meta.dir, "..", ".shepherd.yaml"));
+  expect(c.providers).toEqual({});
+  expect(c.enforcement).toBe("report-only");
+});
+
+// ── M4: hooks, approvers, advanced-tests gate ───────────────────────────
+
+test("hooks validated: preGate/postGate entries with command + optional timeoutMs", async () => {
+  const p = await writeConfig(
+    "hooks.yaml",
+    `hooks:
+  preGate:
+    - command: "bun run checks:policy"
+      timeoutMs: 5000
+  postGate:
+    - command: "bun run checks:annotate"
+`,
+  );
+  const c = loadConfig(p);
+  expect(c.hooks?.preGate).toEqual([{ command: "bun run checks:policy", timeoutMs: 5000 }]);
+  expect(c.hooks?.postGate).toEqual([{ command: "bun run checks:annotate" }]);
+  expect(validateConfig({}).hooks).toBeUndefined();
+});
+
+test("bare hooks key (YAML null) → ConfigError, consistent with sandbox/providers", async () => {
+  const p = await writeConfig("hooks-null.yaml", "gates:\n  tests:\n    command: \"x\"\nhooks:\n");
+  expect(() => loadConfig(p)).toThrow(/hooks.*expected a mapping/);
+});
+
+test("unknown hooks key → ConfigError (strict: typos must not disable policy checks)", () => {
+  expect(() => validateConfig({ hooks: { preGate: [{ command: "x" }], prepost: [] } })).toThrow(ConfigError);
+});
+
+test("hook entry requires command; unknown entry keys rejected", () => {
+  expect(() => validateConfig({ hooks: { preGate: [{ timeoutMs: 100 }] } })).toThrow(ConfigError);
+  expect(() => validateConfig({ hooks: { preGate: [{ command: "x", timeout: 5 }] } })).toThrow(ConfigError);
+});
+
+test("hooks.preGate must be an array", () => {
+  expect(() => validateConfig({ hooks: { preGate: "exit 2" } })).toThrow(/expected an array/);
+});
+
+test("approvers parsed as a string array, defaulting to empty", async () => {
+  const p = await writeConfig("approvers.yaml", "approvers:\n  - alice\n  - bob\n");
+  expect(loadConfig(p).approvers).toEqual(["alice", "bob"]);
+  expect(validateConfig({}).approvers).toEqual([]);
+  const bad = await writeConfig("approvers-bad.yaml", "approvers:\n  - 42\n");
+  expect(() => loadConfig(bad)).toThrow(ConfigError);
+});
+
+test("advanced gate validated as a command stage", async () => {
+  const p = await writeConfig("advanced.yaml", "gates:\n  advanced:\n    command: \"bun run test:fuzz\"\n");
+  const c = loadConfig(p);
+  expect(c.gates.advanced?.command).toBe("bun run test:fuzz");
+  // Same strictness as tests/lint/typecheck: command required, unknown sub-keys rejected.
+  expect(() => validateConfig({ gates: { advanced: { command: "x", fuzzers: 2 } } })).toThrow(ConfigError);
+  expect(() => validateConfig({ gates: { advanced: {} } })).toThrow(ConfigError);
+});

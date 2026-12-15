@@ -1,0 +1,86 @@
+/**
+ * Fix-loop guards (Crush StopWhen-style): repeated-tool-call windows, token
+ * budget, wall-clock timeout. A stuck agent must stop the loop — not burn the
+ * CI budget forever.
+ */
+
+import type { FixLoopConfig } from "../types";
+
+export interface GuardCheck {
+  ok: boolean;
+  reason?: string;
+}
+
+export class LoopGuards {
+  private readonly config: Pick<FixLoopConfig, "loopWindow" | "loopMaxRepeats" | "tokenBudget" | "wallClockTimeoutMs">;
+  private readonly startedAt: number;
+  private readonly fingerprints: string[] = [];
+  private tokensUsed = 0;
+
+  constructor(config: FixLoopConfig, startedAt: number = Date.now()) {
+    this.config = config;
+    this.startedAt = startedAt;
+  }
+
+  tokensSoFar(): number {
+    return this.tokensUsed;
+  }
+
+  /**
+   * Track a tool-call fingerprint (tool name + JSON of the input). Stop when
+   * the same call repeats `loopMaxRepeats` times within the last `loopWindow`
+   * calls — the agent is circling.
+   */
+  noteToolCall(fingerprint: string): GuardCheck {
+    this.fingerprints.push(fingerprint);
+    if (this.fingerprints.length > this.config.loopWindow) {
+      this.fingerprints.splice(0, this.fingerprints.length - this.config.loopWindow);
+    }
+    let count = 0;
+    for (const fp of this.fingerprints) {
+      if (fp === fingerprint) count++;
+    }
+    if (count >= this.config.loopMaxRepeats) {
+      return {
+        ok: false,
+        reason: `tool call repeated ${count} times within the last ${this.config.loopWindow} calls — stopping fix loop (agent is stuck)`,
+      };
+    }
+    return { ok: true };
+  }
+
+  /**
+   * Track usage. The budget counts input + cache-creation + output tokens;
+   * cache_read tokens are discounted re-reads and are EXCLUDED, so the budget
+   * reflects new work rather than prompt-cache churn.
+   */
+  noteUsage(usage: { input_tokens: number; output_tokens: number; cache_creation_input_tokens?: number | null }): GuardCheck {
+    const added = usage.input_tokens + usage.output_tokens + (usage.cache_creation_input_tokens ?? 0);
+    this.tokensUsed += added;
+    const budget = this.config.tokenBudget;
+    if (budget !== undefined && this.tokensUsed > budget) {
+      return { ok: false, reason: `token budget exceeded (${this.tokensUsed} > ${budget}) — stopping fix loop` };
+    }
+    return { ok: true };
+  }
+
+  /** Wall-clock timeout measured from loop construction. */
+  checkWallClock(): GuardCheck {
+    const limit = this.config.wallClockTimeoutMs;
+    if (limit !== undefined && Date.now() - this.startedAt > limit) {
+      return { ok: false, reason: `wall-clock timeout (${limit}ms) — stopping fix loop` };
+    }
+    return { ok: true };
+  }
+}
+
+/** Stable fingerprint for repeated-call detection: tool name + JSON of the input. */
+export function toolCallFingerprint(name: string, input: unknown): string {
+  let serialized: string | undefined;
+  try {
+    serialized = JSON.stringify(input);
+  } catch {
+    serialized = undefined;
+  }
+  return `${name}:${serialized ?? String(input)}`;
+}

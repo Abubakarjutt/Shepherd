@@ -1,0 +1,93 @@
+import { test, expect, afterAll } from "bun:test";
+import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { securityStage } from "../src/gates/stages/security";
+
+const dir = await mkdtemp(join(tmpdir(), "shepherd-security-test-"));
+afterAll(() => rm(dir, { recursive: true, force: true }));
+
+// Fake secrets are assembled at runtime so this test source itself never
+// trips Shepherd's own security gate when the repo dogfoods it.
+const awsKey = "AKIA" + "BCDEFGHIJKLMNOPQ"; // prefix + 16 uppercase alnum
+const ghToken = "ghp_" + "A".repeat(36);
+const stripeKey = "sk_live_" + "B".repeat(24);
+const privKeyHeader = "-----BEGIN" + " PRIVATE KEY-----";
+const jwtLike = "eyJ" + "abc12345." + "def12345." + "ghi12345";
+
+interface Finding {
+  file: string;
+  line: number;
+  pattern: string;
+}
+
+function findingsOf(ev: Awaited<ReturnType<typeof securityStage>>): Finding[] {
+  return (ev.details?.findings ?? []) as Finding[];
+}
+
+test("detects secrets and reports file:line + pattern name only", async () => {
+  const d = join(dir, "detect");
+  await mkdir(d, { recursive: true });
+  await writeFile(join(d, "leak.ts"), `const key = "${awsKey}";\nconst other = "clean";\n`);
+  const ev = await securityStage({ cwd: d });
+  expect(ev.status).toBe("fail");
+  const findings = findingsOf(ev);
+  expect(findings).toHaveLength(1);
+  expect(findings[0]).toMatchObject({ file: "leak.ts", line: 1, pattern: "aws-access-key-id" });
+  // matched content must never leak into the verdict
+  expect(JSON.stringify(ev)).not.toContain(awsKey);
+});
+
+test("detects multiple pattern classes across one file", async () => {
+  const d = join(dir, "multi");
+  await mkdir(d, { recursive: true });
+  await writeFile(
+    join(d, "a.txt"),
+    [`token: ${ghToken}`, `payment ${stripeKey}`, privKeyHeader, jwtLike].join("\n"),
+  );
+  const ev = await securityStage({ cwd: d });
+  expect(ev.status).toBe("fail");
+  const names = findingsOf(ev).map((f) => f.pattern);
+  expect(names).toContain("github-token");
+  expect(names).toContain("stripe-secret-key");
+  expect(names).toContain("private-key-block");
+  expect(names).toContain("jwt");
+});
+
+test("clean tree passes", async () => {
+  const d = join(dir, "clean");
+  await mkdir(d, { recursive: true });
+  await writeFile(join(d, "app.ts"), "export const x = 1;\n");
+  const ev = await securityStage({ cwd: d });
+  expect(ev.status).toBe("pass");
+  expect(ev.details?.filesScanned).toBe(1);
+});
+
+test("skips node_modules, binaries, and oversized files", async () => {
+  const d = join(dir, "skips");
+  await mkdir(join(d, "node_modules"), { recursive: true });
+  await writeFile(join(d, "node_modules", "leak.ts"), `const k = "${awsKey}";\n`);
+  await writeFile(join(d, "blob.bin"), new Uint8Array([65, 0, 66, awsKey.length]));
+  const ev = await securityStage({ cwd: d });
+  expect(ev.status).toBe("pass");
+  expect(ev.details?.filesScanned).toBe(0);
+});
+
+test("allowlist excludes files", async () => {
+  const d = join(dir, "allow");
+  await mkdir(join(d, "fixtures"), { recursive: true });
+  await writeFile(join(d, "fixtures", "sample.ts"), `const k = "${awsKey}";\n`);
+  const without = await securityStage({ cwd: d });
+  expect(without.status).toBe("fail");
+  const withAllowlist = await securityStage({ cwd: d, allowlist: ["fixtures/**"] });
+  expect(withAllowlist.status).toBe("pass");
+});
+
+test("never scans the research directory (third-party clones)", async () => {
+  const d = join(dir, "research-skip");
+  await mkdir(join(d, "research", "repos", "some-clone"), { recursive: true });
+  await writeFile(join(d, "research", "repos", "some-clone", "leak.ts"), `const k = "${awsKey}";\n`);
+  const ev = await securityStage({ cwd: d });
+  expect(ev.status).toBe("pass");
+  expect(ev.details?.filesScanned).toBe(0);
+});

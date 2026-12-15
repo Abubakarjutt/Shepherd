@@ -1,0 +1,524 @@
+/**
+ * CLI end-to-end tests — spawn `bun src/index.ts gate` against temp repos
+ * (plain dirs and small git fixtures).
+ *
+ * Configs are report-only or provider-less, so the fix loop is doubly
+ * inactive and NO API calls happen (every model-spending run requires
+ * explicit user approval — this suite never spends).
+ */
+
+import { test, expect, afterAll } from "bun:test";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { loadOverrides } from "../src/ci/overrides";
+import { EXIT_CODES, EXIT_CONFIG_ERROR } from "../src/gates/verdict";
+import { latestRunId, listRunIds, readRollout, rolloutPath } from "../src/sessions/rollout";
+import type { GateVerdict, OverrideRecord, SessionEvent } from "../src/types";
+
+const repoRoot = join(import.meta.dir, "..");
+const tempDirs: string[] = [];
+
+function makeRepo(configYaml: string): { dir: string; configPath: string } {
+  const dir = mkdtempSync(join(tmpdir(), "shepherd-cli-"));
+  tempDirs.push(dir);
+  const configPath = join(dir, ".shepherd.yaml");
+  writeFileSync(configPath, configYaml);
+  return { dir, configPath };
+}
+
+afterAll(() => {
+  for (const d of tempDirs) rmSync(d, { recursive: true, force: true });
+});
+
+async function runGate(
+  dir: string,
+  configPath: string,
+  extraArgs: string[] = [],
+  env: Record<string, string | undefined> = { ...process.env },
+): Promise<{ exitCode: number; stdout: string; stderr: string; verdict: GateVerdict }> {
+  const proc = Bun.spawn(
+    ["bun", join(repoRoot, "src/index.ts"), "gate", "--cwd", dir, "--config", configPath, "--sandbox", "local", ...extraArgs],
+    { stdin: "ignore", stdout: "pipe", stderr: "pipe", env },
+  );
+  const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+  const exitCode = await proc.exited;
+  return { exitCode, stdout, stderr, verdict: JSON.parse(stdout) as GateVerdict };
+}
+
+/** Generic CLI runner for non-gate commands (override, audit). */
+async function runCli(
+  args: string[],
+  env: Record<string, string | undefined> = { ...process.env },
+): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+  const proc = Bun.spawn(["bun", join(repoRoot, "src/index.ts"), ...args], {
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+    env,
+  });
+  const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+  const exitCode = await proc.exited;
+  return { exitCode, stdout, stderr };
+}
+
+test("fail verdict exits 1 and notes the fix loop was skipped in report-only", async () => {
+  const { dir, configPath } = makeRepo(`gates:\n  tests:\n    command: "exit 7"\n`);
+  const { exitCode, verdict, stderr } = await runGate(dir, configPath);
+  expect(exitCode).toBe(EXIT_CODES.fail);
+  expect(verdict.verdict).toBe("fail");
+  expect(verdict.runId.length > 0).toBe(true);
+  expect(verdict.reason).toContain('auto-fix skipped: enforcement is "report-only"');
+  expect(stderr).toContain("shepherd gate");
+});
+
+test("--no-fix disables the fix loop path entirely", async () => {
+  const { dir, configPath } = makeRepo(`gates:\n  tests:\n    command: "exit 7"\n`);
+  const { exitCode, verdict } = await runGate(dir, configPath, ["--no-fix"]);
+  expect(exitCode).toBe(EXIT_CODES.fail);
+  expect(verdict.verdict).toBe("fail");
+  expect(verdict.reason ?? "").not.toContain("auto-fix");
+});
+
+test("passing gates exit 0 with a full verdict document", async () => {
+  const { dir, configPath } = makeRepo(`gates:\n  tests:\n    command: "echo ok"\n`);
+  const { exitCode, verdict } = await runGate(dir, configPath);
+  expect(exitCode).toBe(EXIT_CODES.pass);
+  expect(verdict.verdict).toBe("pass");
+  expect(verdict.runId).toBeTruthy();
+  expect(verdict.evidence.some((e) => e.stage === "tests" && e.status === "pass")).toBe(true);
+});
+
+test("--json-out writes the verdict file", async () => {
+  const { dir, configPath } = makeRepo(`gates:\n  tests:\n    command: "echo ok"\n`);
+  const out = join(dir, "verdict.json");
+  const { exitCode } = await runGate(dir, configPath, ["--json-out", out]);
+  expect(exitCode).toBe(EXIT_CODES.pass);
+  const written = (await Bun.file(out).json()) as GateVerdict;
+  expect(written.verdict).toBe("pass");
+  expect(written.runId).toBeTruthy();
+});
+
+test("enforce mode with no providers keeps fail and says why", async () => {
+  const { dir, configPath } = makeRepo(`enforcement: enforce\ngates:\n  tests:\n    command: "exit 7"\n`);
+  const { exitCode, verdict } = await runGate(dir, configPath);
+  expect(exitCode).toBe(EXIT_CODES.fail);
+  expect(verdict.verdict).toBe("fail");
+  expect(verdict.reason).toContain("auto-fix unavailable: no providers configured");
+});
+
+test("enforce mode with a provider but no API key keeps fail and names the env var", async () => {
+  const { dir, configPath } = makeRepo(
+    `enforcement: enforce\nproviders:\n  anthropic:\n    apiKeyEnv: SHEPHERD_TEST_KEY\ngates:\n  tests:\n    command: "exit 7"\n`,
+  );
+  const env = { ...process.env };
+  delete env["SHEPHERD_TEST_KEY"];
+  const { exitCode, verdict } = await runGate(dir, configPath, [], env);
+  expect(exitCode).toBe(EXIT_CODES.fail);
+  expect(verdict.verdict).toBe("fail");
+  expect(verdict.reason).toContain("SHEPHERD_TEST_KEY is not set");
+});
+
+// ── M3: coverage gate end-to-end ────────────────────────────────────────
+
+test("coverage above threshold exits 0", async () => {
+  const { dir, configPath } = makeRepo(
+    `gates:\n  coverage:\n    enabled: true\n    command: "echo 'Lines: 91.5%'"  \n    minOverall: 80\n`,
+  );
+  const { exitCode, verdict } = await runGate(dir, configPath);
+  expect(exitCode).toBe(EXIT_CODES.pass);
+  expect(verdict.verdict).toBe("pass");
+  const cov = verdict.evidence.find((e) => e.stage === "coverage");
+  expect(cov?.status).toBe("pass");
+  expect(cov?.details?.overall).toBe(91.5);
+});
+
+test("coverage below threshold exits 1", async () => {
+  const { dir, configPath } = makeRepo(
+    `gates:\n  coverage:\n    enabled: true\n    command: "echo 'Lines: 50%'"  \n    minOverall: 80\n`,
+  );
+  const { exitCode, verdict } = await runGate(dir, configPath);
+  expect(exitCode).toBe(EXIT_CODES.fail);
+  expect(verdict.verdict).toBe("fail");
+  const cov = verdict.evidence.find((e) => e.stage === "coverage");
+  expect(cov?.status).toBe("fail");
+});
+
+// ── M3: git fixture for diff-dependent gates ─────────────────────────────
+
+async function git(cwd: string, ...args: string[]): Promise<string> {
+  const proc = Bun.spawn(["git", ...args], { cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+  const [stdout, stderr] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+  ]);
+  const code = await proc.exited;
+  if (code !== 0) throw new Error(`git ${args.join(" ")} failed (${code}): ${stderr.trim()}`);
+  return stdout;
+}
+
+/** A git repo on `main` with a base commit and one change commit. */
+async function makeGitRepo(): Promise<{ dir: string; configPath: string; baseSha: string }> {
+  const dir = mkdtempSync(join(tmpdir(), "shepherd-cli-git-"));
+  tempDirs.push(dir);
+  const configPath = join(dir, ".shepherd.yaml");
+  await git(dir, "init", "-b", "main");
+  await git(dir, "config", "user.email", "shepherd@test.local");
+  await git(dir, "config", "user.name", "Shepherd Test");
+  await git(dir, "config", "commit.gpgsign", "false");
+  writeFileSync(join(dir, "a.txt"), "L1\n");
+  await git(dir, "add", ".");
+  await git(dir, "commit", "-m", "base");
+  const baseSha = (await git(dir, "rev-parse", "HEAD")).trim();
+  writeFileSync(join(dir, "a.txt"), "L1\nX2\n");
+  await git(dir, "add", ".");
+  await git(dir, "commit", "-m", "change");
+  return { dir, configPath, baseSha };
+}
+
+test("aiReview enabled with no providers routes to needs-human (exit 2)", async () => {
+  const { dir, configPath, baseSha } = await makeGitRepo();
+  writeFileSync(configPath, `gates:\n  aiReview:\n    enabled: true\n`);
+  const env: Record<string, string | undefined> = { ...process.env, SHEPHERD_BASE_SHA: baseSha };
+  delete env["SHEPHERD_SPEC"];
+  const { exitCode, verdict } = await runGate(dir, configPath, [], env);
+  expect(exitCode).toBe(EXIT_CODES["needs-human"]);
+  expect(verdict.verdict).toBe("needs-human");
+  const ar = verdict.evidence.find((e) => e.stage === "ai-review");
+  expect(ar?.status).toBe("error");
+  expect(JSON.stringify(ar?.details?.reason)).toContain("no providers configured");
+});
+
+// ── M3: change-spec (SHEPHERD_SPEC) ─────────────────────────────────────
+
+const VALID_SPEC = `# Add rate limiting
+
+## Goal
+Limit API requests per user to prevent abuse.
+
+## Requirements
+- R1: The limiter tracks requests per user id.
+
+## Out of scope
+- docs/
+
+## Expected places
+- \`src/limiter.ts\`
+
+## Acceptance checks
+- A1: Over-limit requests return 429.
+
+## Risks
+False positives under shared NAT.
+`;
+
+test("SHEPHERD_SPEC naming a missing spec → ingest error → needs-human (exit 2)", async () => {
+  const { dir, configPath } = makeRepo(`gates:\n  tests:\n    command: "echo ok"\n`);
+  const env: Record<string, string | undefined> = { ...process.env, SHEPHERD_SPEC: "no-such-spec" };
+  const { exitCode, verdict } = await runGate(dir, configPath, [], env);
+  expect(exitCode).toBe(EXIT_CODES["needs-human"]);
+  expect(verdict.verdict).toBe("needs-human");
+  const ingest = verdict.evidence.find((e) => e.stage === "ingest");
+  expect(ingest?.status).toBe("error");
+  expect(JSON.stringify(ingest?.details?.specError)).toContain("not found");
+});
+
+test("SHEPHERD_SPEC with a valid worktree spec → ingest pass (exit 0)", async () => {
+  const { dir, configPath } = makeRepo(`gates:\n  tests:\n    command: "echo ok"\n`);
+  const specDir = join(dir, ".shepherd", "specs");
+  mkdirSync(specDir, { recursive: true });
+  writeFileSync(join(specDir, "rate-limit.md"), VALID_SPEC);
+  const env = { ...process.env, SHEPHERD_SPEC: "rate-limit" };
+  const { exitCode, verdict } = await runGate(dir, configPath, [], env);
+  expect(exitCode).toBe(EXIT_CODES.pass);
+  expect(verdict.verdict).toBe("pass");
+  const ingest = verdict.evidence.find((e) => e.stage === "ingest");
+  expect(ingest?.status).toBe("pass");
+  const spec = ingest?.details?.spec as Record<string, unknown> | undefined;
+  expect(spec?.id).toBe("rate-limit");
+  expect(spec?.source).toBe("worktree");
+});
+
+// ── M4: durable rollout, audit/replay, overrides, hooks ─────────────────
+
+interface AuditReport {
+  ok: boolean;
+  runId: string;
+  eventCount: number;
+  checks: Array<{ name: string; ok: boolean; detail: string }>;
+  recordedVerdict: string | null;
+  replayedVerdict: string | null;
+  overrideApplied?: OverrideRecord;
+}
+
+const PASS_CONFIG = `gates:\n  tests:\n    command: "echo ok"\n`;
+const FAIL_CONFIG = `gates:\n  tests:\n    command: "exit 7"\n`;
+
+test("gate writes a durable rollout ending with the terminal verdict document", async () => {
+  const { dir, configPath } = makeRepo(PASS_CONFIG);
+  const { exitCode, verdict } = await runGate(dir, configPath);
+  expect(exitCode).toBe(EXIT_CODES.pass);
+
+  const runIds = listRunIds(dir);
+  expect(runIds).toHaveLength(1);
+  const runId = runIds[0];
+  if (runId === undefined) throw new Error("no rollout written");
+  const read = readRollout(dir, runId);
+  if (!read.ok) throw new Error(read.error);
+  expect(read.events[0]?.type).toBe("gate.started");
+  const last = read.events[read.events.length - 1];
+  expect(last?.type).toBe("verdict");
+  if (last === undefined || last.type !== "verdict") throw new Error("last event is not the verdict");
+  // The terminal event carries the full document — same run, same verdict as stdout.
+  expect(last.document.runId).toBe(verdict.runId);
+  expect(last.document.verdict).toBe(verdict.verdict);
+  expect(last.document.evidence).toEqual(verdict.evidence);
+});
+
+test("audit --latest verifies a clean pass run (exit 0, every check ok)", async () => {
+  const { dir, configPath } = makeRepo(PASS_CONFIG);
+  const gate = await runGate(dir, configPath);
+  const audit = await runCli(["audit", "--latest", "--cwd", dir]);
+  expect(audit.exitCode).toBe(0);
+  const report = JSON.parse(audit.stdout) as AuditReport;
+  expect(report.ok).toBe(true);
+  expect(report.runId).toBe(gate.verdict.runId);
+  expect(report.recordedVerdict).toBe("pass");
+  expect(report.checks.every((c) => c.ok)).toBe(true);
+  expect(report.checks.map((c) => c.name)).toEqual([
+    "rollout-readable",
+    "first-event",
+    "runid-consistent",
+    "terminal-verdict",
+    "verdict-document",
+    "head-sha-consistent",
+    "replay-matches",
+  ]);
+});
+
+test("corrupted rollout line → audit exit 3 (append-only history is the trust anchor)", async () => {
+  const { dir, configPath } = makeRepo(PASS_CONFIG);
+  await runGate(dir, configPath);
+  const runId = latestRunId(dir);
+  if (runId === null) throw new Error("no rollout written");
+  appendFileSync(rolloutPath(dir, runId), "corrupted-not-json\n");
+
+  const audit = await runCli(["audit", "--latest", "--cwd", dir]);
+  expect(audit.exitCode).toBe(EXIT_CONFIG_ERROR);
+  const report = JSON.parse(audit.stdout) as AuditReport;
+  expect(report.ok).toBe(false);
+  expect(report.checks[0]?.name).toBe("rollout-readable");
+  expect(report.checks[0]?.ok).toBe(false);
+});
+
+test("tampered fail→pass verdict document → audit catches the replay mismatch (exit 3)", async () => {
+  const { dir, configPath } = makeRepo(FAIL_CONFIG);
+  const gate = await runGate(dir, configPath);
+  expect(gate.exitCode).toBe(EXIT_CODES.fail);
+
+  // Flip the terminal document's verdict to pass — the evidence still says fail.
+  const runId = latestRunId(dir);
+  if (runId === null) throw new Error("no rollout written");
+  const path = rolloutPath(dir, runId);
+  const lines = readFileSync(path, "utf8").split("\n").filter((l) => l.trim() !== "");
+  const lastLine = lines[lines.length - 1];
+  if (lastLine === undefined) throw new Error("empty rollout");
+  const event = JSON.parse(lastLine) as { type: string; verdict?: string; document?: { verdict?: string } };
+  expect(event.type).toBe("verdict");
+  event.verdict = "pass";
+  if (event.document !== undefined) event.document.verdict = "pass";
+  lines[lines.length - 1] = JSON.stringify(event);
+  writeFileSync(path, `${lines.join("\n")}\n`);
+
+  const audit = await runCli(["audit", "--latest", "--cwd", dir]);
+  expect(audit.exitCode).toBe(EXIT_CONFIG_ERROR);
+  const report = JSON.parse(audit.stdout) as AuditReport;
+  expect(report.ok).toBe(false);
+  // Only PASS is a trust claim — the replay must earn it, and this one doesn't.
+  expect(report.checks.filter((c) => !c.ok).map((c) => c.name)).toEqual(["replay-matches"]);
+  expect(report.recordedVerdict).toBe("pass");
+  expect(report.replayedVerdict).toBe("fail");
+});
+
+test("audit validation: no runs / invalid run id / missing flags → exit 3", async () => {
+  const { dir } = makeRepo(PASS_CONFIG);
+  const noRuns = await runCli(["audit", "--latest", "--cwd", dir]);
+  expect(noRuns.exitCode).toBe(EXIT_CONFIG_ERROR);
+  expect(noRuns.stderr).toContain("no runs found");
+
+  const badId = await runCli(["audit", "--run", "not-a-uuid", "--cwd", dir]);
+  expect(badId.exitCode).toBe(EXIT_CONFIG_ERROR);
+  expect(badId.stderr).toContain("invalid run id");
+
+  const noFlag = await runCli(["audit", "--cwd", dir]);
+  expect(noFlag.exitCode).toBe(EXIT_CONFIG_ERROR);
+  expect(noFlag.stderr).toContain("usage: shepherd audit");
+});
+
+// ── M4: override command ─────────────────────────────────────────────────
+
+const SHA = "1234567890abcdef1234567890abcdef12345678"; // 40 hex chars
+const APPROVERS_CONFIG = `gates:\n  tests:\n    command: "exit 7"\napprovers:\n  - alice\n`;
+
+test("override rejects missing sha / bad sha / empty reason / missing approver", async () => {
+  const { dir, configPath } = makeRepo(APPROVERS_CONFIG);
+  const base = ["override", "--cwd", dir, "--config", configPath];
+
+  const missingSha = await runCli(base);
+  expect(missingSha.exitCode).toBe(EXIT_CONFIG_ERROR);
+  expect(missingSha.stderr).toContain("usage: shepherd override");
+
+  const badSha = await runCli([...base, "not-a-sha", "some reason", "--approver", "alice"]);
+  expect(badSha.exitCode).toBe(EXIT_CONFIG_ERROR);
+  expect(badSha.stderr).toContain("invalid sha");
+
+  const noReason = await runCli([...base, SHA, "--approver", "alice"]);
+  expect(noReason.exitCode).toBe(EXIT_CONFIG_ERROR);
+  expect(noReason.stderr).toContain("requires a reason");
+
+  const noApprover = await runCli([...base, SHA, "flaky", "test"]);
+  expect(noApprover.exitCode).toBe(EXIT_CONFIG_ERROR);
+  expect(noApprover.stderr).toContain("--approver");
+});
+
+test("override rejects unlisted approvers and a config without approvers", async () => {
+  const { dir, configPath } = makeRepo(APPROVERS_CONFIG);
+  const notListed = await runCli(["override", SHA, "flaky test", "--approver", "bob", "--cwd", dir, "--config", configPath]);
+  expect(notListed.exitCode).toBe(EXIT_CONFIG_ERROR);
+  expect(notListed.stderr).toContain('approver "bob" is not listed in config approvers');
+
+  // No approvers configured → overrides are refused outright (fail-closed).
+  const noApproversRepo = makeRepo(FAIL_CONFIG);
+  const noApprovers = await runCli([
+    "override", SHA, "flaky test", "--approver", "alice",
+    "--cwd", noApproversRepo.dir, "--config", noApproversRepo.configPath,
+  ]);
+  expect(noApprovers.exitCode).toBe(EXIT_CONFIG_ERROR);
+  expect(noApprovers.stderr).toContain("no approvers configured");
+});
+
+test("override records a valid downgrade: JSON on stdout, JSONL record on disk", async () => {
+  const { dir, configPath } = makeRepo(APPROVERS_CONFIG);
+  // Mixed-case input sha is stored lowercased — the gate matches case-insensitively.
+  const out = await runCli([
+    "override", SHA.toUpperCase(), "flaky test, root cause tracked", "--approver", "alice",
+    "--cwd", dir, "--config", configPath,
+  ]);
+  expect(out.exitCode).toBe(0);
+  const rec = JSON.parse(out.stdout) as OverrideRecord;
+  expect(rec.approver).toBe("alice");
+  expect(rec.reason).toBe("flaky test, root cause tracked");
+  expect(rec.headSha).toBe(SHA);
+  expect(rec.createdAt.length > 0).toBe(true);
+  expect(out.stderr).toContain("override recorded in");
+
+  const load = loadOverrides(dir);
+  expect(load.badLines).toBe(0);
+  expect(load.records).toEqual([rec]);
+});
+
+test("fail verdict + recorded override → gate exits 0, override surfaced on the verdict", async () => {
+  const { dir, configPath } = await makeGitRepo();
+  writeFileSync(configPath, APPROVERS_CONFIG);
+  const failed = await runGate(dir, configPath);
+  expect(failed.exitCode).toBe(EXIT_CODES.fail);
+
+  const headSha = (await git(dir, "rev-parse", "HEAD")).trim();
+  const rec = await runCli([
+    "override", headSha, "flaky test, root cause tracked", "--approver", "alice",
+    "--cwd", dir, "--config", configPath,
+  ]);
+  expect(rec.exitCode).toBe(0);
+
+  const rerun = await runGate(dir, configPath);
+  expect(rerun.exitCode).toBe(EXIT_CODES.pass);
+  expect(rerun.verdict.verdict).toBe("pass");
+  expect(rerun.verdict.override?.approver).toBe("alice");
+  expect(rerun.verdict.override?.reason).toBe("flaky test, root cause tracked");
+  expect(rerun.verdict.reason).toContain("override: alice — flaky test, root cause tracked");
+
+  // The override is recorded in the rollout, and the audit stays consistent
+  // (the override special case: a recorded pass earned by an approved downgrade).
+  const runId = latestRunId(dir);
+  if (runId === null) throw new Error("no rollout written");
+  const read = readRollout(dir, runId);
+  if (!read.ok) throw new Error(read.error);
+  const applied = read.events.find((e) => e.type === "override.applied");
+  expect(applied).toBeDefined();
+
+  const audit = await runCli(["audit", "--latest", "--cwd", dir]);
+  expect(audit.exitCode).toBe(0);
+  const report = JSON.parse(audit.stdout) as AuditReport;
+  expect(report.ok).toBe(true);
+  expect(report.overrideApplied?.approver).toBe("alice");
+});
+
+// ── M4: run-level hooks ──────────────────────────────────────────────────
+
+test("pre-gate hook deny (exit 2) → fail verdict; the pipeline still ran", async () => {
+  const { dir, configPath } = makeRepo(
+    `gates:\n  tests:\n    command: "echo ok"\nhooks:\n  preGate:\n    - command: "exit 2"\n`,
+  );
+  const { exitCode, verdict, stderr } = await runGate(dir, configPath);
+  expect(exitCode).toBe(EXIT_CODES.fail);
+  expect(verdict.verdict).toBe("fail");
+  const hooks = verdict.evidence.find((e) => e.stage === "hooks");
+  expect(hooks?.status).toBe("fail");
+  expect(hooks?.details?.decision).toBe("deny");
+  expect(verdict.reason).toContain("hooks: fail");
+  // Deny blocks the verdict, not the gates — evidence still shows tests passing.
+  expect(verdict.evidence.some((e) => e.stage === "tests" && e.status === "pass")).toBe(true);
+  expect(stderr).toContain("pre-gate hooks: deny");
+});
+
+test("pre-gate hook halt (exit 49) → needs-human; the pipeline is skipped entirely", async () => {
+  const { dir, configPath } = makeRepo(
+    `gates:\n  tests:\n    command: "echo ok"\nhooks:\n  preGate:\n    - command: "exit 49"\n`,
+  );
+  const { exitCode, verdict, stderr } = await runGate(dir, configPath);
+  expect(exitCode).toBe(EXIT_CODES["needs-human"]);
+  expect(verdict.verdict).toBe("needs-human");
+  // Only ingest + hooks evidence — no gate stages ran.
+  expect(verdict.evidence.map((e) => e.stage)).toEqual(["ingest", "hooks"]);
+  const hooks = verdict.evidence.find((e) => e.stage === "hooks");
+  expect(hooks?.status).toBe("error"); // halt routes as an error → never a silent pass
+  expect(hooks?.details?.decision).toBe("halt");
+  expect(stderr).toContain("pipeline skipped");
+});
+
+test("pre-gate hook error (exit 1) → needs-human; the gates still ran", async () => {
+  const { dir, configPath } = makeRepo(
+    `gates:\n  tests:\n    command: "echo ok"\nhooks:\n  preGate:\n    - command: "exit 1"\n`,
+  );
+  const { exitCode, verdict } = await runGate(dir, configPath);
+  expect(exitCode).toBe(EXIT_CODES["needs-human"]);
+  expect(verdict.verdict).toBe("needs-human");
+  const hooks = verdict.evidence.find((e) => e.stage === "hooks");
+  expect(hooks?.status).toBe("error");
+  expect(hooks?.details?.decision).toBe("error");
+  expect(verdict.evidence.some((e) => e.stage === "tests" && e.status === "pass")).toBe(true);
+});
+
+test("post-gate hook cannot change the verdict — annotation only, recorded in the rollout", async () => {
+  const { dir, configPath } = makeRepo(
+    `gates:\n  tests:\n    command: "echo ok"\nhooks:\n  postGate:\n    - command: "exit 2"\n`,
+  );
+  const { exitCode, verdict, stderr } = await runGate(dir, configPath);
+  expect(exitCode).toBe(EXIT_CODES.pass);
+  expect(verdict.verdict).toBe("pass");
+  expect(stderr).toContain("verdict unchanged");
+
+  const runId = latestRunId(dir);
+  if (runId === null) throw new Error("no rollout written");
+  const read = readRollout(dir, runId);
+  if (!read.ok) throw new Error(read.error);
+  const hookEvents = read.events.filter((e) => e.type === "hook");
+  expect(hookEvents).toHaveLength(1);
+  const hookEvent = hookEvents[0];
+  if (hookEvent === undefined || hookEvent.type !== "hook") throw new Error("unexpected event");
+  expect(hookEvent.event).toBe("post-gate");
+  expect(hookEvent.decision).toBe("deny");
+  // The terminal verdict document is unaffected by post-gate hooks.
+  const last = read.events[read.events.length - 1];
+  expect(last?.type).toBe("verdict");
+});

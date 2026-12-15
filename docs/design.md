@@ -1,0 +1,168 @@
+# Shepherd — Architecture Blueprint
+
+**Goal:** an AI harness focused on verification testing. It runs on every PR, executes *mandatory* quality gates, auto-fixes failures in a bounded agent loop, and emits a machine-readable verdict that gates merges to `main` — without human review when all gates pass.
+
+**Differentiator:** reverse-engineering of the three top community-reviewed open-source harnesses (OpenCode, Codex CLI, Crush — full analyses in `research/analysis/*.md`) shows **none of them has a structural verification gate**. All three delegate verification to model-discretionary shell execution plus advisory hooks:
+
+- **OpenCode** (MIT): no test/lint/build gate; only an automatic post-edit *formatter*; LSP diagnostics schema-ready but unimplemented (TODOs at `file-mutation.ts:191`, `tool/plugin/write.ts`).
+- **Codex CLI** (Apache-2.0): no built-in test/lint/build tool (`test_sync_tool` is internal-only); quality depends on hook configuration + model initiative.
+- **Crush** (FSL-1.1-MIT): no autonomous quality gate; hooks are advisory; never requires a test pass.
+
+Shepherd inverts this: **the model proposes; the verifier decides.** Gates are structural, mandatory, blocking.
+
+---
+
+## 1. What we adopt (and from whom)
+
+| Pattern | Source | Shepherd use |
+|---|---|---|
+| Stop-hook gating: `should_block` + `continuation_fragments` + re-entrancy guard | Codex `hooks/src/events/stop.rs`, `session/turn.rs:1189` | Gate blocks "done" until verdict passes; `gate_hook_active` prevents loops |
+| PostToolUse feedback injection (`additional_contexts`, `feedback_message`) | Codex `hooks/src/events/post_tool_use.rs`; Crush `PostToolUseFailure` | Channel pushing gate failures into model context for self-correction |
+| Claude Code-compatible hook engine (JSON stdin/stdout, exit 2 = block, exit 49 = halt, deny>allow>halt aggregation) | Crush `internal/hooks/`; Codex `hooks/src/engine` | Gate substrate + user extensibility |
+| Durable event-sourced sessions; **one step = one model call reloaded from durable history** | OpenCode `core/src/session/sql.ts`, `runner/step.ts` | Replayable proof "the gate ran"; crash-resilient fix loops |
+| Unattended `ask`→`deny` permission degradation | OpenCode `core/src/permission.ts` | CI has no human: anything needing approval is denied |
+| `CorrectedError(feedback)` reject-with-guidance | OpenCode `permission.ts` | Typed self-correction primitive |
+| Pre-authored execpolicy rules + banned-prefix rails (no blanket `bash -c`/interpreter rules) | Codex `core/src/exec_policy.rs`, `execpolicy/` | build/test/lint commands pre-authorized in config, not interactively |
+| Permission modes + safe-command auto-approve lists | Crush `internal/permission/permission.go`, `tools/safe.go` | Headless runs without prompt deadlocks |
+| StopWhen loop guards (token budget; repeated-tool-call window 10 / repeats 5) | Crush `internal/agent/loop_detection.go` | Bounded fix iterations; runaway detection |
+| SQLite parent-chain sessions + one authoritative terminal event | Crush `internal/session/`, `publishRunComplete` | Fix-run child sessions; hang the verdict on `GateVerdict` |
+| Per-step git snapshots / turn diff tracker | OpenCode `core/src/snapshot.ts`; Codex `turn_diff_tracker.rs` | Before/after evidence in gate reports |
+| AGENTS.md discovery + reserve-based compaction | Codex `agents_md.rs`; Crush `internal/compaction/` | Project context ingestion |
+| Tool = code + embedded markdown description | Crush `internal/agent/tools/*.md.tpl` | Versioned tool prompts |
+| Change-specs + override workflow + "when unsure, don't block" | PRGate (user's prior art: `.prgate/specs/`, `/gate override`, verdicts) | Acceptance criteria per PR; escape hatch; `needs-human` routing |
+
+## 2. What we avoid
+
+- **Effect-TS** (OpenCode) — concepts transfer (tagged errors, scopes), the library doesn't. Plain TS tagged unions.
+- **Monolithic session cores** (Codex `session/mod.rs` 7k lines / `turn.rs` 4.3k; Crush `agent.go` 3.5k) — thin loop + separate gate engine.
+- **54 wire protocols** (OpenCode) — start with 2–3 (Anthropic Messages, OpenAI Responses/Chat).
+- **TUI-first / interactive-approval-centric design** (Crush, Codex) — headless-first; CI is the primary surface.
+- **Advisory-only verification** — the entire point is mandatory gates.
+- **Bash-script config + unverified plugin trust** (Crush `crushrc`) — declarative YAML config, verified extensions.
+- **Location/multi-machine complexity** (OpenCode) — single-machine/CI scope initially.
+
+## 3. System architecture
+
+```
+┌──────────────────────────────────────────────────────┐
+│ CI surface (GitHub Action / Docker)                  │
+│   shepherd gate --pr <n>  →  GateVerdict (JSON+exit) │
+└───────────────┬──────────────────────────────────────┘
+                │
+┌───────────────▼──────────────────────────────────────┐
+│ Gate Engine (separate from the agent loop)           │
+│  G0 ingest → G1 tests/lint/typecheck                │
+│  → G2 security → G3 coverage → G4 AI review         │
+│  verdict: pass | fail | needs-human                 │
+└───────────────┬──────────────────────────────────────┘
+                │ failures → feedback injection
+┌───────────────▼──────────────────────────────────────┐
+│ Agent Fix Loop (thin: one step = one model call)     │
+│  bounded iterations + StopWhen-style loop guards     │
+│  sandboxed tools: bash / edit / read / grep / snap   │
+└───────────────┬──────────────────────────────────────┘
+                │
+┌───────────────▼──────────────────────────────────────┐
+│ Durable state: SQLite event store, JSONL rollouts,   │
+│ git snapshots, replayable audit                     │
+└──────────────────────────────────────────────────────┘
+```
+
+### Directory layout (Bun; single package now, workspace later)
+
+```
+shepherd/
+  package.json  tsconfig.json  action.yml  .shepherd.example.yaml
+  src/
+    index.ts          # CLI: `shepherd gate | init | override`
+    types.ts          # core domain types (tagged unions)
+    config/           # .shepherd.yaml schema + loader (gates, approvals, overrides)
+    gates/            # gate engine: stages, verdict assembly
+      runner.ts       #   sandboxed command execution (pre-authorized rules)
+      stages/         #   tests, lint, security, coverage, ai-review
+    loop/             # thin agent loop: step.ts, history.ts, guards.ts
+    hooks/            # Claude Code-compatible hook engine (gate substrate)
+    permissions/      # policy-as-config, deny-by-default, unattended ask→deny
+    sessions/         # SQLite event store, rollouts, snapshots, parent chains
+    providers/        # Anthropic Messages + OpenAI Responses/Chat
+    context/          # system prompts, AGENTS.md discovery, compaction
+    tools/            # bash, edit, read, grep, glob, snapshot, plan (+ .md descriptions)
+    ci/               # GitHub: check posting, PR ingest, overrides, branch protection
+  docs/design.md      # this document
+  research/           # reverse-engineering analyses + clones (gitignored)
+  tests/
+```
+
+## 4. Gate pipeline & verdict semantics
+
+All four gate categories selected by the user:
+
+- **G0 ingest** — PR diff + changed files as git objects (PRGate approach); language/stack detection; `.shepherd.yaml` config; optional change-spec (`Spec: <id>` line) acceptance criteria.
+- **G1 tests + lint + typecheck** — pre-authorized commands (`test`, `lint`, `typecheck`, `build`) run sandboxed. Per-gate `pass | fail | error | skip` + evidence (exit code, truncated output, duration).
+- **G2 security** — secret detection (PRGate patterns: AWS key IDs, `sk_live_`, `xoxb-`, private-key bodies — never echoed in reports), SAST on the diff, dependency/CVE audit.
+- **G3 coverage** — overall + diff-coverage thresholds from config; under-tested new code fails.
+- **G4 AI review + advanced tests** — LLM review of the diff against explicit criteria (correctness, maintainability, spec compliance); fuzz/property/mutation testing where the stack supports it.
+
+**Verdict assembly:**
+- `pass` — all gates pass (or config-skipped with recorded reason) → merge allowed.
+- `fail` — any gate fails after fix-loop exhaustion → merge blocked; report includes per-gate evidence + override instructions.
+- `needs-human` — a gate errored (could not run), sensitive-area changes (auth, payments, migrations, CI config — PRGate's human-required list), or AI review is uncertain. PRGate principle: *when unsure, don't say Blocked* — route to a person.
+
+Machine-readable: exit codes + structured JSON stdout, posted as GitHub check `shepherd-gate`.
+
+## 5. Agent fix loop
+
+- Gate failure evidence is injected as `feedback_message` / `additional_contexts` (Codex/Crush pattern) → model fixes code in the sandbox → gates re-run.
+- Bounded: `max_fix_iterations` (default 3) + StopWhen-style guards: repeated-identical-tool-call detection (window 10 / repeats 5), token budget, wall-clock timeout.
+- Each fix run is a child session (parent chain); the authoritative terminal event is `GateVerdict`, not RunComplete.
+- Permission denials feed back as `CorrectedError`-style typed feedback instead of killing the turn.
+- Exhausted fix loop → verdict `fail` with full evidence. Never silently passes.
+
+## 6. Permissions & sandbox (untrusted PR code)
+
+- **CI:** the Actions runner is an ephemeral VM; Shepherd adds: network off except preconfigured registries, writes scoped to the workspace, commands restricted to a pre-authored rules file (Codex execpolicy approach as *config*, never interactive approval).
+- **Local/dev:** Docker container sandbox; optionally Seatbelt (macOS) / bubblewrap+seccomp (Linux) for bare-metal runs.
+- **Unattended degradation:** `ask` → `deny` (OpenCode). No interactive approval exists in CI by design.
+- **Banned-prefix rails:** no blanket interpreter rules (`bash -c`, `sh`, `deno eval`, …) — Codex `BANNED_PREFIX_SUGGESTIONS`.
+- Safe-command auto-approve list for read-only commands (Crush `safe.go`).
+
+## 7. Durable state & audit
+
+- SQLite event store: every gate run, tool call, and model step persisted (OpenCode event-sourcing; Codex JSONL rollouts with fork/resume by ordinal).
+- Per-step git snapshots → before/after diffs in reports.
+- Replayable audit: "the gate ran" is provable from durable history — essential for merge-without-human-review trust.
+- Crash resilience: settle stale tool calls/gate runs on restart (OpenCode `settleStaleToolCalls`).
+
+## 8. Provider abstraction
+
+- Start: Anthropic Messages + OpenAI Responses/Chat Completions (2–3 protocols).
+- BYOK config-driven; provider catalog is config, not code.
+- Per-turn client session, SSE streaming, in-turn retry state (Codex).
+
+## 9. CI integration
+
+- Composite GitHub Action with hardened install (PRGate-style: pinned dependencies, no build scripts from the PR).
+- Posts `shepherd-gate` check with verdict + report; branch protection makes it required → `fail` blocks merges.
+- Override escape hatch: approvers in `.shepherd.yaml`; `/shepherd override <40-char-sha> <reason>` (PRGate pattern); overrides recorded and shown on the next report.
+- Staged enforcement: report-only first (like PRGate today), then enforcement — configurable per repo.
+
+## 10. License posture
+
+- **Shepherd's own license:** MIT (recommended; user to confirm).
+- **Reuse:** OpenCode (MIT) and Codex (Apache-2.0) code/patterns copyable with attribution. Crush (FSL-1.1-MIT): ideas/study only — internal-use derivatives are a Permitted Purpose, but copied code inherits FSL terms and a "substantially similar" commercial product is prohibited until each version's 2-year MIT conversion. **Rule: no Crush source in Shepherd's tree; patterns only.**
+
+## 11. Milestones
+
+- **M0 — DONE (2026-12-15):** scaffold, core types, config schema, this blueprint.
+- **M1 — DONE (2026-12-15):** deterministic gate runner (G1 command stages: tests/lint/typecheck/build + G2 secret scan) in Docker sandbox (`--network none` default) or local mode; machine-readable GateVerdict (JSON stdout + `--json-out`, exit codes 0/1/2/3); GitHub check posting via composite `action.yml` (`shepherd-gate`, report-only + enforce modes); strict `.shepherd.yaml` validation; `shepherd init` template. Verified: 35/35 unit tests, dogfood gate run passes, 4-case negative smoke suite (fail-with-secret → exit 1; docker-no-image → needs-human exit 2; zero-gates → needs-human exit 2; docker+alpine network isolation → pass with NET-BLOCKED). No LLM yet — mirrors PRGate's safe staging.
+- **M2 — DONE (2026-12-15):** agent loop (`runAgentTurn`: streaming Messages API turns, tool-use execution, `max_tokens`/`pause_turn`/connection-error retry caps, refusal handling) + Anthropic Messages provider (official SDK, `claude-opus-5-5` default, adaptive thinking, high effort, eager input streaming, server-side fallbacks enabled via `server-side-fallback-2026-07-01` beta header; BYOK multi-provider later) + bounded fix loop with gate-failure evidence injection and harness-owned gate re-runs (agent output never trusted for the verdict) + loop guards (iteration cap, repeated-tool-call window, token budget, wall clock) + enforcement mode wiring (`report-only` skips the fix loop with a stated reason; `enforce` runs it; missing provider/key degrades transparently; `--no-fix` skips the block). Verified: 120/120 unit tests (mock providers only — zero live API calls in the suite), typecheck clean, dogfood gate passes.
+- **M3 — DONE (2026-12-15):** G3 coverage gate (source priority: istanbul `coverage-summary.json` → lcov `LF/LH` sums → istanbul-style percentage text; overall + diff thresholds; diff coverage measured against the base ref from lcov `DA` records — changed lines without DA data are not coverable and ignored, zero coverable changed lines passes vacuously with a note; command exit ≠ 0 → fail, exit 0 without parseable data → error/needs-human, never a silent pass) + G4 AI review gate (one model call, no tools, strict JSON verdict contract; `pass`/`fail`/`uncertain` mapping — uncertain routes to a human, never Blocked; provider-resolution failures are transparent errors; empty diff passes without spending a call; spec-compliance criterion appended only when a change spec is loaded) + change-spec integration (G0: `.shepherd/specs/<id>.md` six-heading format ported from PRGate — exact heading order, `R`/`A` item ids, contiguous `<id>.amend-<n>.md` amendments with in-place replacement, bare `status: done` closes; PR-description `Spec: <id>` line via `SHEPHERD_SPEC`; with a base ref known the spec is read **from the base ref** via `git show` so the PR branch cannot tamper with the spec it is reviewed against). Verified: 201/201 unit tests (mock providers only — zero live API calls in the suite), typecheck clean, dogfood gate passes.
+- **M4 — DONE (2026-12-15):** durable rollout (append-only JSONL per run under `.shepherd/runs/<runId>.jsonl`, terminal verdict event carrying the full GateVerdict document; strict reads reject corrupted/edited lines — never fakes a verdict) + `shepherd audit` replay (seven checks: rollout-readable, first-event, runid-consistent, terminal-verdict, verdict-document, head-sha-consistent, replay-matches; directional replayOk — only PASS is a trust claim, so a tampered fail→pass document fails the audit with exit 3; override special case keeps an approved downgrade consistent) + override records (PRGate pattern: `.shepherd/overrides.jsonl`, config-listed approvers required, fail-closed validation, `override.applied` rollout event, gate downgrades fail→pass with approver/reason surfaced on the verdict and in the audit) + run-level hooks engine (Claude Code-compatible exit protocol 0/2/49/other, JSON context on stdin, aggregate halt > deny > error > allow, pre-gate gates the pipeline — halt skips it — post-gate annotates without changing the terminal verdict, hook events recorded in the rollout) + `gates.advanced` stage (fuzz/property/mutation command, evidence stage `advanced-tests`) + hardened `action.yml` (setup-bun pinned to commit SHA `0c5077e…`, `bun install --frozen-lockfile --ignore-scripts`; example workflow pins checkout + Shepherd itself by SHA). Verified: 241/241 unit tests across 19 files (mock providers only — zero live API calls in the suite), typecheck clean, dogfood gate passes.
+
+## 12. Open decisions (defaults proposed)
+
+1. License: **MIT** (default).
+2. Config format: **`.shepherd.yaml`** (default; GitHub-native familiarity) vs TOML.
+3. Review provider: **Anthropic Messages first**, BYOK multi later (default).
+4. Enforcement: **required status check** `shepherd-gate` via branch protection (default) vs separate Gate-App check.
+5. Fix-run location: **decided in M2 — same runner as gates** (fix loop shares the gate runner; isolation via the sandbox mode + permission rails).

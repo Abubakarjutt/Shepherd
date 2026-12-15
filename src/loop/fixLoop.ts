@@ -1,0 +1,152 @@
+/**
+ * The bounded fix loop (design §12 decision 5): when the initial gate verdict
+ * is fail, the agent gets failed-gate evidence, fixes the root cause in the
+ * workspace, and the SAME runner re-runs the gates. Feedback injection happens
+ * between iterations — the agent always sees the latest failure evidence.
+ *
+ * Anti-gaming: the system prompt forbids weakening tests / gate configs to
+ * force a pass. The verdict is assembled by the harness from re-run evidence —
+ * the agent can never declare victory itself.
+ *
+ * Status → verdict mapping (done in cmdGate):
+ *  - fixed          → evidence-driven verdict (gates passed)
+ *  - exhausted /
+ *    guard-stop /
+ *    refused /
+ *    retries-exhausted → stay fail (never silently pass)
+ *  - provider-error → needs-human (the harness couldn't do its job)
+ */
+
+import type { Evidence, SessionEvent, ShepherdConfig } from "../types";
+import type { Provider } from "../providers";
+import { workspaceTools } from "../tools";
+import { LoopGuards } from "./guards";
+import { runAgentTurn } from "./step";
+import * as history from "./history";
+
+export type FixLoopStatus =
+  | "fixed" // gates re-passed after agent fixes
+  | "exhausted" // maxIterations reached, gates still failing
+  | "guard-stop" // a guard fired before gates could re-pass
+  | "provider-error" // provider failed → route to needs-human
+  | "refused" // model refused → gates unchanged
+  | "retries-exhausted"; // turn re-issues hit the cap
+
+export interface FixLoopOptions {
+  config: ShepherdConfig;
+  provider: Provider;
+  cwd: string;
+  runId: string;
+  /** Evidence from the initial gate run that failed. */
+  failedEvidence: Evidence[];
+  /** Re-run the configured gates (injected so tests can mock; cmdGate passes the real pipeline). */
+  runGates: () => Promise<Evidence[]>;
+  onEvent?: (event: SessionEvent) => void;
+}
+
+export interface FixLoopResult {
+  status: FixLoopStatus;
+  iterations: number;
+  reason?: string;
+  /** Latest gate evidence after the fix loop — replaces initial evidence for verdict assembly. */
+  finalEvidence: Evidence[];
+}
+
+const FIX_SYSTEM = `You are Shepherd, the fix agent of an automated verification harness running unattended in CI. You receive gate failure evidence and must fix the underlying code so the gates pass — without gaming the gates. Be surgical: the smallest change that fixes the root cause. You cannot ask questions; decide from the evidence. When you are done fixing, stop — the harness re-runs the gates itself.`;
+
+function formatEvidence(failed: Evidence[]): string {
+  return failed
+    .map((e) => {
+      const excerpt = e.outputExcerpt !== undefined ? `\n--- output (truncated) ---\n${e.outputExcerpt}` : "";
+      return `stage: ${e.stage}\nstatus: ${e.status}${e.exitCode !== undefined ? `\nexit code: ${e.exitCode}` : ""}${excerpt}`;
+    })
+    .join("\n\n");
+}
+
+export function buildFixPrompt(failedEvidence: Evidence[]): string {
+  return `Shepherd's verification gates failed on this repository. Your job: make minimal, targeted fixes so the gates pass on re-run.
+
+Failed gate evidence:
+
+${formatEvidence(failedEvidence)}
+
+Rules:
+- Work only inside the workspace. Use read_file / edit_file / write_file to inspect and fix; run_command for quick checks (test and typecheck commands are auto-approved by policy).
+- Fix root causes in source code. NEVER weaken, delete, skip, or rewrite tests, assertions, gate commands, or security scans to make a check pass — that defeats the purpose of verification.
+- Do not touch .shepherd.yaml, CI workflow files, or gate configuration.
+- After your fixes, stop. The harness re-runs the gates; do not run the full gate suite yourself.`;
+}
+
+function buildGateFailureFeedback(iteration: number, stillFailing: Evidence[]): string {
+  return `Iteration ${iteration} finished but the gates still fail. Latest failure evidence:
+
+${formatEvidence(stillFailing)}
+
+Fix the remaining root causes and stop. Remember: never weaken tests or gate configuration to force a pass.`;
+}
+
+export async function runFixLoop(options: FixLoopOptions): Promise<FixLoopResult> {
+  const { config, provider, cwd, runId, failedEvidence, runGates, onEvent } = options;
+  const fixConfig = config.fixLoop;
+  const sandbox = config.sandbox ?? { mode: "local" as const, network: "none" as const };
+  const guards = new LoopGuards(fixConfig);
+  const tools = workspaceTools({ root: cwd, sandbox });
+  const sessionId = crypto.randomUUID();
+  const messages = history.buildInitialMessages(buildFixPrompt(failedEvidence));
+  let iterations = 0;
+  let lastEvidence = failedEvidence;
+
+  while (iterations < fixConfig.maxIterations) {
+    iterations++;
+    onEvent?.({ type: "fix.iteration", runId, n: iterations, at: new Date().toISOString() });
+
+    const turn = await runAgentTurn({
+      provider,
+      system: FIX_SYSTEM,
+      messages,
+      tools,
+      permissions: config.permissions,
+      guards,
+      runId,
+      sessionId,
+      onEvent,
+    });
+
+    if (turn.status !== "completed") {
+      // The agent couldn't complete a turn — gates were NOT re-run; evidence unchanged.
+      const status: FixLoopStatus =
+        turn.status === "provider-error"
+          ? "provider-error"
+          : turn.status === "refused"
+            ? "refused"
+            : turn.status === "retries-exhausted"
+              ? "retries-exhausted"
+              : "guard-stop";
+      return {
+        status,
+        iterations,
+        ...(turn.reason !== undefined ? { reason: turn.reason } : {}),
+        finalEvidence: lastEvidence,
+      };
+    }
+
+    // Re-run gates on the same runner (design §12 decision 5).
+    lastEvidence = await runGates();
+    const stillFailing = lastEvidence.filter((e) => e.status === "fail" || e.status === "error");
+    if (stillFailing.length === 0) {
+      return { status: "fixed", iterations, finalEvidence: lastEvidence };
+    }
+
+    if (iterations < fixConfig.maxIterations) {
+      // Feedback injection: the next iteration sees the latest failure evidence.
+      history.appendFeedback(messages, buildGateFailureFeedback(iterations, stillFailing));
+    }
+  }
+
+  return {
+    status: "exhausted",
+    iterations,
+    reason: `fix loop exhausted ${fixConfig.maxIterations} iterations — gates still failing`,
+    finalEvidence: lastEvidence,
+  };
+}

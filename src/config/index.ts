@@ -1,0 +1,438 @@
+/**
+ * Shepherd config loader — `.shepherd.yaml`, parsed with Bun's native YAML
+ * and validated STRICTLY: a gate tool must not let a typo silently disable
+ * a gate, so unknown keys are rejected at every level.
+ */
+
+import { existsSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { COMMAND_ACTION, isBannedRuleResource } from "../permissions/policy";
+import type { HookEntry, PermissionRule, ShepherdConfig } from "../types";
+
+export const DEFAULT_CONFIG_PATH = ".shepherd.yaml";
+
+export class ConfigError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ConfigError";
+  }
+}
+
+// ── Allowed keys (strict validation) ─────────────────────────────────────
+
+const TOP_LEVEL_KEYS = new Set([
+  "gates",
+  "hooks",
+  "sandbox",
+  "enforcement",
+  "permissions",
+  "fixLoop",
+  "approvers",
+  "providers",
+  "defaultProvider",
+  "defaultModel",
+]);
+const GATE_KEYS = new Set(["tests", "lint", "typecheck", "build", "advanced", "security", "coverage", "aiReview"]);
+const COMMAND_GATE_KEYS = new Set(["command", "timeoutMs"]);
+const SECURITY_KEYS = new Set(["enabled", "sast", "allowlist"]);
+const COVERAGE_KEYS = new Set(["enabled", "command", "timeoutMs", "minOverall", "minDiff"]);
+const AIREVIEW_KEYS = new Set(["enabled", "criteria"]);
+const HOOKS_KEYS = new Set(["preGate", "postGate"]);
+const HOOK_ENTRY_KEYS = new Set(["command", "timeoutMs"]);
+const SANDBOX_KEYS = new Set(["mode", "image", "network", "timeoutMs"]);
+const FIXLOOP_KEYS = new Set(["enabled", "maxIterations", "loopWindow", "loopMaxRepeats", "tokenBudget", "wallClockTimeoutMs"]);
+const PERMISSION_KEYS = new Set(["action", "resource", "effect"]);
+const PROVIDER_KEYS = new Set(["apiKeyEnv", "baseUrl"]);
+const COMMAND_GATES = ["tests", "lint", "typecheck", "build", "advanced"] as const;
+
+// ── Validation helpers ───────────────────────────────────────────────────
+
+function assertKeys(obj: Record<string, unknown>, allowed: Set<string>, path: string): void {
+  for (const key of Object.keys(obj)) {
+    if (!allowed.has(key)) {
+      throw new ConfigError(
+        `${path}: unknown key "${key}" — strict config: typos must not silently disable gates`,
+      );
+    }
+  }
+}
+
+function reqString(obj: Record<string, unknown>, key: string, path: string): string {
+  const v = obj[key];
+  if (typeof v !== "string" || v.trim() === "") {
+    throw new ConfigError(`${path}.${key}: expected a non-empty string`);
+  }
+  return v;
+}
+
+function optString(obj: Record<string, unknown>, key: string, path: string): string | undefined {
+  const v = obj[key];
+  if (v === undefined) return undefined;
+  if (typeof v !== "string") throw new ConfigError(`${path}.${key}: expected a string`);
+  return v === "" ? undefined : v; // empty string = unset (template placeholder)
+}
+
+function optNumber(obj: Record<string, unknown>, key: string, path: string): number | undefined {
+  const v = obj[key];
+  if (v === undefined) return undefined;
+  if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) {
+    throw new ConfigError(`${path}.${key}: expected a positive number`);
+  }
+  return v;
+}
+
+/** Coverage thresholds are percentages: 0–100 inclusive (0 = "no minimum"). */
+function optPercent(obj: Record<string, unknown>, key: string, path: string): number | undefined {
+  const v = obj[key];
+  if (v === undefined) return undefined;
+  if (typeof v !== "number" || !Number.isFinite(v) || v < 0 || v > 100) {
+    throw new ConfigError(`${path}.${key}: expected a number between 0 and 100`);
+  }
+  return v;
+}
+
+function reqStringArray(obj: Record<string, unknown>, key: string, path: string): string[] {
+  const v = obj[key];
+  if (!Array.isArray(v) || v.some((x) => typeof x !== "string")) {
+    throw new ConfigError(`${path}.${key}: expected an array of strings`);
+  }
+  return v as string[];
+}
+
+function asMapping(value: unknown, path: string): Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new ConfigError(`${path}: expected a mapping`);
+  }
+  return value as Record<string, unknown>;
+}
+
+// ── Defaults ─────────────────────────────────────────────────────────────
+
+export function defaultConfig(): ShepherdConfig {
+  return {
+    gates: {},
+    sandbox: { mode: "docker", network: "none", timeoutMs: 600_000 },
+    enforcement: "report-only",
+    permissions: [],
+    fixLoop: { enabled: true, maxIterations: 3, loopWindow: 10, loopMaxRepeats: 5 },
+    approvers: [],
+    providers: {},
+  };
+}
+
+// ── Loader ───────────────────────────────────────────────────────────────
+
+export function loadConfig(path?: string, baseDir?: string): ShepherdConfig {
+  const p = resolve(baseDir ?? process.cwd(), path ?? DEFAULT_CONFIG_PATH);
+  const text = (() => {
+    try {
+      return readFileSync(p, "utf8");
+    } catch {
+      throw new ConfigError(
+        `config not found: ${p} — run \`shepherd init\` or copy .shepherd.example.yaml`,
+      );
+    }
+  })();
+
+  let raw: unknown;
+  try {
+    raw = Bun.YAML.parse(text);
+  } catch (err) {
+    throw new ConfigError(`invalid YAML in ${p}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  return validateConfig(asMapping(raw, p), p);
+}
+
+export function validateConfig(raw: Record<string, unknown>, path = "<config>"): ShepherdConfig {
+  assertKeys(raw, TOP_LEVEL_KEYS, path);
+  const config = defaultConfig();
+
+  // gates
+  if (raw.gates !== undefined) {
+    const gates = asMapping(raw.gates, `${path}:gates`);
+    assertKeys(gates, GATE_KEYS, `${path}:gates`);
+
+    for (const name of COMMAND_GATES) {
+      const section = gates[name];
+      if (section === undefined) continue;
+      const rec = asMapping(section, `${path}:gates.${name}`);
+      assertKeys(rec, COMMAND_GATE_KEYS, `${path}:gates.${name}`);
+      const command = reqString(rec, "command", `${path}:gates.${name}`);
+      const timeoutMs = optNumber(rec, "timeoutMs", `${path}:gates.${name}`);
+      config.gates[name] = timeoutMs === undefined ? { command } : { command, timeoutMs };
+    }
+
+    if (gates.security !== undefined) {
+      const rec = asMapping(gates.security, `${path}:gates.security`);
+      assertKeys(rec, SECURITY_KEYS, `${path}:gates.security`);
+      if (typeof rec.enabled !== "boolean") {
+        throw new ConfigError(`${path}:gates.security.enabled: expected a boolean`);
+      }
+      const sast = optString(rec, "sast", `${path}:gates.security`);
+      const allowlist =
+        rec.allowlist !== undefined ? reqStringArray(rec, "allowlist", `${path}:gates.security`) : undefined;
+      config.gates.security = {
+        enabled: rec.enabled,
+        ...(sast !== undefined ? { sast } : {}),
+        ...(allowlist !== undefined ? { allowlist } : {}),
+      };
+    }
+
+    if (gates.coverage !== undefined) {
+      const rec = asMapping(gates.coverage, `${path}:gates.coverage`);
+      assertKeys(rec, COVERAGE_KEYS, `${path}:gates.coverage`);
+      if (typeof rec.enabled !== "boolean") {
+        throw new ConfigError(`${path}:gates.coverage.enabled: expected a boolean`);
+      }
+      const enabled = rec.enabled;
+      // Strict: a coverage gate with no command verifies nothing — reject at
+      // validation time instead of producing a confusing runtime error.
+      let command: string | undefined;
+      if (enabled) {
+        if (typeof rec.command !== "string" || rec.command.trim() === "") {
+          throw new ConfigError(`${path}:gates.coverage.command: required when coverage is enabled`);
+        }
+        command = rec.command;
+      } else {
+        command = optString(rec, "command", `${path}:gates.coverage`);
+      }
+      const timeoutMs = optNumber(rec, "timeoutMs", `${path}:gates.coverage`);
+      const minOverall = optPercent(rec, "minOverall", `${path}:gates.coverage`);
+      const minDiff = optPercent(rec, "minDiff", `${path}:gates.coverage`);
+      config.gates.coverage = {
+        enabled,
+        ...(command !== undefined ? { command } : {}),
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        ...(minOverall !== undefined ? { minOverall } : {}),
+        ...(minDiff !== undefined ? { minDiff } : {}),
+      };
+    }
+
+    if (gates.aiReview !== undefined) {
+      const rec = asMapping(gates.aiReview, `${path}:gates.aiReview`);
+      assertKeys(rec, AIREVIEW_KEYS, `${path}:gates.aiReview`);
+      if (typeof rec.enabled !== "boolean") {
+        throw new ConfigError(`${path}:gates.aiReview.enabled: expected a boolean`);
+      }
+      const criteria =
+        rec.criteria !== undefined ? reqStringArray(rec, "criteria", `${path}:gates.aiReview`) : undefined;
+      config.gates.aiReview = {
+        enabled: rec.enabled,
+        ...(criteria !== undefined ? { criteria } : {}),
+      };
+    }
+  }
+
+  // hooks (M4 — run-level, Claude Code-compatible exit-code protocol)
+  if (raw.hooks !== undefined) {
+    const rec = asMapping(raw.hooks, `${path}:hooks`);
+    assertKeys(rec, HOOKS_KEYS, `${path}:hooks`);
+    const hooks: { preGate?: HookEntry[]; postGate?: HookEntry[] } = {};
+    for (const key of ["preGate", "postGate"] as const) {
+      const v = rec[key];
+      if (v === undefined) continue;
+      if (!Array.isArray(v)) {
+        throw new ConfigError(`${path}:hooks.${key}: expected an array`);
+      }
+      hooks[key] = v.map((entry, i) => {
+        const p = `${path}:hooks.${key}[${i}]`;
+        const e = asMapping(entry, p);
+        assertKeys(e, HOOK_ENTRY_KEYS, p);
+        const command = reqString(e, "command", p);
+        const timeoutMs = optNumber(e, "timeoutMs", p);
+        return timeoutMs === undefined ? { command } : { command, timeoutMs };
+      });
+    }
+    config.hooks = hooks;
+  }
+
+  // sandbox
+  if (raw.sandbox !== undefined) {
+    const rec = asMapping(raw.sandbox, `${path}:sandbox`);
+    assertKeys(rec, SANDBOX_KEYS, `${path}:sandbox`);
+    const mode = rec.mode;
+    if (mode !== undefined && mode !== "docker" && mode !== "local") {
+      throw new ConfigError(`${path}:sandbox.mode: expected "docker" or "local"`);
+    }
+    const network = rec.network;
+    if (network !== undefined && network !== "none" && network !== "allow") {
+      throw new ConfigError(`${path}:sandbox.network: expected "none" or "allow"`);
+    }
+    const image = optString(rec, "image", `${path}:sandbox`);
+    const timeoutMs = optNumber(rec, "timeoutMs", `${path}:sandbox`);
+    config.sandbox = {
+      mode: mode === "docker" || mode === "local" ? mode : "docker",
+      ...(image !== undefined ? { image } : {}),
+      network: network === "none" || network === "allow" ? network : "none",
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    };
+  }
+
+  // enforcement
+  if (raw.enforcement !== undefined) {
+    if (raw.enforcement !== "report-only" && raw.enforcement !== "enforce") {
+      throw new ConfigError(`${path}:enforcement: expected "report-only" or "enforce"`);
+    }
+    config.enforcement = raw.enforcement;
+  }
+
+  // permissions (ordered, last-match-wins — OpenCode semantics)
+  if (raw.permissions !== undefined) {
+    if (!Array.isArray(raw.permissions)) {
+      throw new ConfigError(`${path}:permissions: expected an array`);
+    }
+    config.permissions = raw.permissions.map((rule, i) => {
+      const p = `${path}:permissions[${i}]`;
+      const rec = asMapping(rule, p);
+      assertKeys(rec, PERMISSION_KEYS, p);
+      const action = reqString(rec, "action", p);
+      const effect = rec.effect;
+      if (effect !== "allow" && effect !== "deny" && effect !== "ask") {
+        throw new ConfigError(`${p}.effect: expected "allow", "deny", or "ask"`);
+      }
+      const resource = optString(rec, "resource", p);
+      // Policy rails (design §6): a rule that can grant arbitrary shell must
+      // name a resource prefix, and no ALLOW rule may reference a banned
+      // interpreter/shell wrapper — deny rules may (they harden further).
+      // Validated here so a misconfigured policy fails loudly at load, not
+      // silently at runtime.
+      if ((action === COMMAND_ACTION || action === "*") && effect === "allow" && resource === undefined) {
+        throw new ConfigError(
+          `${p}: allow rules for action "${action}" must specify a resource prefix — blanket shell grants are not allowed`,
+        );
+      }
+      if (effect === "allow" && resource !== undefined && isBannedRuleResource(resource)) {
+        throw new ConfigError(
+          `${p}.resource: "${resource}" references a banned interpreter/shell wrapper — policy rails forbid granting it`,
+        );
+      }
+      const out: PermissionRule = { action, effect };
+      if (resource !== undefined) out.resource = resource;
+      return out;
+    });
+  }
+
+  // fixLoop
+  if (raw.fixLoop !== undefined) {
+    const rec = asMapping(raw.fixLoop, `${path}:fixLoop`);
+    assertKeys(rec, FIXLOOP_KEYS, `${path}:fixLoop`);
+    const fl = { ...config.fixLoop };
+    if (rec.enabled !== undefined) {
+      if (typeof rec.enabled !== "boolean") {
+        throw new ConfigError(`${path}:fixLoop.enabled: expected a boolean`);
+      }
+      fl.enabled = rec.enabled;
+    }
+    const maxIterations = optNumber(rec, "maxIterations", `${path}:fixLoop`);
+    const loopWindow = optNumber(rec, "loopWindow", `${path}:fixLoop`);
+    const loopMaxRepeats = optNumber(rec, "loopMaxRepeats", `${path}:fixLoop`);
+    const tokenBudget = optNumber(rec, "tokenBudget", `${path}:fixLoop`);
+    const wallClockTimeoutMs = optNumber(rec, "wallClockTimeoutMs", `${path}:fixLoop`);
+    if (maxIterations !== undefined) fl.maxIterations = maxIterations;
+    if (loopWindow !== undefined) fl.loopWindow = loopWindow;
+    if (loopMaxRepeats !== undefined) fl.loopMaxRepeats = loopMaxRepeats;
+    if (tokenBudget !== undefined) fl.tokenBudget = tokenBudget;
+    if (wallClockTimeoutMs !== undefined) fl.wallClockTimeoutMs = wallClockTimeoutMs;
+    config.fixLoop = fl;
+  }
+
+  // approvers
+  if (raw.approvers !== undefined) {
+    config.approvers = reqStringArray(raw, "approvers", path);
+  }
+
+  // providers (BYOK)
+  if (raw.providers !== undefined) {
+    const providers = asMapping(raw.providers, `${path}:providers`);
+    const out: Record<string, { apiKeyEnv?: string; baseUrl?: string }> = {};
+    for (const [name, spec] of Object.entries(providers)) {
+      const p = `${path}:providers.${name}`;
+      const rec = asMapping(spec, p);
+      assertKeys(rec, PROVIDER_KEYS, p);
+      const apiKeyEnv = optString(rec, "apiKeyEnv", p);
+      const baseUrl = optString(rec, "baseUrl", p);
+      out[name] = {};
+      if (apiKeyEnv !== undefined) out[name].apiKeyEnv = apiKeyEnv;
+      if (baseUrl !== undefined) out[name].baseUrl = baseUrl;
+    }
+    config.providers = out;
+  }
+
+  if (raw.defaultProvider !== undefined) {
+    config.defaultProvider = reqString(raw, "defaultProvider", path);
+  }
+  if (raw.defaultModel !== undefined) {
+    config.defaultModel = reqString(raw, "defaultModel", path);
+  }
+
+  // defaultProvider must reference a configured provider — a dangling name is
+  // a loud misconfiguration, not a silent fallback.
+  if (config.defaultProvider !== undefined && config.providers[config.defaultProvider] === undefined) {
+    throw new ConfigError(
+      `${path}:defaultProvider "${config.defaultProvider}" is not present in providers`,
+    );
+  }
+
+  return config;
+}
+
+// ── `shepherd init` template ─────────────────────────────────────────────
+
+export const CONFIG_TEMPLATE = `# Shepherd configuration — mandatory verification gates for this repository.
+# Blueprint: docs/design.md · Full example: .shepherd.example.yaml
+
+sandbox:
+  mode: docker        # docker isolates gate runs (network off); local = run on the CI runner
+  network: none
+  image: ""           # REQUIRED for docker mode — must contain your toolchain (e.g. bun:1.3, node:22, python:3.12)
+  timeoutMs: 600000
+
+gates:
+  tests:
+    command: "bun test"
+  typecheck:
+    command: "bun run typecheck"
+  # lint:
+  #   command: "bunx eslint ."
+  # build:
+  #   command: "bun run build"
+  # advanced:          # fuzz / property / mutation tests — where the stack supports them (M4)
+  #   command: "bun run test:advanced"
+  security:
+    enabled: true     # secret scan (never echoes matched content)
+  # coverage:          # G3 — overall + diff-coverage thresholds
+  #   enabled: true
+  #   command: "bun test --coverage"   # REQUIRED when enabled; produces
+  #                                    # coverage/coverage-summary.json, lcov.info,
+  #                                    # or istanbul-style percentage text
+  #   minOverall: 80   # 0–100
+  #   minDiff: 90      # changed-lines coverage; requires lcov.info + a base ref
+  # aiReview:          # G4 — LLM review of the PR diff (needs a provider below)
+  #   enabled: true
+  #   criteria:
+  #     - "correctness"
+  #     - "maintainability"
+  #     - "security"
+
+# hooks:               # run-level hooks (M4) — Claude Code-compatible protocol:
+#   preGate:             # JSON context on stdin; exit 0 allow · 2 deny (blocks) · 49 halt · other = error
+#     - command: "bun run checks:policy"
+#       timeoutMs: 60000   # optional; hooks default to 60s
+#   postGate:            # annotation only — runs after the verdict, never changes it
+#     - command: "bun run checks:annotate"
+
+fixLoop:               # bounded auto-fix loop on fail verdicts (M2)
+  enabled: true
+  maxIterations: 3
+
+# BYOK provider for the fix loop — the API key is read from the named env var.
+# Without a provider entry, fail verdicts stay fail (no auto-fix attempted).
+providers:
+  anthropic:
+    apiKeyEnv: ANTHROPIC_API_KEY
+defaultProvider: anthropic
+defaultModel: claude-opus-5-5    # Shepherd's default fix model
+
+approvers: []          # override approvers — who may run \`shepherd override <sha> <reason>\` (M4)
+`;

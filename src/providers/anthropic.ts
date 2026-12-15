@@ -1,0 +1,111 @@
+/**
+ * Anthropic Messages provider (M2: the only implementation; BYOK = apiKeyEnv /
+ * baseUrl overrides in config).
+ *
+ * Request shape per claude-api guidance for Claude Opus 5.5:
+ *  - default model `claude-opus-5-5` (non-negotiable unless the user names another)
+ *  - adaptive thinking — on Opus 5.5 thinking cannot be disabled; adaptive is
+ *    the default for anything complicated
+ *  - `output_config.effort: "high"` — the Opus 5.5 default is medium; agentic
+ *    coding warrants high, set explicitly
+ *  - streaming with `max_tokens` ~64k and `eager_input_streaming` on every
+ *    client tool (the client owns input validation — see loop/step.ts)
+ *  - server-side fallback opt-in: `fallbacks: "default"` under the
+ *    `server-side-fallback-2026-07-01` beta header — recommended for every
+ *    caller, shipped from day one
+ *  - no forced `tool_choice` (returns 400 on Opus 5.5 — default auto; steer
+ *    with prompts instead); tools carry `strict: true` schemas
+ *  - prompt caching: stable content first (system carries the cache breakpoint)
+ */
+
+import Anthropic from "@anthropic-ai/sdk";
+import type { Provider, ProviderStepOptions, ProviderStepResult, StreamMessagesClient } from "./types";
+import { ProviderError } from "./types";
+
+/** Default model: Claude Opus 5.5 (claude-api guidance). */
+export const DEFAULT_MODEL = "claude-opus-5-5";
+
+/** Server-side fallback opt-in beta header. */
+const FALLBACK_BETA = "server-side-fallback-2026-07-01";
+
+/** Streaming default max_tokens (~64k) per claude-api guidance. */
+const MAX_TOKENS = 64_000;
+
+export interface AnthropicProviderOptions {
+  model?: string;
+  /** Injected client seam; defaults to a real SDK client. */
+  client?: StreamMessagesClient;
+  /** Explicit API key. When omitted the SDK resolves ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN / sign-in profile. */
+  apiKey?: string;
+  baseUrl?: string;
+}
+
+export class AnthropicProvider implements Provider {
+  readonly name = "anthropic";
+  readonly model: string;
+  private readonly client: StreamMessagesClient;
+
+  constructor(options: AnthropicProviderOptions = {}) {
+    this.model = options.model ?? DEFAULT_MODEL;
+    this.client =
+      options.client ??
+      new Anthropic({
+        ...(options.apiKey !== undefined ? { apiKey: options.apiKey } : {}),
+        ...(options.baseUrl !== undefined ? { baseUrl: options.baseUrl } : {}),
+      });
+  }
+
+  async step(options: ProviderStepOptions): Promise<ProviderStepResult> {
+    const params: Anthropic.Beta.MessageCreateParamsStreaming = {
+      stream: true,
+      model: this.model,
+      max_tokens: MAX_TOKENS,
+      // Stable content first for prefix caching; the system prompt carries the breakpoint.
+      system: [{ type: "text", text: options.system, cache_control: { type: "ephemeral" } }],
+      // Opus 5.5: thinking cannot be disabled; adaptive is correct for complex work.
+      thinking: { type: "adaptive" },
+      // Opus 5.5 defaults to medium effort — set high explicitly for agentic coding.
+      output_config: { effort: "high" },
+      // eager_input_streaming: tool inputs stream as generated; the client owns
+      // validation (tolerant parsers can return silently-truncated input).
+      // Omitted entirely when the caller passes no tools (e.g. the AI-review
+      // gate, which is a single structured-output call).
+      ...(options.tools.length > 0
+        ? { tools: options.tools.map((tool) => ({ ...tool, eager_input_streaming: true })) }
+        : {}),
+      // Server-side fallback: scalar "default" form under the beta header.
+      fallbacks: "default",
+      betas: [FALLBACK_BETA],
+      messages: options.messages,
+    };
+    try {
+      const message = await this.client.beta.messages.stream(params).finalMessage();
+      return { message };
+    } catch (err) {
+      throw classifyAnthropicError(err);
+    }
+  }
+}
+
+/**
+ * Typed catch chain, most-specific-first. The SDK's built-in maxRetries
+ * (default 2) handles transient retries — no custom retry loop here.
+ */
+function classifyAnthropicError(err: unknown): ProviderError {
+  if (err instanceof Anthropic.BadRequestError) {
+    return new ProviderError("bad-request", err.message, { cause: err });
+  }
+  if (err instanceof Anthropic.AuthenticationError) {
+    return new ProviderError("authentication", err.message, { cause: err });
+  }
+  if (err instanceof Anthropic.RateLimitError) {
+    return new ProviderError("rate-limit", err.message, { cause: err });
+  }
+  if (err instanceof Anthropic.APIConnectionError) {
+    return new ProviderError("connection", err.message, { cause: err });
+  }
+  if (err instanceof Anthropic.APIError) {
+    return new ProviderError("api", err.message, { cause: err });
+  }
+  return new ProviderError("unknown", err instanceof Error ? err.message : String(err), { cause: err });
+}

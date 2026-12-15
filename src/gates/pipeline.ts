@@ -1,0 +1,152 @@
+/**
+ * The configured-gate pipeline — command stages + security + coverage +
+ * AI review from `.shepherd.yaml`. Used both by the initial gate run (cmdGate)
+ * and by the fix loop's re-runs (design §12 decision 5: fixes are verified on
+ * the same runner). The ingest evidence stays with cmdGate; this module owns
+ * the configured stages only.
+ *
+ * A gate category that is not enabled still contributes skip evidence — the
+ * verdict shows every mandated category was considered, and "verified nothing"
+ * stays distinguishable from "everything considered, nothing configured".
+ */
+
+import { aiReviewStage } from "./stages/aireview";
+import { commandStage } from "./stages/command";
+import { coverageStage } from "./stages/coverage";
+import { securityStage } from "./stages/security";
+import type { Spec } from "../specs/parser";
+import type { Evidence, GateStageId, SandboxConfig, ShepherdConfig } from "../types";
+
+export interface PipelineOptions {
+  config: ShepherdConfig;
+  sandbox: SandboxConfig;
+  cwd: string;
+  /** Human log hook (cmdGate logs to stderr). */
+  log: (msg: string) => void;
+  /** Detected base ref — powers coverage minDiff and the ai-review diff. */
+  baseRef?: string;
+  /** Loaded change spec (SHEPHERD_SPEC) — feeds the ai-review prompt. */
+  spec?: Spec | null;
+}
+
+export interface PipelineResult {
+  evidence: Evidence[];
+  /** Number of gates actually configured — zero means "verified nothing". */
+  configuredGates: number;
+}
+
+/**
+ * Count configured gates without running them — used by cmdGate when a
+ * pre-gate hook halts the run and the pipeline is skipped (the zero-gate
+ * guard still applies).
+ */
+export function countConfiguredGates(config: ShepherdConfig): number {
+  const g = config.gates;
+  return (
+    [g.tests, g.lint, g.typecheck, g.build, g.advanced].filter((s) => s?.command).length +
+    (g.security?.enabled ? 1 : 0) +
+    (g.coverage?.enabled ? 1 : 0) +
+    (g.aiReview?.enabled ? 1 : 0)
+  );
+}
+
+export async function runConfiguredGates(options: PipelineOptions): Promise<PipelineResult> {
+  const { config, sandbox, cwd, log, baseRef, spec } = options;
+  const defaultTimeout = config.sandbox?.timeoutMs ?? 600_000;
+  const g = config.gates;
+
+  const commandStages: Array<{ stage: GateStageId; command: string | undefined; timeoutMs: number }> = [
+    { stage: "tests", command: g.tests?.command, timeoutMs: g.tests?.timeoutMs ?? defaultTimeout },
+    { stage: "lint", command: g.lint?.command, timeoutMs: g.lint?.timeoutMs ?? defaultTimeout },
+    { stage: "typecheck", command: g.typecheck?.command, timeoutMs: g.typecheck?.timeoutMs ?? defaultTimeout },
+    { stage: "build", command: g.build?.command, timeoutMs: g.build?.timeoutMs ?? defaultTimeout },
+    // M4: advanced testing (fuzz/property/mutation) — where the stack supports it.
+    { stage: "advanced-tests", command: g.advanced?.command, timeoutMs: g.advanced?.timeoutMs ?? defaultTimeout },
+  ];
+
+  const evidence: Evidence[] = [];
+  for (const s of commandStages) {
+    if (!s.command) continue;
+    log(`▶ ${s.stage}: ${s.command}`);
+    const ev = await commandStage({ stage: s.stage, command: s.command, sandbox, timeoutMs: s.timeoutMs, cwd });
+    evidence.push(ev);
+    const code = ev.exitCode !== undefined ? ` (exit ${ev.exitCode})` : "";
+    log(`  ${ev.status}${code} · ${ev.durationMs}ms`);
+  }
+
+  const sec = g.security;
+  if (sec?.enabled) {
+    log("▶ security: secret scan");
+    const ev = await securityStage({ cwd, allowlist: sec.allowlist });
+    evidence.push(ev);
+    const count = Array.isArray(ev.details?.findings) ? ev.details.findings.length : 0;
+    log(`  ${ev.status} · ${ev.durationMs}ms · ${count} finding(s)`);
+  } else {
+    evidence.push({
+      stage: "security",
+      status: "skip",
+      durationMs: 0,
+      details: { reason: "security gate not enabled in config" },
+    });
+  }
+
+  const cov = g.coverage;
+  if (cov?.enabled) {
+    if (cov.command === undefined || cov.command.trim() === "") {
+      // Config validation rejects this; a hand-built config could still slip
+      // through — refuse loudly rather than verify nothing.
+      evidence.push({
+        stage: "coverage",
+        status: "error",
+        durationMs: 0,
+        details: { reason: "coverage gate enabled but no command configured" },
+      });
+    } else {
+      log(`▶ coverage: ${cov.command}`);
+      const ev = await coverageStage({
+        command: cov.command,
+        sandbox,
+        timeoutMs: cov.timeoutMs ?? defaultTimeout,
+        cwd,
+        ...(cov.minOverall !== undefined ? { minOverall: cov.minOverall } : {}),
+        ...(cov.minDiff !== undefined ? { minDiff: cov.minDiff } : {}),
+        ...(baseRef !== undefined ? { baseRef } : {}),
+      });
+      evidence.push(ev);
+      const overall = typeof ev.details?.overall === "number" ? ` · overall ${ev.details.overall}%` : "";
+      const diff = typeof ev.details?.diffPct === "number" ? ` · diff ${ev.details.diffPct}%` : "";
+      log(`  ${ev.status}${overall}${diff} · ${ev.durationMs}ms`);
+    }
+  } else {
+    evidence.push({
+      stage: "coverage",
+      status: "skip",
+      durationMs: 0,
+      details: { reason: "coverage gate not enabled in config" },
+    });
+  }
+
+  const ar = g.aiReview;
+  if (ar?.enabled) {
+    log("▶ ai-review: diff review");
+    const ev = await aiReviewStage({
+      config,
+      cwd,
+      ...(baseRef !== undefined ? { baseRef } : {}),
+      ...(ar.criteria !== undefined ? { criteria: ar.criteria } : {}),
+      spec,
+    });
+    evidence.push(ev);
+    const verdict = typeof ev.details?.verdict === "string" ? ` · ${ev.details.verdict}` : "";
+    log(`  ${ev.status}${verdict} · ${ev.durationMs}ms`);
+  } else {
+    evidence.push({
+      stage: "ai-review",
+      status: "skip",
+      durationMs: 0,
+      details: { reason: "ai-review gate not enabled in config" },
+    });
+  }
+
+  return { evidence, configuredGates: countConfiguredGates(config) };
+}

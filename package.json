@@ -1,0 +1,20 @@
+{
+  "name": "shepherd",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Verification-focused CI PR-gate harness: mandatory quality gates so code ships to main without human review.",
+  "scripts": {
+    "gate": "bun run src/index.ts gate",
+    "init": "bun run src/index.ts init",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test --path-ignore-patterns 'research/**'"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "typescript": "^5.7.0"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.21.0"
+  }
+}

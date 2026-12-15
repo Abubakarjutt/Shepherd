@@ -1,0 +1,9 @@
+node_modules/
+research/repos/
+*.log
+.DS_Store
+
+# Shepherd local audit state (rollouts + override records) — generated per
+# machine/run, never committed; the audit trail lives on the CI runner.
+.shepherd/runs/
+.shepherd/overrides.jsonl

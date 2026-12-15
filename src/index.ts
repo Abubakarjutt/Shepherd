@@ -1,0 +1,859 @@
+#!/usr/bin/env bun
+/**
+ * Shepherd CLI — headless-first; CI is the primary surface.
+ *
+ * stdout = machine-readable GateVerdict JSON (one document, piped to jq).
+ * stderr = human logs. Exit codes: 0 pass · 1 fail · 2 needs-human ·
+ * 3 config/internal/usage error.
+ */
+
+import { existsSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { appendOverride, findOverride, isValidSha, loadOverrides } from "./ci/overrides";
+import { CONFIG_TEMPLATE, ConfigError, DEFAULT_CONFIG_PATH, loadConfig } from "./config";
+import { detectBaseRef } from "./gates/diff";
+import { countConfiguredGates, runConfiguredGates } from "./gates/pipeline";
+import type { PipelineResult } from "./gates/pipeline";
+import { assembleVerdict, EXIT_CODES, EXIT_CONFIG_ERROR } from "./gates/verdict";
+import { runHooks } from "./hooks/engine";
+import { runFixLoop } from "./loop/fixLoop";
+import { ProviderResolutionError, resolveProvider } from "./providers";
+import type { ResolvedProvider } from "./providers";
+import { isValidRunId, latestRunId, readRollout, Rollout, runsDir } from "./sessions/rollout";
+import { loadSpec } from "./specs/loader";
+import type { Spec } from "./specs/parser";
+import type {
+  Evidence,
+  GateVerdict,
+  OverrideRecord,
+  SandboxConfig,
+  SessionEvent,
+  ShepherdConfig,
+  Verdict,
+} from "./types";
+
+interface CliOptions {
+  cmd: "gate" | "init" | "override" | "audit" | "help";
+  config?: string;
+  sandbox?: "docker" | "local";
+  image?: string;
+  cwd?: string;
+  jsonOut?: string;
+  noFix?: boolean;
+  /** override: --approver <name> — must be listed in config approvers. */
+  approver?: string;
+  /** audit: --run <runId>. */
+  run?: string;
+  /** audit: --latest. */
+  latest?: boolean;
+  /** Positional args (override: <sha> <reason...>). */
+  positional?: string[];
+}
+
+const HELP = `shepherd — verification-first CI PR-gate harness
+
+Usage:
+  shepherd gate    [flags]   run mandatory quality gates, emit GateVerdict JSON
+  shepherd init    [flags]   write a starter .shepherd.yaml
+  shepherd override <40-char-sha> <reason> --approver <name>
+                             record an override downgrading a fail verdict for that commit
+  shepherd audit   [--run <runId> | --latest]
+                             replay a run's durable rollout (.shepherd/runs/) and verify
+                             the recorded verdict against the evidence it contains
+
+gate flags:
+  --config <path>     config file (default: .shepherd.yaml)
+  --cwd <path>        repository root to gate (default: .)
+  --sandbox <mode>    docker | local — overrides config
+  --image <image>     docker image for sandboxed runs — overrides config
+  --json-out <path>   also write the verdict JSON to a file
+  --no-fix            disable the bounded auto-fix loop (runs only when enforcement: enforce)
+
+override flags:
+  --approver <name>   who approved — must be listed in config \`approvers\`
+  --config <path>     config file (default: .shepherd.yaml)
+  --cwd <path>        repository root (default: .)
+
+audit flags:
+  --run <runId>       audit a specific run (UUID from the gate log)
+  --latest            audit the most recent run
+  --cwd <path>        repository root (default: .)
+
+Exit codes: 0 pass · 1 fail · 2 needs-human · 3 config/internal/usage error
+audit exit codes: 0 rollout verified · 3 audit failed (missing/corrupt/mismatch)
+stdout is the machine-readable verdict (or audit report); human logs go to stderr.
+
+Environment:
+  SHEPHERD_SPEC <id>        change-spec id to review against (.shepherd/specs/<id>.md)
+  SHEPHERD_BASE_SHA <sha>   base commit for the PR diff (CI: github.event.pull_request.base.sha)
+  SHEPHERD_BASE_REF <ref>   named base ref — alternative to SHEPHERD_BASE_SHA
+  SHEPHERD_PR <n>           PR number (auto-detected from GITHUB_REF refs/pull/<n>/)`;
+
+function now(): string {
+  return new Date().toISOString();
+}
+
+function log(msg: string): void {
+  console.error(msg);
+}
+
+// ── Arg parsing ──────────────────────────────────────────────────────────
+
+function parseArgs(argv: string[]): CliOptions {
+  const first = argv[0];
+  const cmd =
+    first === "gate" || first === "init" || first === "override" || first === "audit" ? first : "help";
+  const opts: CliOptions = { cmd, positional: [] };
+
+  const flags = new Map<string, string>();
+  for (let i = 1; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === undefined) continue;
+    if (!arg.startsWith("--")) {
+      opts.positional?.push(arg);
+      continue;
+    }
+    const eq = arg.indexOf("=");
+    if (eq >= 0) {
+      flags.set(arg.slice(2, eq), arg.slice(eq + 1));
+    } else {
+      const key = arg.slice(2);
+      const next = argv[i + 1];
+      if (next !== undefined && !next.startsWith("--")) {
+        flags.set(key, next);
+        i++;
+      } else {
+        flags.set(key, "");
+      }
+    }
+  }
+
+  if (flags.has("config")) opts.config = flags.get("config");
+  if (flags.has("cwd")) opts.cwd = flags.get("cwd");
+  if (flags.has("json-out")) opts.jsonOut = flags.get("json-out");
+  if (flags.has("no-fix")) opts.noFix = true;
+  if (flags.has("image")) opts.image = flags.get("image");
+  if (flags.has("approver")) opts.approver = flags.get("approver");
+  if (flags.has("run")) opts.run = flags.get("run");
+  if (flags.has("latest")) opts.latest = true;
+  if (flags.has("sandbox")) {
+    const v = flags.get("sandbox");
+    if (v !== "docker" && v !== "local") {
+      log(`invalid --sandbox: "${v}" (expected docker or local)`);
+      process.exit(EXIT_CONFIG_ERROR);
+    }
+    opts.sandbox = v;
+  }
+  return opts;
+}
+
+// ── Environment detection ────────────────────────────────────────────────
+
+async function detectHeadSha(cwd: string): Promise<string> {
+  try {
+    const proc = Bun.spawn(["git", "rev-parse", "HEAD"], {
+      cwd,
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "ignore",
+    });
+    const text = await new Response(proc.stdout).text();
+    const code = await proc.exited;
+    if (code === 0) return text.trim();
+  } catch {
+    /* not a git repo */
+  }
+  return "unknown";
+}
+
+function detectPrNumber(): number | undefined {
+  const explicit = process.env.SHEPHERD_PR;
+  if (explicit && /^\d+$/.test(explicit)) return Number(explicit);
+  const ref = process.env.GITHUB_REF ?? "";
+  const m = /^refs\/pull\/(\d+)\//.exec(ref);
+  return m?.[1] ? Number(m[1]) : undefined;
+}
+
+// ── gate ─────────────────────────────────────────────────────────────────
+
+async function cmdGate(opts: CliOptions): Promise<void> {
+  const cwd = resolve(opts.cwd ?? process.cwd());
+  const runId = crypto.randomUUID();
+  log(`shepherd gate · run ${runId} · cwd ${cwd}`);
+
+  // M4: durable rollout (design §7) — append-only JSONL audit log for this
+  // run. Best-effort: a write failure warns loudly but never fakes a verdict.
+  const rollout = new Rollout(cwd, runId);
+  let rolloutWarned = false;
+  const record = (event: SessionEvent): void => {
+    if (!rollout.append(event) && !rolloutWarned) {
+      rolloutWarned = true;
+      log(`⚠ audit rollout unavailable: ${rollout.path} — this run will not be replayable`);
+    }
+  };
+
+  let config;
+  try {
+    config = loadConfig(opts.config, cwd);
+  } catch (err) {
+    if (err instanceof ConfigError) {
+      log(`config error: ${err.message}`);
+      process.exit(EXIT_CONFIG_ERROR);
+    }
+    throw err;
+  }
+
+  const sandbox: SandboxConfig = {
+    mode: opts.sandbox ?? config.sandbox?.mode ?? "docker",
+    image: opts.image ?? config.sandbox?.image,
+    network: config.sandbox?.network ?? "none",
+    ...(config.sandbox?.timeoutMs !== undefined ? { timeoutMs: config.sandbox.timeoutMs } : {}),
+  };
+  log(`sandbox: ${sandbox.mode}${sandbox.mode === "docker" ? ` (${sandbox.image ?? "no image"})` : ""}`);
+
+  const headSha = await detectHeadSha(cwd);
+  const prNumber = detectPrNumber();
+  record({
+    type: "gate.started",
+    runId,
+    ...(prNumber !== undefined ? { prNumber } : {}),
+    headSha,
+    at: now(),
+  });
+
+  // Base ref for PR-diff gates (coverage minDiff, ai-review). CI sets
+  // SHEPHERD_BASE_SHA from github.event.pull_request.base.sha; locally we
+  // probe origin/main → origin/master → main → master.
+  const base = await detectBaseRef(cwd);
+  const baseRef = base?.ref;
+  log(
+    baseRef !== undefined
+      ? `base ref: ${baseRef} (${base?.source})`
+      : "base ref: none — coverage minDiff and ai-review will route to needs-human",
+  );
+
+  // Change spec (G0): SHEPHERD_SPEC names the spec the PR is reviewed
+  // against. Loaded from the base ref when known — nothing on the PR branch
+  // can change the spec it is judged by. A missing/unparseable spec is an
+  // ingest error → needs-human (the report says why).
+  let spec: Spec | null = null;
+  const ingestDetails: Record<string, unknown> = { headSha, prNumber: prNumber ?? null, cwd };
+  const specId = process.env.SHEPHERD_SPEC?.trim();
+  if (specId !== undefined && specId !== "") {
+    const result = await loadSpec(cwd, specId, baseRef);
+    if (result.ok) {
+      spec = result.loaded.spec;
+      ingestDetails.spec = {
+        id: spec.id,
+        status: spec.closed ? "closed" : "parsed",
+        source: result.loaded.source,
+        requirements: Object.keys(spec.requirements).length,
+        acceptance: Object.keys(spec.acceptance).length,
+      };
+      log(`change spec '${spec.id}' loaded (source: ${result.loaded.source})`);
+    } else {
+      ingestDetails.specError = result.error;
+      log(`⚠ change spec: ${result.error}`);
+    }
+  }
+
+  const ingest: Evidence = {
+    stage: "ingest",
+    status: ingestDetails.specError !== undefined ? "error" : "pass",
+    durationMs: 0,
+    details: ingestDetails,
+  };
+  record({ type: "gate.evidence", runId, evidence: ingest, at: now() });
+
+  // M4: pre-gate hooks (Claude Code-compatible protocol). deny → fail
+  // evidence; halt → the pipeline is skipped entirely; error → needs-human
+  // ("a policy check that could not run is never a silent pass"). Hooks never
+  // count toward configuredGates — they are not one of the four mandated
+  // categories, so a hooks-only config still trips the zero-gate guard.
+  let hookEvidence: Evidence | null = null;
+  let haltRun = false;
+  const preGate = config.hooks?.preGate ?? [];
+  if (preGate.length > 0) {
+    const outcome = await runHooks(
+      "pre-gate",
+      preGate,
+      { runId, cwd, headSha, ...(prNumber !== undefined ? { prNumber } : {}) },
+      sandbox,
+      log,
+    );
+    for (const r of outcome.results) {
+      record({
+        type: "hook",
+        runId,
+        event: "pre-gate",
+        command: r.command,
+        decision: r.decision,
+        exitCode: r.exitCode,
+        durationMs: r.durationMs,
+        ...(r.outputExcerpt !== undefined ? { outputExcerpt: r.outputExcerpt } : {}),
+        at: now(),
+      });
+    }
+    hookEvidence = {
+      stage: "hooks",
+      status: outcome.decision === "allow" ? "pass" : outcome.decision === "deny" ? "fail" : "error",
+      durationMs: outcome.totalDurationMs,
+      details: { decision: outcome.decision, hooks: outcome.results.length },
+    };
+    haltRun = outcome.decision === "halt";
+    log(`pre-gate hooks: ${outcome.decision}${haltRun ? " — pipeline skipped" : ""}`);
+  }
+
+  const pipeline: PipelineResult = haltRun
+    ? { evidence: [], configuredGates: countConfiguredGates(config) }
+    : await runConfiguredGates({
+        config,
+        sandbox,
+        cwd,
+        log,
+        ...(baseRef !== undefined ? { baseRef } : {}),
+        spec,
+      });
+  for (const ev of pipeline.evidence) {
+    record({ type: "gate.evidence", runId, evidence: ev, at: now() });
+  }
+  const evidence: Evidence[] = [ingest, ...(hookEvidence !== null ? [hookEvidence] : []), ...pipeline.evidence];
+
+  let verdict = assembleVerdict(evidence, { runId, headSha, prNumber });
+  // A gate run that verified nothing must not pass — route to a human.
+  // appendReason preserves earlier reasons (e.g. a hook deny that also halted).
+  if (pipeline.configuredGates === 0) {
+    verdict.verdict = "needs-human";
+    verdict.reason = appendReason(
+      verdict.reason,
+      "no gates configured — refusing to pass a run that verified nothing",
+    );
+  }
+
+  // M4: override escape hatch — checked before the fix loop: an override is a
+  // human decision, so it skips auto-fix. Only fail→pass downgrades exist
+  // (needs-human already routes to a human). Malformed override lines are
+  // ignored — a corrupted record can never grant a pass.
+  if (verdict.verdict === "fail") {
+    const loaded = loadOverrides(cwd);
+    if (loaded.badLines > 0) {
+      log(`⚠ ${loaded.badLines} malformed line(s) ignored in ${loaded.path}`);
+    }
+    const match = findOverride(loaded.records, headSha);
+    if (match !== null) {
+      verdict.verdict = "pass";
+      verdict.override = match;
+      verdict.reason = appendReason(verdict.reason, `override: ${match.approver} — ${match.reason}`);
+      record({ type: "override.applied", runId, override: match, at: now() });
+      log(`✔ override applied: ${match.approver} — ${match.reason}`);
+    }
+  }
+
+  // M2: bounded fix loop — only on fail verdicts; disabled by --no-fix,
+  // fixLoop.enabled=false, or staged enforcement (design §9: report-only
+  // observes, enforce acts — the LLM fix loop runs only in enforce mode).
+  if (verdict.verdict === "fail" && !opts.noFix && config.fixLoop.enabled !== false) {
+    if (config.enforcement !== "enforce") {
+      const mode = config.enforcement ?? "report-only";
+      verdict.reason = appendReason(
+        verdict.reason,
+        `auto-fix skipped: enforcement is "${mode}" — set enforcement: enforce in config to enable the fix loop`,
+      );
+      log(`⚠ ${verdict.reason}`);
+    } else {
+      verdict = await attemptFix({
+        config,
+        sandbox,
+        cwd,
+        runId,
+        headSha,
+        prNumber,
+        baseRef,
+        spec,
+        ingest,
+        hookEvidence,
+        failedEvidence: evidence.filter((e) => e.status === "fail"),
+        verdict,
+        record,
+        log,
+      });
+    }
+  }
+
+  // M4: post-gate hooks — annotation only. They run after the verdict is
+  // final and never change it; the terminal event below is authoritative.
+  const postGate = config.hooks?.postGate ?? [];
+  if (postGate.length > 0) {
+    const outcome = await runHooks(
+      "post-gate",
+      postGate,
+      {
+        runId,
+        cwd,
+        headSha,
+        ...(prNumber !== undefined ? { prNumber } : {}),
+        verdict: verdict.verdict,
+        evidenceCount: verdict.evidence.length,
+      },
+      sandbox,
+      log,
+    );
+    for (const r of outcome.results) {
+      record({
+        type: "hook",
+        runId,
+        event: "post-gate",
+        command: r.command,
+        decision: r.decision,
+        exitCode: r.exitCode,
+        durationMs: r.durationMs,
+        ...(r.outputExcerpt !== undefined ? { outputExcerpt: r.outputExcerpt } : {}),
+        at: now(),
+      });
+    }
+    if (outcome.decision !== "allow") {
+      log(`post-gate hooks: ${outcome.decision} — recorded, verdict unchanged (terminal event)`);
+    }
+  }
+
+  // Terminal event: the full GateVerdict document — what `shepherd audit` replays.
+  record({ type: "verdict", runId, verdict: verdict.verdict, at: now(), document: verdict });
+
+  const json = JSON.stringify(verdict, null, 2);
+  if (opts.jsonOut) {
+    await Bun.write(resolve(opts.jsonOut), json + "\n");
+  }
+  console.log(json);
+
+  const symbol = verdict.verdict === "pass" ? "✔" : verdict.verdict === "fail" ? "✘" : "⚠";
+  log(`${symbol} verdict: ${verdict.verdict}${verdict.reason ? ` — ${verdict.reason}` : ""}`);
+  process.exit(EXIT_CODES[verdict.verdict]);
+}
+
+// ── fix loop (M2) ────────────────────────────────────────────────────────
+
+/** Run the bounded fix loop and fold its outcome into the verdict. */
+async function attemptFix(args: {
+  config: ShepherdConfig;
+  sandbox: SandboxConfig;
+  cwd: string;
+  runId: string;
+  headSha: string;
+  prNumber: number | undefined;
+  baseRef: string | undefined;
+  spec: Spec | null;
+  ingest: Evidence;
+  /** Pre-gate hook evidence — persists through the fix loop (a hook deny is
+   *  a policy decision the fix loop cannot re-run away). */
+  hookEvidence: Evidence | null;
+  failedEvidence: Evidence[];
+  verdict: GateVerdict;
+  /** M4: mirror fix-loop events into the durable rollout. */
+  record: (event: SessionEvent) => void;
+  log: (msg: string) => void;
+}): Promise<GateVerdict> {
+  const {
+    config,
+    sandbox,
+    cwd,
+    runId,
+    headSha,
+    prNumber,
+    baseRef,
+    spec,
+    ingest,
+    hookEvidence,
+    failedEvidence,
+    verdict,
+    record,
+    log,
+  } = args;
+
+  let resolved: ResolvedProvider | null = null;
+  try {
+    resolved = resolveProvider(config);
+  } catch (err) {
+    if (err instanceof ProviderResolutionError) {
+      // Keep the fail verdict; record why auto-fix did not happen.
+      verdict.reason = appendReason(verdict.reason, `auto-fix unavailable: ${err.message}`);
+      log(`⚠ ${verdict.reason}`);
+      return verdict;
+    }
+    throw err;
+  }
+  if (resolved === null) {
+    // No providers configured — fix loop inactive; verdict stays fail, and the
+    // reason says why so an enforce-mode team isn't left wondering.
+    verdict.reason = appendReason(
+      verdict.reason,
+      "auto-fix unavailable: no providers configured — add a providers entry to .shepherd.yaml",
+    );
+    log(`⚠ ${verdict.reason}`);
+    return verdict;
+  }
+
+  log(
+    `fix loop: provider '${resolved.name}' · model ${resolved.provider.model} · max ${config.fixLoop.maxIterations} iterations`,
+  );
+  const result = await runFixLoop({
+    config,
+    provider: resolved.provider,
+    cwd,
+    runId,
+    failedEvidence,
+    runGates: async () =>
+      (
+        await runConfiguredGates({
+          config,
+          sandbox,
+          cwd,
+          log,
+          ...(baseRef !== undefined ? { baseRef } : {}),
+          spec,
+        })
+      ).evidence,
+    onEvent: (event) => {
+      logEvent(event, log);
+      record(event);
+    },
+  });
+
+  // M4: the fix loop's re-run evidence joins the durable rollout.
+  for (const ev of result.finalEvidence) {
+    record({ type: "gate.evidence", runId, evidence: ev, at: now() });
+  }
+
+  // Hook evidence persists through the fix loop: a pre-gate hook deny is a
+  // policy decision, and the fix loop never re-runs hooks — the fail must
+  // survive re-assembly or the run would silently downgrade.
+  const revised = assembleVerdict([ingest, ...(hookEvidence !== null ? [hookEvidence] : []), ...result.finalEvidence], {
+    runId,
+    headSha,
+    prNumber,
+    fixIterations: result.iterations,
+  });
+  if (result.status === "provider-error") {
+    // The harness couldn't do its job — route to a reviewer.
+    revised.verdict = "needs-human";
+    revised.reason = appendReason(revised.reason, `fix loop aborted: ${result.reason ?? "provider error"}`);
+  } else if (result.status !== "fixed") {
+    // exhausted / guard-stop / refused / retries-exhausted: gates unchanged or
+    // still failing — the verdict stays fail. Never silently pass.
+    revised.reason = appendReason(
+      revised.reason,
+      `fix loop ended (${result.status}): ${result.reason ?? "no reason recorded"}`,
+    );
+  }
+  return revised;
+}
+
+function appendReason(existing: string | undefined, extra: string): string {
+  return existing !== undefined ? `${existing}; ${extra}` : extra;
+}
+
+function logEvent(event: SessionEvent, log: (msg: string) => void): void {
+  switch (event.type) {
+    case "fix.iteration":
+      log(`· fix iteration ${event.n}`);
+      break;
+    case "model.step":
+      log("· model step");
+      break;
+    case "tool.call":
+      log(`· tool: ${event.tool}`);
+      break;
+    case "tool.result":
+      log(`· tool result: ${event.tool} (${event.ok ? "ok" : "failed"})`);
+      break;
+    default:
+      break; // gate.* events are already logged by the pipeline
+  }
+}
+
+// ── init ─────────────────────────────────────────────────────────────────
+
+function cmdInit(opts: CliOptions): void {
+  const target = resolve(opts.cwd ?? process.cwd(), opts.config ?? DEFAULT_CONFIG_PATH);
+  if (existsSync(target)) {
+    log(`refusing to overwrite existing ${target}`);
+    process.exit(EXIT_CONFIG_ERROR);
+  }
+  writeFileSync(target, CONFIG_TEMPLATE);
+  log(`wrote ${target}`);
+  log("edit gate commands + sandbox.image, then run: shepherd gate");
+}
+
+// ── override (M4) ───────────────────────────────────────────────────────
+
+/** Record an override downgrading a fail verdict for one exact commit. */
+function cmdOverride(opts: CliOptions, positional: string[]): void {
+  const cwd = resolve(opts.cwd ?? process.cwd());
+  const sha = positional[0];
+  const reason = positional.slice(1).join(" ");
+  const approver = opts.approver;
+
+  if (sha === undefined) {
+    log("usage: shepherd override <40-char-sha> <reason> --approver <name>");
+    process.exit(EXIT_CONFIG_ERROR);
+  }
+  if (!isValidSha(sha)) {
+    log(`invalid sha: "${sha}" — expected a full 40-character commit sha`);
+    process.exit(EXIT_CONFIG_ERROR);
+  }
+  if (reason.trim() === "") {
+    log("override requires a reason — record why this commit is being downgraded");
+    process.exit(EXIT_CONFIG_ERROR);
+  }
+  if (approver === undefined || approver.trim() === "") {
+    log("override requires --approver <name> — who approved the downgrade");
+    process.exit(EXIT_CONFIG_ERROR);
+  }
+
+  let config;
+  try {
+    config = loadConfig(opts.config, cwd);
+  } catch (err) {
+    if (err instanceof ConfigError) {
+      log(`config error: ${err.message}`);
+      process.exit(EXIT_CONFIG_ERROR);
+    }
+    throw err;
+  }
+
+  const approvers = config.approvers;
+  if (approvers.length === 0) {
+    log("no approvers configured — add approvers to .shepherd.yaml before recording overrides");
+    process.exit(EXIT_CONFIG_ERROR);
+  }
+  if (!approvers.includes(approver)) {
+    log(`approver "${approver}" is not listed in config approvers`);
+    process.exit(EXIT_CONFIG_ERROR);
+  }
+
+  const record: OverrideRecord = {
+    approver,
+    reason,
+    headSha: sha.toLowerCase(),
+    createdAt: now(),
+  };
+  const path = appendOverride(cwd, record);
+  console.log(JSON.stringify(record, null, 2));
+  log(`override recorded in ${path}`);
+  log("the next gate run for this sha will be downgraded fail → pass");
+}
+
+// ── audit (M4) ──────────────────────────────────────────────────────────
+
+interface AuditCheck {
+  name: string;
+  ok: boolean;
+  detail: string;
+}
+
+interface AuditReport {
+  ok: boolean;
+  runId: string;
+  path: string;
+  eventCount: number;
+  checks: AuditCheck[];
+  recordedVerdict: Verdict | null;
+  replayedVerdict: Verdict | null;
+  overrideApplied?: OverrideRecord;
+}
+
+/** Replay a run's durable rollout and verify the recorded verdict. */
+function cmdAudit(opts: CliOptions): void {
+  const cwd = resolve(opts.cwd ?? process.cwd());
+
+  let runId: string | undefined = opts.run;
+  if (runId === undefined && opts.latest === true) {
+    runId = latestRunId(cwd) ?? undefined;
+    if (runId === undefined) {
+      log(`no runs found in ${runsDir(cwd)}`);
+      process.exit(EXIT_CONFIG_ERROR);
+    }
+  }
+  if (runId === undefined) {
+    log("usage: shepherd audit [--run <runId> | --latest]");
+    process.exit(EXIT_CONFIG_ERROR);
+  }
+  if (!isValidRunId(runId)) {
+    log(`invalid run id: "${runId}" — expected a UUID`);
+    process.exit(EXIT_CONFIG_ERROR);
+  }
+
+  // Function declaration (not a const arrow) so TypeScript recognises the
+  // never-returning call as a control-flow terminator and narrows `read`/`last`
+  // after each early emit.
+  function emitAudit(report: AuditReport): never {
+    console.log(JSON.stringify(report, null, 2));
+    process.exit(report.ok ? 0 : EXIT_CONFIG_ERROR);
+  }
+
+  const read = readRollout(cwd, runId);
+  if (!read.ok) {
+    emitAudit({
+      ok: false,
+      runId,
+      path: read.path,
+      eventCount: 0,
+      checks: [{ name: "rollout-readable", ok: false, detail: read.error }],
+      recordedVerdict: null,
+      replayedVerdict: null,
+    });
+  }
+  const events = read.events;
+  const checks: AuditCheck[] = [
+    { name: "rollout-readable", ok: true, detail: `${events.length} event(s) · ${read.path}` },
+  ];
+
+  // First event must be gate.started for this run.
+  const startedEvent = events[0];
+  const firstOk =
+    startedEvent !== undefined && startedEvent.type === "gate.started" && startedEvent.runId === runId;
+  checks.push({
+    name: "first-event",
+    ok: firstOk,
+    detail: firstOk
+      ? "gate.started"
+      : startedEvent === undefined
+        ? "rollout is empty"
+        : `first event is "${startedEvent.type}"`,
+  });
+
+  // Every event belongs to this run.
+  const runidOk = events.every((e) => e.runId === runId);
+  checks.push({
+    name: "runid-consistent",
+    ok: runidOk,
+    detail: runidOk ? `all ${events.length} event(s) carry run ${runId}` : "an event carries a different runId",
+  });
+
+  // Exactly one terminal verdict event, and it is the last.
+  const verdictEvents = events.filter((e) => e.type === "verdict");
+  const last = events[events.length - 1];
+  const terminalOk = verdictEvents.length === 1 && last !== undefined && last.type === "verdict";
+  checks.push({
+    name: "terminal-verdict",
+    ok: terminalOk,
+    detail: terminalOk
+      ? "single terminal verdict event, last"
+      : verdictEvents.length === 0
+        ? "no verdict event — the run never finalized"
+        : verdictEvents.length > 1
+          ? `${verdictEvents.length} verdict events — rollout was edited after finalization`
+          : "verdict event is not last",
+  });
+  if (!terminalOk || last === undefined || last.type !== "verdict") {
+    emitAudit({
+      ok: false,
+      runId,
+      path: read.path,
+      eventCount: events.length,
+      checks,
+      recordedVerdict: null,
+      replayedVerdict: null,
+    });
+  }
+  const document = last.document;
+
+  // The verdict document carries the fields replay needs.
+  const docOk =
+    typeof document.verdict === "string" &&
+    (document.verdict === "pass" || document.verdict === "fail" || document.verdict === "needs-human") &&
+    Array.isArray(document.evidence) &&
+    typeof document.headSha === "string" &&
+    document.runId === runId;
+  checks.push({
+    name: "verdict-document",
+    ok: docOk,
+    detail: docOk ? "verdict/evidence/headSha/runId present" : "document is missing or malformed",
+  });
+  if (!docOk) {
+    emitAudit({ ok: false, runId, path: read.path, eventCount: events.length, checks, recordedVerdict: null, replayedVerdict: null });
+  }
+
+  // Head-sha consistency: the run started on the commit the verdict claims.
+  const headShaOk =
+    startedEvent !== undefined && startedEvent.type === "gate.started" && document.headSha === startedEvent.headSha;
+  checks.push({
+    name: "head-sha-consistent",
+    ok: headShaOk,
+    detail: headShaOk
+      ? `head ${document.headSha.slice(0, 12)}…`
+      : "gate.started headSha does not match the verdict document",
+  });
+
+  // Replay: re-derive the verdict from the document's evidence alone.
+  const configuredFromEvents = document.evidence.filter(
+    (e) => e.stage !== "ingest" && e.stage !== "hooks" && e.status !== "skip",
+  ).length;
+  let expected: Verdict = assembleVerdict(document.evidence, {
+    runId: document.runId,
+    headSha: document.headSha,
+  }).verdict;
+  if (configuredFromEvents === 0) {
+    // Zero-gate guard re-application — a guarded run never passes, and the
+    // guard lives outside assembleVerdict, so replay must re-apply it.
+    expected = "needs-human";
+  }
+  if (document.override !== undefined && document.verdict === "pass" && expected === "fail") {
+    expected = "pass"; // override-downgrade consistency
+  }
+
+  // Directional consistency: only PASS is a trust claim — it must be earned by
+  // the evidence (or an approved override). fail / needs-human are conservative
+  // routings: the replay may derive a less conservative verdict and still be
+  // consistent (e.g. a fix-loop provider-error routes to needs-human while the
+  // evidence still shows the failed gates). A recorded pass that the evidence
+  // does not support is the one outcome the audit exists to catch.
+  const replayOk =
+    document.verdict === "pass" ? expected === "pass" : document.verdict === "fail" ? expected !== "pass" : true;
+  checks.push({
+    name: "replay-matches",
+    ok: replayOk,
+    detail: `recorded "${document.verdict}" · replayed "${expected}"${
+      document.override !== undefined ? ` · override by ${document.override.approver}` : ""
+    }`,
+  });
+
+  emitAudit({
+    ok: checks.every((c) => c.ok),
+    runId,
+    path: read.path,
+    eventCount: events.length,
+    checks,
+    recordedVerdict: document.verdict,
+    replayedVerdict: expected,
+    ...(document.override !== undefined ? { overrideApplied: document.override } : {}),
+  });
+}
+
+// ── main ─────────────────────────────────────────────────────────────────
+
+async function main(): Promise<void> {
+  const opts = parseArgs(process.argv.slice(2));
+  switch (opts.cmd) {
+    case "gate":
+      await cmdGate(opts);
+      break;
+    case "init":
+      cmdInit(opts);
+      break;
+    case "override":
+      cmdOverride(opts, opts.positional ?? []);
+      break;
+    case "audit":
+      cmdAudit(opts);
+      break;
+    default:
+      log(HELP);
+      process.exit(EXIT_CONFIG_ERROR);
+      break;
+  }
+}
+
+main().catch((err) => {
+  log(`internal error: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`);
+  process.exit(EXIT_CONFIG_ERROR);
+});

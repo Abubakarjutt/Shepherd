@@ -1,0 +1,60 @@
+# Example GitHub Actions workflow for Shepherd.
+# Copy into .github/workflows/shepherd.yml in a repository you want to gate.
+
+name: shepherd gate
+
+on:
+  pull_request:
+
+# REQUIRED: the shepherd-gate check is posted with the workflow's token.
+permissions:
+  contents: read
+  checks: write
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    # Optional: API key for Shepherd's auto-fix loop and AI-review gate
+    # (config: enforcement: enforce + providers / gates.aiReview). Without it,
+    # failing verdicts stay failing with a transparent "auto-fix unavailable"
+    # reason and the AI-review gate errors → needs-human — no silent passes.
+    env:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      # Diff-dependent gates (diff coverage, AI review) measure the PR against
+      # its base — the event payload carries it.
+      SHEPHERD_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+    steps:
+      # Pin third-party actions to commit SHAs, not tags (M4 hardening,
+      # PRGate pattern): a tag can be re-pointed by its maintainer, so the
+      # tag alone is not a trust anchor. Resolve the tag to its commit SHA
+      # (e.g. `gh api repos/actions/checkout/git/ref/tags/v4`) and pin that,
+      # keeping the tag as a comment for readability.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # Change specs (G0): a `Spec: <id>` line in the PR description names the
+      # spec at .shepherd/specs/<id>.md that this PR is reviewed against. With
+      # SHEPHERD_BASE_SHA set, Shepherd reads the spec from the BASE ref (git
+      # show), so the PR branch cannot tamper with the spec it is judged by.
+      - name: detect change spec
+        id: spec
+        run: |
+          body=$(jq -r '.pull_request.body // ""' "$GITHUB_EVENT_PATH")
+          id=$(printf '%s\n' "$body" \
+            | grep -m1 -E '^[[:space:]]*Spec:[[:space:]]*[a-z0-9-]+' \
+            | sed -E 's/^[[:space:]]*Spec:[[:space:]]*//')
+          echo "spec_id=$id" >> "$GITHUB_OUTPUT"
+
+      # Pin Shepherd itself the same way — to a release commit SHA, not @main:
+      #   your-org/shepherd@<release-sha>  # v0.x.y
+      # The gate runs untrusted PR code; pinning the verifier too keeps the
+      # whole chain auditable.
+      - uses: your-org/shepherd@main
+        env:
+          # Blank/absent → no spec review (the gate still runs); a named but
+          # missing/unparseable spec errors ingest → needs-human.
+          SHEPHERD_SPEC: ${{ steps.spec.outputs.spec_id }}
+        with:
+          config-path: ".shepherd.yaml"
+          sandbox: docker        # isolated, network off — use for untrusted PR code
+          image: bun:1.3         # toolchain image matching your gate commands
+          mode: report-only      # stage safely; flip to enforce once trust is earned

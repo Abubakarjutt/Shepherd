@@ -1,0 +1,382 @@
+/**
+ * runAgentTurn tests — the inner tool-use loop. ALL mocks; no live API calls.
+ *
+ * Covers: stop_reason dispatch before tool execution (refusal / max_tokens /
+ * pause_turn / tool_use / end_turn / unexpected), single-user-message tool
+ * results, client-owned input validation (INVALID_JSON + schema errors),
+ * permission denials as feedback, retry caps, loop guards, unknown tools,
+ * and throwing tools coming back as is_error results (never dropped).
+ */
+
+import { test, expect, afterAll } from "bun:test";
+import { mkdtempSync, rmSync, existsSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type Anthropic from "@anthropic-ai/sdk";
+import { runAgentTurn } from "../src/loop/step";
+import type { AgentTurnOptions } from "../src/loop/step";
+import { LoopGuards } from "../src/loop/guards";
+import { workspaceTools } from "../src/tools";
+import type { ToolExecutor } from "../src/tools";
+import { ProviderError } from "../src/providers";
+import { MockProvider, mockMessage, toolUseBlock } from "./mockProvider";
+import type { SessionEvent } from "../src/types";
+
+const root = mkdtempSync(join(tmpdir(), "shepherd-step-"));
+afterAll(() => rmSync(root, { recursive: true, force: true }));
+
+const tools = workspaceTools({ root, sandbox: { mode: "local", network: "none" } });
+
+/** A tool whose execute() throws — unexpected failures must come back as is_error results. */
+const boomTool: ToolExecutor = {
+  name: "boom",
+  definition: {
+    name: "boom",
+    description: "always throws",
+    input_schema: { type: "object", properties: {}, required: [] },
+  },
+  execute: async () => {
+    throw new Error("boom failed");
+  },
+};
+
+function makeOptions(
+  provider: MockProvider,
+  messages: Anthropic.Beta.BetaMessageParam[],
+  overrides: Partial<AgentTurnOptions> = {},
+): AgentTurnOptions {
+  return {
+    provider,
+    system: "You are Shepherd's fix agent.",
+    messages,
+    tools,
+    permissions: [],
+    guards: new LoopGuards({ enabled: true, maxIterations: 1, loopWindow: 10, loopMaxRepeats: 5 }),
+    runId: "run_test",
+    sessionId: "sess_test",
+    ...overrides,
+  };
+}
+
+const userMsg = (): Anthropic.Beta.BetaMessageParam[] => [{ role: "user", content: "go" }];
+
+test("end_turn completes with the assistant turn appended", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(mockMessage());
+  const messages = userMsg();
+  const result = await runAgentTurn(makeOptions(provider, messages));
+  expect(result.status).toBe("completed");
+  expect(result.steps).toBe(1);
+  expect(result.toolCalls).toBe(0);
+  expect(messages.length).toBe(2);
+  expect(messages[1]?.role).toBe("assistant");
+});
+
+test("tool_use executes and returns results in a SINGLE user message", async () => {
+  await writeFile(join(root, "note.txt"), "alpha\nbeta\ngamma");
+  const provider = new MockProvider();
+  provider.enqueue(
+    mockMessage({
+      stop_reason: "tool_use",
+      content: [toolUseBlock("tu_1", "read_file", { path: "note.txt", offset: null, limit: null })],
+    }),
+  );
+  provider.enqueue(mockMessage());
+  const messages = userMsg();
+  const events: SessionEvent[] = [];
+  const result = await runAgentTurn(makeOptions(provider, messages, { onEvent: (e) => events.push(e) }));
+  expect(result.status).toBe("completed");
+  expect(result.steps).toBe(2);
+  expect(result.toolCalls).toBe(1);
+  // user, assistant(tool_use), user(tool_results), assistant(end_turn)
+  expect(messages.length).toBe(4);
+  expect(messages[2]?.role).toBe("user");
+  const blocks = messages[2]?.content as Anthropic.Beta.BetaToolResultBlockParam[];
+  expect(Array.isArray(blocks)).toBe(true);
+  expect(blocks.length).toBe(1);
+  expect(blocks[0]?.tool_use_id).toBe("tu_1");
+  expect(blocks[0]?.type).toBe("tool_result");
+  expect(String(blocks[0]?.content)).toContain("1|alpha");
+  expect(events.filter((e) => e.type === "model.step").length).toBe(2);
+  expect(events.some((e) => e.type === "tool.call" && e.tool === "read_file")).toBe(true);
+  expect(events.some((e) => e.type === "tool.result" && e.ok === true)).toBe(true);
+});
+
+test("parallel tool_use blocks return together, in order, in one user message", async () => {
+  await writeFile(join(root, "a.txt"), "AAA");
+  await writeFile(join(root, "b.txt"), "BBB");
+  const provider = new MockProvider();
+  provider.enqueue(
+    mockMessage({
+      stop_reason: "tool_use",
+      content: [
+        toolUseBlock("tu_a", "read_file", { path: "a.txt", offset: null, limit: null }),
+        toolUseBlock("tu_b", "read_file", { path: "b.txt", offset: null, limit: null }),
+      ],
+    }),
+  );
+  provider.enqueue(mockMessage());
+  const messages = userMsg();
+  const result = await runAgentTurn(makeOptions(provider, messages));
+  expect(result.status).toBe("completed");
+  expect(result.toolCalls).toBe(2);
+  // user, assistant(tool_use ×2), user(tool_results ×2), assistant(end_turn)
+  expect(messages.length).toBe(4);
+  const blocks = messages[2]?.content as Anthropic.Beta.BetaToolResultBlockParam[];
+  expect(blocks.length).toBe(2);
+  expect(blocks[0]?.tool_use_id).toBe("tu_a");
+  expect(blocks[1]?.tool_use_id).toBe("tu_b");
+});
+
+test("unparseable tool input becomes an INVALID_JSON tool_result — never executed", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(mockMessage({ stop_reason: "tool_use", content: [toolUseBlock("tu_bad", "read_file", "not json")] }));
+  provider.enqueue(mockMessage());
+  const messages = userMsg();
+  const events: SessionEvent[] = [];
+  const result = await runAgentTurn(makeOptions(provider, messages, { onEvent: (e) => events.push(e) }));
+  expect(result.status).toBe("completed");
+  const blocks = messages[2]?.content as Anthropic.Beta.BetaToolResultBlockParam[];
+  expect(blocks[0]?.is_error).toBe(true);
+  expect(JSON.parse(String(blocks[0]?.content)).INVALID_JSON).toBe("not json");
+  // Validation failed before execution: no tool.call event, only a failed tool.result.
+  expect(events.some((e) => e.type === "tool.call")).toBe(false);
+  expect(events.some((e) => e.type === "tool.result" && e.ok === false)).toBe(true);
+});
+
+test("schema-invalid tool input is fed back as an error result", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(
+    mockMessage({ stop_reason: "tool_use", content: [toolUseBlock("tu_t", "read_file", { path: 123, offset: null, limit: null })] }),
+  );
+  provider.enqueue(mockMessage());
+  const messages = userMsg();
+  const result = await runAgentTurn(makeOptions(provider, messages));
+  expect(result.status).toBe("completed");
+  const blocks = messages[2]?.content as Anthropic.Beta.BetaToolResultBlockParam[];
+  expect(blocks[0]?.is_error).toBe(true);
+  expect(String(blocks[0]?.content)).toContain("expected type string");
+});
+
+test("permission denial blocks execution and feeds feedback", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(
+    mockMessage({ stop_reason: "tool_use", content: [toolUseBlock("tu_w", "write_file", { path: "secret.txt", content: "x" })] }),
+  );
+  provider.enqueue(mockMessage());
+  const messages = userMsg();
+  const events: SessionEvent[] = [];
+  const result = await runAgentTurn(
+    makeOptions(provider, messages, {
+      permissions: [{ action: "write_file", resource: "secret.txt", effect: "deny" }],
+      onEvent: (e) => events.push(e),
+    }),
+  );
+  expect(result.status).toBe("completed");
+  const blocks = messages[2]?.content as Anthropic.Beta.BetaToolResultBlockParam[];
+  expect(blocks[0]?.is_error).toBe(true);
+  expect(String(blocks[0]?.content)).toContain("denied by permission rule");
+  expect(existsSync(join(root, "secret.txt"))).toBe(false);
+  // The denial is still reported as a call + failed result (the model sees the attempt).
+  expect(events.some((e) => e.type === "tool.call")).toBe(true);
+  expect(events.some((e) => e.type === "tool.result" && e.ok === false)).toBe(true);
+});
+
+test("refusal stops the turn without executing tools", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(
+    mockMessage({
+      stop_reason: "refusal",
+      content: [toolUseBlock("tu_r", "read_file", { path: "note.txt", offset: null, limit: null })],
+    }),
+  );
+  const messages = userMsg();
+  const result = await runAgentTurn(makeOptions(provider, messages));
+  expect(result.status).toBe("refused");
+  expect(result.reason).toBe("model refused this turn (stop_reason: refusal) — tools were not executed");
+  expect(result.toolCalls).toBe(0);
+  expect(result.steps).toBe(1);
+  expect(messages.length).toBe(1); // nothing appended
+});
+
+test("truncated tool turn is re-issued with feedback (not executed)", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(
+    mockMessage({ stop_reason: "max_tokens", content: [toolUseBlock("tu_t", "read_file", { path: "note.txt", offset: null, limit: null })] }),
+  );
+  provider.enqueue(mockMessage());
+  const messages = userMsg();
+  const result = await runAgentTurn(makeOptions(provider, messages));
+  expect(result.status).toBe("completed");
+  expect(result.steps).toBe(2);
+  expect(result.toolCalls).toBe(0);
+  expect(messages.length).toBe(4);
+  expect(messages[1]?.role).toBe("assistant");
+  expect(messages[2]?.role).toBe("user");
+  expect(String(messages[2]?.content)).toContain("truncated by the max_tokens limit");
+  expect(messages[3]?.role).toBe("assistant");
+});
+
+test("consecutive truncated tool turns hit the retry cap", async () => {
+  const provider = new MockProvider();
+  for (let i = 0; i < 3; i++) {
+    provider.enqueue(
+      mockMessage({ stop_reason: "max_tokens", content: [toolUseBlock(`tu_${i}`, "read_file", { path: "note.txt", offset: null, limit: null })] }),
+    );
+  }
+  const messages = userMsg();
+  const result = await runAgentTurn(makeOptions(provider, messages));
+  expect(result.status).toBe("retries-exhausted");
+  expect(result.reason).toBe("turn truncated by max_tokens 3 times in a row");
+  expect(result.steps).toBe(3);
+  expect(result.toolCalls).toBe(0);
+});
+
+test("text-only truncation completes the turn", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(mockMessage({ stop_reason: "max_tokens", content: [{ type: "text", text: "partial answer", citations: null }] }));
+  const messages = userMsg();
+  const result = await runAgentTurn(makeOptions(provider, messages));
+  expect(result.status).toBe("completed");
+  expect(result.reason).toBe("final response truncated by max_tokens (no tools executed)");
+  expect(result.steps).toBe(1);
+  expect(messages.length).toBe(2);
+});
+
+test("pause_turn re-issues the turn", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(mockMessage({ stop_reason: "pause_turn", content: [{ type: "text", text: "thinking...", citations: null }] }));
+  provider.enqueue(mockMessage());
+  const messages = userMsg();
+  const result = await runAgentTurn(makeOptions(provider, messages));
+  expect(result.status).toBe("completed");
+  expect(result.steps).toBe(2);
+});
+
+test("pause_turn re-issues hit the cap", async () => {
+  const provider = new MockProvider();
+  for (let i = 0; i < 3; i++) {
+    provider.enqueue(mockMessage({ stop_reason: "pause_turn", content: [{ type: "text", text: "thinking...", citations: null }] }));
+  }
+  const messages = userMsg();
+  const result = await runAgentTurn(makeOptions(provider, messages));
+  expect(result.status).toBe("retries-exhausted");
+  expect(result.reason).toBe("pause_turn re-issues hit the cap (2)");
+  expect(result.steps).toBe(3);
+});
+
+test("connection drops are re-issued up to the cap, then surface", async () => {
+  // Two drops + a successful turn → completed after 3 steps.
+  const ok = new MockProvider();
+  ok.enqueueError(new ProviderError("connection", "socket dropped"));
+  ok.enqueueError(new ProviderError("connection", "socket dropped"));
+  ok.enqueue(mockMessage());
+  const r1 = await runAgentTurn(makeOptions(ok, userMsg()));
+  expect(r1.status).toBe("completed");
+  expect(r1.steps).toBe(3);
+
+  // Three drops → provider-error on the third (cap = 2 consecutive retries).
+  const bad = new MockProvider();
+  for (let i = 0; i < 3; i++) bad.enqueueError(new ProviderError("connection", "socket dropped"));
+  const r2 = await runAgentTurn(makeOptions(bad, userMsg()));
+  expect(r2.status).toBe("provider-error");
+  expect(r2.reason).toBe("provider error (connection): socket dropped");
+  expect(r2.steps).toBe(3);
+});
+
+test("typed provider errors are not retried", async () => {
+  const provider = new MockProvider();
+  provider.enqueueError(new ProviderError("authentication", "invalid api key"));
+  const result = await runAgentTurn(makeOptions(provider, userMsg()));
+  expect(result.status).toBe("provider-error");
+  expect(result.reason).toBe("provider error (authentication): invalid api key");
+  expect(result.steps).toBe(1);
+});
+
+test("unexpected stop_reason surfaces as provider-error", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(mockMessage({ stop_reason: null }));
+  const result = await runAgentTurn(makeOptions(provider, userMsg()));
+  expect(result.status).toBe("provider-error");
+  expect(result.reason).toBe("model stopped unexpectedly (stop_reason: null)");
+  expect(result.steps).toBe(1);
+});
+
+test("repeated tool calls trip the stuck guard mid-turn; results are dropped", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(
+    mockMessage({
+      stop_reason: "tool_use",
+      content: [
+        toolUseBlock("tu_1", "read_file", { path: "note.txt", offset: null, limit: null }),
+        toolUseBlock("tu_2", "read_file", { path: "note.txt", offset: null, limit: null }),
+      ],
+    }),
+  );
+  const guards = new LoopGuards({ enabled: true, maxIterations: 1, loopWindow: 10, loopMaxRepeats: 2 });
+  const messages = userMsg();
+  const result = await runAgentTurn(makeOptions(provider, messages, { guards }));
+  expect(result.status).toBe("guard-stop");
+  expect(result.reason).toContain("repeated 2 times");
+  expect(result.toolCalls).toBe(1);
+  expect(messages.length).toBe(2); // assistant appended, tool results dropped
+});
+
+test("token budget guard stops the turn before tools run", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(mockMessage()); // default usage: 100 input + 50 output = 150 > 100
+  const guards = new LoopGuards({ enabled: true, maxIterations: 1, loopWindow: 10, loopMaxRepeats: 5, tokenBudget: 100 });
+  const result = await runAgentTurn(makeOptions(provider, userMsg(), { guards }));
+  expect(result.status).toBe("guard-stop");
+  expect(result.reason).toBe("token budget exceeded (150 > 100) — stopping fix loop");
+  expect(result.steps).toBe(1);
+  expect(result.toolCalls).toBe(0);
+});
+
+test("wall-clock guard stops before the first step", async () => {
+  const provider = new MockProvider();
+  const guards = new LoopGuards(
+    { enabled: true, maxIterations: 1, loopWindow: 10, loopMaxRepeats: 5, wallClockTimeoutMs: 1000 },
+    Date.now() - 5000,
+  );
+  const result = await runAgentTurn(makeOptions(provider, userMsg(), { guards }));
+  expect(result.status).toBe("guard-stop");
+  expect(result.steps).toBe(0);
+  expect(result.toolCalls).toBe(0);
+});
+
+test("unknown tool name is fed back, never dropped", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(mockMessage({ stop_reason: "tool_use", content: [toolUseBlock("tu_u", "frobnicate", {})] }));
+  provider.enqueue(mockMessage());
+  const messages = userMsg();
+  const events: SessionEvent[] = [];
+  const result = await runAgentTurn(makeOptions(provider, messages, { onEvent: (e) => events.push(e) }));
+  expect(result.status).toBe("completed");
+  expect(result.steps).toBe(2);
+  const blocks = messages[2]?.content as Anthropic.Beta.BetaToolResultBlockParam[];
+  expect(blocks[0]?.is_error).toBe(true);
+  expect(String(blocks[0]?.content)).toBe(
+    "unknown tool 'frobnicate' — available tools: read_file, write_file, edit_file, run_command",
+  );
+  expect(events.some((e) => e.type === "tool.call")).toBe(false);
+  expect(events.some((e) => e.type === "tool.result" && e.ok === false)).toBe(true);
+});
+
+test("a tool that throws comes back as an is_error result", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(mockMessage({ stop_reason: "tool_use", content: [toolUseBlock("tu_b", "boom", {})] }));
+  provider.enqueue(mockMessage());
+  const messages = userMsg();
+  const events: SessionEvent[] = [];
+  const result = await runAgentTurn(
+    makeOptions(provider, messages, { tools: [...tools, boomTool], onEvent: (e) => events.push(e) }),
+  );
+  expect(result.status).toBe("completed");
+  const blocks = messages[2]?.content as Anthropic.Beta.BetaToolResultBlockParam[];
+  expect(blocks[0]?.is_error).toBe(true);
+  expect(String(blocks[0]?.content)).toBe("boom failed");
+  expect(events.some((e) => e.type === "tool.call" && e.tool === "boom")).toBe(true);
+  expect(events.some((e) => e.type === "tool.result" && e.ok === false)).toBe(true);
+});

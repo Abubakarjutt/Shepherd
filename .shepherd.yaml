@@ -1,0 +1,21 @@
+# Shepherd dogfoods itself: this repo is gated by its own harness.
+# `local` mode for dev-machine runs; CI (action.yml) overrides to docker via inputs.
+
+sandbox:
+  mode: local
+  timeoutMs: 600000
+
+gates:
+  tests:
+    # research/** MUST be ignored: bun test discovery does not respect
+    # .gitignore, and research/repos holds third-party clones whose test
+    # files must never be executed by Shepherd's own gate.
+    command: "bun test --path-ignore-patterns 'research/**'"
+  typecheck:
+    command: "bun run typecheck"
+  security:
+    enabled: true
+    allowlist:
+      - "tests/security-fixtures/**"
+
+enforcement: report-only

@@ -1,0 +1,133 @@
+name: "shepherd-gate"
+description: "Mandatory verification gates: runs tests/lint/typecheck/security in a sandbox and posts a shepherd-gate check with a machine-readable verdict."
+
+inputs:
+  config-path:
+    description: "Path to the Shepherd config, relative to the repository root"
+    required: false
+    default: ".shepherd.yaml"
+  sandbox:
+    description: "docker | local — docker isolates gate runs with the network off (recommended for untrusted PR code)"
+    required: false
+    default: "docker"
+  image:
+    description: "Docker image providing the toolchain for gate commands (required when sandbox=docker)"
+    required: false
+    default: ""
+  mode:
+    description: "report-only | enforce — workflow-level enforcement: enforce fails this workflow when the gate exits non-zero. Auto-fix behavior is configured in .shepherd.yaml (enforcement: enforce enables the fix loop) — this input does not control it."
+    required: false
+    default: "report-only"
+  fix:
+    description: "true | false — allow Shepherd to run the auto-fix loop on failing verdicts (only takes effect when the config sets enforcement: enforce and a provider with an API key). false passes --no-fix."
+    required: false
+    default: "true"
+
+runs:
+  using: "composite"
+  steps:
+    # Pinned to a commit SHA (M4 hardening): a moving tag can be re-pointed,
+    # so a tag alone is not a trust anchor. 0c5077e… is the commit the v2
+    # tag points at; bump deliberately, with the SHA, when upgrading.
+    - name: Set up Bun
+      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+      with:
+        bun-version: "1.3.14"
+
+    # Shepherd's only runtime dependency is the official Anthropic SDK
+    # (@anthropic-ai/sdk), used by the auto-fix loop and the AI-review gate.
+    # The install step verifies the lockfile and skips dependency lifecycle
+    # scripts (--ignore-scripts): a gate runner has no build step that needs
+    # them, so not executing them removes a whole supply-chain attack surface.
+    - name: Install Shepherd dependencies
+      shell: bash
+      run: |
+        cd "$GITHUB_ACTION_PATH"
+        bun install --frozen-lockfile --ignore-scripts
+
+    - name: Run gates
+      id: gate
+      shell: bash
+      env:
+        CONFIG_PATH: ${{ inputs.config-path }}
+        SANDBOX_MODE: ${{ inputs.sandbox }}
+        GATE_IMAGE: ${{ inputs.image }}
+        FIX: ${{ inputs.fix }}
+        # Auto-fix loop AND AI-review gate: the API key is read from the env
+        # var named by providers.<name>.apiKeyEnv in .shepherd.yaml (default:
+        # ANTHROPIC_API_KEY). Expose it at the job level in your calling
+        # workflow:
+        #   env:
+        #     ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        # If the key is absent, Shepherd degrades transparently: the verdict
+        # stays fail (auto-fix unavailable) and the AI-review gate errors →
+        # needs-human. No silent passes either way.
+        #
+        # Diff-dependent gates (diff coverage, AI review) need a base ref:
+        #   SHEPHERD_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        # Change specs: SHEPHERD_SPEC names .shepherd/specs/<id>.md extracted
+        # from the PR description's `Spec: <id>` line (see docs/example-workflow.yml).
+      run: |
+        args=(gate --cwd "$GITHUB_WORKSPACE" --config "$CONFIG_PATH" --sandbox "$SANDBOX_MODE" --json-out "$RUNNER_TEMP/shepherd-verdict.json")
+        if [ -n "$GATE_IMAGE" ]; then args+=(--image "$GATE_IMAGE"); fi
+        if [ "$FIX" = "false" ]; then args+=(--no-fix); fi
+        set +e
+        bun run "$GITHUB_ACTION_PATH/src/index.ts" "${args[@]}"
+        code=$?
+        set -e
+        echo "gate_exit=$code" >> "$GITHUB_OUTPUT"
+        # This step never fails: the verdict is posted as a check below, and
+        # enforcement is applied in the final step according to `mode`.
+        exit 0
+
+    - name: Post shepherd-gate check
+      if: always()
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        VERDICT_FILE: ${{ runner.temp }}/shepherd-verdict.json
+        HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      run: |
+        if [ ! -f "$VERDICT_FILE" ]; then
+          echo "no verdict file produced — skipping check posting"
+          exit 0
+        fi
+        verdict=$(jq -r '.verdict // "error"' "$VERDICT_FILE")
+        case "$verdict" in
+          pass) conclusion="success" ;;
+          fail) conclusion="failure" ;;
+          needs-human) conclusion="action_required" ;;
+          *) conclusion="neutral" ;;
+        esac
+        jq -n \
+          --arg sha "$HEAD_SHA" \
+          --arg verdict "$verdict" \
+          --arg conclusion "$conclusion" \
+          --slurpfile v "$VERDICT_FILE" \
+          '{
+            name: "shepherd-gate",
+            head_sha: $sha,
+            status: "completed",
+            conclusion: $conclusion,
+            output: {
+              title: "shepherd-gate: \($verdict)",
+              summary: (
+                "verdict: \($verdict)"
+                + (if $v[0].reason then "\nreason: \($v[0].reason)" else "" end)
+                + "\n" + ((($v[0].evidence // []) | map("· \(.stage): \(.status)") | join("\n")))
+              )
+            }
+          }' > "$RUNNER_TEMP/shepherd-check.json"
+        gh api -X POST repos/"$GITHUB_REPOSITORY"/check-runs --input "$RUNNER_TEMP/shepherd-check.json"
+
+    - name: Apply enforcement mode
+      shell: bash
+      env:
+        GATE_EXIT: ${{ steps.gate.outputs.gate_exit }}
+        MODE: ${{ inputs.mode }}
+      run: |
+        if [ "$MODE" = "enforce" ] && [ "$GATE_EXIT" != "0" ]; then
+          echo "enforce mode: propagating gate exit code $GATE_EXIT"
+          exit "$GATE_EXIT"
+        fi
+        echo "report-only mode: workflow continues — branch protection on the shepherd-gate check decides blocking"
