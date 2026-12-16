@@ -5,11 +5,23 @@
  */
 
 import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { COMMAND_ACTION, isBannedRuleResource } from "../permissions/policy";
 import type { HookEntry, McpServerConfig, PermissionRule, ProviderEntryConfig, ShepherdConfig } from "../types";
 
 export const DEFAULT_CONFIG_PATH = ".shepherd.yaml";
+
+/**
+ * Global fallback config location: `~/.shepherd.yaml`. `$HOME` wins when set —
+ * Bun's `os.homedir()` snapshots it at startup, so a runtime-mutated `$HOME`
+ * (e.g. test isolation) is only honored by reading the env var directly.
+ * Used when the working directory has no project `.shepherd.yaml` — that is
+ * how `shepherd chat` works from any directory without per-project setup.
+ */
+export function globalConfigPath(): string {
+  return resolve(process.env.HOME || homedir(), DEFAULT_CONFIG_PATH);
+}
 
 export class ConfigError extends Error {
   constructor(message: string) {
@@ -124,17 +136,36 @@ export function defaultConfig(): ShepherdConfig {
 
 // ── Loader ───────────────────────────────────────────────────────────────
 
+/**
+ * Config resolution:
+ *   1. an explicit `path` is used as-is — a path the caller pointed at must
+ *      exist; it never silently swaps in another file;
+ *   2. otherwise the project config (`<baseDir>/.shepherd.yaml`) wins;
+ *   3. otherwise the global fallback (`~/.shepherd.yaml`) — so shepherd works
+ *      from any directory without per-project setup;
+ *   4. neither → ConfigError pointing at both options.
+ */
 export function loadConfig(path?: string, baseDir?: string): ShepherdConfig {
-  const p = resolve(baseDir ?? process.cwd(), path ?? DEFAULT_CONFIG_PATH);
-  const text = (() => {
-    try {
-      return readFileSync(p, "utf8");
-    } catch {
-      throw new ConfigError(
-        `config not found: ${p} — run \`shepherd init\` or copy .shepherd.example.yaml`,
-      );
-    }
-  })();
+  if (path !== undefined) return loadConfigFile(resolve(baseDir ?? process.cwd(), path), path);
+
+  const projectPath = resolve(baseDir ?? process.cwd(), DEFAULT_CONFIG_PATH);
+  if (existsSync(projectPath)) return loadConfigFile(projectPath, DEFAULT_CONFIG_PATH);
+
+  const globalPath = globalConfigPath();
+  if (existsSync(globalPath)) return loadConfigFile(globalPath, globalPath);
+
+  throw new ConfigError(
+    `config not found: ${projectPath} — run \`shepherd init\` here, \`shepherd init --global\` for ${globalPath}, or pass --config <path>`,
+  );
+}
+
+function loadConfigFile(p: string, displayPath: string): ShepherdConfig {
+  let text: string;
+  try {
+    text = readFileSync(p, "utf8");
+  } catch {
+    throw new ConfigError(`config not found: ${p}`);
+  }
 
   let raw: unknown;
   try {
@@ -143,7 +174,7 @@ export function loadConfig(path?: string, baseDir?: string): ShepherdConfig {
     throw new ConfigError(`invalid YAML in ${p}: ${err instanceof Error ? err.message : String(err)}`);
   }
 
-  return validateConfig(asMapping(raw, p), p);
+  return validateConfig(asMapping(raw, displayPath), displayPath);
 }
 
 export function validateConfig(raw: Record<string, unknown>, path = "<config>"): ShepherdConfig {
@@ -509,4 +540,30 @@ defaultModel: claude-opus-5-5    # Shepherd's default fix model — for kind: op
 #     # enabled: true          # false = configured but disabled
 
 approvers: []          # override approvers — who may run \`shepherd override <sha> <reason>\` (M4)
+`;
+
+// ── `shepherd init --global` template ────────────────────────────────────
+
+export const GLOBAL_CONFIG_TEMPLATE = `# Global Shepherd config — ~/.shepherd.yaml
+# Fallback used by any directory WITHOUT its own .shepherd.yaml. A project's
+# .shepherd.yaml always wins; --config <path> beats both.
+#
+# Deliberately provider-centric (no gates): \`shepherd gate\` verifies the
+# project it runs in, so gating a bare directory honestly reports "nothing
+# configured" instead of borrowing another project's setup.
+
+providers:
+  anthropic:               # BYOK — the API key is read from the named env var
+    apiKeyEnv: ANTHROPIC_API_KEY
+  # omlx:                    # any OpenAI-compatible server (oMLX, vLLM, Ollama, LM Studio)
+  #   kind: openai
+  #   baseUrl: "http://localhost:8000/v1"
+  #   model: "Qwen4-35B-A3B-oQ3e-mtp"   # required for kind: openai if defaultModel is unset
+defaultProvider: anthropic
+defaultModel: claude-opus-5-5
+
+# mcpServers:               # MCP servers (stdio) join \`shepherd chat\` from any directory
+#   filesystem:
+#     command: "npx"
+#     args: ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
 `;

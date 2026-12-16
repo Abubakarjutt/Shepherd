@@ -2,7 +2,7 @@ import { test, expect, afterAll } from "bun:test";
 import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CONFIG_TEMPLATE, ConfigError, loadConfig, validateConfig } from "../src/config";
+import { CONFIG_TEMPLATE, ConfigError, globalConfigPath, loadConfig, validateConfig } from "../src/config";
 
 const dir = await mkdtemp(join(tmpdir(), "shepherd-config-test-"));
 afterAll(() => rm(dir, { recursive: true, force: true }));
@@ -365,4 +365,79 @@ test("mcpServers validation rejects bad shapes loudly", () => {
   expect(() => validateConfig({ mcpServers: { s: { command: "x", env: { K: 5 } } } })).toThrow(/expected a string/);
   expect(() => validateConfig({ mcpServers: { s: { command: "x", enabled: "yes" } } })).toThrow(/expected a boolean/);
   expect(() => validateConfig({ mcpServers: { s: { command: "x", unknownKey: 1 } } })).toThrow(ConfigError);
+});
+
+// ── Config fallback chain: explicit --config → project .shepherd.yaml → ~/.shepherd.yaml ──
+
+/** Redirect $HOME for one test — os.homedir() honors it on POSIX, so the
+ * global-fallback path can be tested without touching the real home dir. */
+async function withHome<T>(homeDir: string, fn: () => Promise<T> | T): Promise<T> {
+  const prev = process.env.HOME;
+  process.env.HOME = homeDir;
+  try {
+    return await fn();
+  } finally {
+    if (prev === undefined) delete process.env.HOME;
+    else process.env.HOME = prev;
+  }
+}
+
+async function makeTempDir(prefix: string): Promise<string> {
+  return mkdtemp(join(tmpdir(), prefix));
+}
+
+test("globalConfigPath resolves ~/.shepherd.yaml under $HOME", async () => {
+  const homeDir = await makeTempDir("shepherd-home-");
+  await withHome(homeDir, () => {
+    expect(globalConfigPath()).toBe(join(homeDir, ".shepherd.yaml"));
+  });
+  await rm(homeDir, { recursive: true, force: true });
+});
+
+test("project config wins over the global fallback", async () => {
+  const projectDir = await makeTempDir("shepherd-proj-");
+  const homeDir = await makeTempDir("shepherd-home-");
+  await writeFile(join(projectDir, ".shepherd.yaml"), `gates:\n  tests:\n    command: "project-tests"\n`);
+  await writeFile(join(homeDir, ".shepherd.yaml"), `gates:\n  tests:\n    command: "global-tests"\n`);
+  await withHome(homeDir, () => {
+    expect(loadConfig(undefined, projectDir).gates.tests?.command).toBe("project-tests");
+  });
+  await rm(projectDir, { recursive: true, force: true });
+  await rm(homeDir, { recursive: true, force: true });
+});
+
+test("no project config → global ~/.shepherd.yaml fallback is used", async () => {
+  const projectDir = await makeTempDir("shepherd-proj-");
+  const homeDir = await makeTempDir("shepherd-home-");
+  await writeFile(join(homeDir, ".shepherd.yaml"), `gates:\n  tests:\n    command: "global-tests"\n`);
+  await withHome(homeDir, () => {
+    expect(loadConfig(undefined, projectDir).gates.tests?.command).toBe("global-tests");
+  });
+  await rm(projectDir, { recursive: true, force: true });
+  await rm(homeDir, { recursive: true, force: true });
+});
+
+test("explicit --config wins over both — and a missing explicit path never silently falls back", async () => {
+  const projectDir = await makeTempDir("shepherd-proj-");
+  const homeDir = await makeTempDir("shepherd-home-");
+  const custom = join(projectDir, "custom.yaml");
+  await writeFile(custom, `gates:\n  tests:\n    command: "custom-tests"\n`);
+  await writeFile(join(homeDir, ".shepherd.yaml"), `gates:\n  tests:\n    command: "global-tests"\n`);
+  await withHome(homeDir, () => {
+    expect(loadConfig(custom, projectDir).gates.tests?.command).toBe("custom-tests");
+    expect(() => loadConfig(join(projectDir, "nope.yaml"), projectDir)).toThrow(/config not found/);
+  });
+  await rm(projectDir, { recursive: true, force: true });
+  await rm(homeDir, { recursive: true, force: true });
+});
+
+test("neither project nor global config → ConfigError pointing at both fixes", async () => {
+  const projectDir = await makeTempDir("shepherd-proj-");
+  const homeDir = await makeTempDir("shepherd-home-");
+  await withHome(homeDir, () => {
+    expect(() => loadConfig(undefined, projectDir)).toThrow(/config not found/);
+    expect(() => loadConfig(undefined, projectDir)).toThrow(/shepherd init --global/);
+  });
+  await rm(projectDir, { recursive: true, force: true });
+  await rm(homeDir, { recursive: true, force: true });
 });

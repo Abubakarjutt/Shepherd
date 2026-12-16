@@ -16,7 +16,7 @@ import { resolve } from "node:path";
 import type Anthropic from "@anthropic-ai/sdk";
 import { appendOverride, findOverride, isValidSha, loadOverrides } from "./ci/overrides";
 import { loadSession } from "./chat/persistence";
-import { CONFIG_TEMPLATE, ConfigError, DEFAULT_CONFIG_PATH, loadConfig } from "./config";
+import { CONFIG_TEMPLATE, ConfigError, DEFAULT_CONFIG_PATH, GLOBAL_CONFIG_TEMPLATE, globalConfigPath, loadConfig } from "./config";
 import { detectBaseRef } from "./gates/diff";
 import { countConfiguredGates, runConfiguredGates } from "./gates/pipeline";
 import type { PipelineResult } from "./gates/pipeline";
@@ -58,6 +58,8 @@ interface CliOptions {
   print?: string;
   /** chat: --resume <sessionId> — continue a saved session (.shepherd/sessions/). */
   resume?: string;
+  /** init: --global — write ~/.shepherd.yaml (the global fallback config). */
+  global?: boolean;
   /** Positional args (override: <sha> <reason...>). */
   positional?: string[];
 }
@@ -71,12 +73,22 @@ Usage:
                              on a TTY also starts chat. --print runs one turn
                              headlessly and prints the reply to stdout.
   shepherd gate    [flags]   run mandatory quality gates, emit GateVerdict JSON
-  shepherd init    [flags]   write a starter .shepherd.yaml
+  shepherd init    [flags]   write a starter config — project .shepherd.yaml, or --global
   shepherd override <40-char-sha> <reason> --approver <name>
                              record an override downgrading a fail verdict for that commit
   shepherd audit   [--run <runId> | --latest]
                              replay a run's durable rollout (.shepherd/runs/) and verify
                              the recorded verdict against the evidence it contains
+
+config resolution (without --config): the project's .shepherd.yaml, falling back
+to the global ~/.shepherd.yaml — so \`shepherd chat\` works from any directory.
+A project config always wins; --config <path> beats both.
+
+init flags:
+  --global          write ~/.shepherd.yaml — the global fallback config
+                    (provider-centric; gates belong in per-project configs)
+  --config <path>   write the starter config at this path instead
+  --cwd <path>      directory for the default config path
 
 gate flags:
   --config <path>     config file (default: .shepherd.yaml)
@@ -157,6 +169,7 @@ function parseArgs(argv: string[]): CliOptions {
   if (flags.has("cwd")) opts.cwd = flags.get("cwd");
   if (flags.has("json-out")) opts.jsonOut = flags.get("json-out");
   if (flags.has("no-fix")) opts.noFix = true;
+  if (flags.has("global")) opts.global = true;
   if (flags.has("image")) opts.image = flags.get("image");
   if (flags.has("approver")) opts.approver = flags.get("approver");
   if (flags.has("run")) opts.run = flags.get("run");
@@ -600,14 +613,20 @@ function logEvent(event: SessionEvent, log: (msg: string) => void): void {
 // ── init ─────────────────────────────────────────────────────────────────
 
 function cmdInit(opts: CliOptions): void {
-  const target = resolve(opts.cwd ?? process.cwd(), opts.config ?? DEFAULT_CONFIG_PATH);
+  const target = opts.global
+    ? globalConfigPath()
+    : resolve(opts.cwd ?? process.cwd(), opts.config ?? DEFAULT_CONFIG_PATH);
   if (existsSync(target)) {
     log(`refusing to overwrite existing ${target}`);
     process.exit(EXIT_CONFIG_ERROR);
   }
-  writeFileSync(target, CONFIG_TEMPLATE);
+  writeFileSync(target, opts.global ? GLOBAL_CONFIG_TEMPLATE : CONFIG_TEMPLATE);
   log(`wrote ${target}`);
-  log("edit gate commands + sandbox.image, then run: shepherd gate");
+  log(
+    opts.global
+      ? "global config — its providers are the fallback for any directory without its own .shepherd.yaml"
+      : "edit gate commands + sandbox.image, then run: shepherd gate",
+  );
 }
 
 // ── override (M4) ───────────────────────────────────────────────────────
@@ -869,7 +888,7 @@ async function loadChatProvider(
   } catch (err) {
     if (err instanceof ConfigError) {
       log(`config error: ${err.message}`);
-      log(`hint: run \`shepherd init\` in ${cwd} to create a starter .shepherd.yaml`);
+      log(`hint: run \`shepherd init\` in ${cwd}, or \`shepherd init --global\` to create ~/.shepherd.yaml`);
       process.exit(EXIT_CONFIG_ERROR);
     }
     throw err;
@@ -885,7 +904,7 @@ async function loadChatProvider(
     throw err;
   }
   if (resolved === null) {
-    log("no providers configured — add a providers entry to .shepherd.yaml (see `shepherd init`)");
+    log("no providers configured — add a providers entry to .shepherd.yaml or ~/.shepherd.yaml (see `shepherd init`)");
     process.exit(EXIT_CONFIG_ERROR);
   }
   return { config, resolved };

@@ -31,6 +31,7 @@ same engine, permission policy, and guards as the gate.
 | M4 | Audit/replay, overrides, advanced tests (fuzz/property/mutation), hooks engine, hardened Action | **done** |
 | M5 | Interactive chat surface: ink TUI, approval seam, `--print` one-shot — harness-first positioning | **done** |
 | M6 | Harness parity: streaming display, `/model` provider switching, context compaction, AGENTS.md discovery, session persistence + `--resume`/`/resume`, skills, MCP servers | **done** |
+| — | Config resolution: project `.shepherd.yaml` → global `~/.shepherd.yaml` fallback (`shepherd init --global`) — `shepherd` works from any directory | **done** |
 
 ## Install
 
@@ -53,6 +54,7 @@ bun install
 
 ```sh
 shepherd init                   # writes .shepherd.yaml  (from source: bun run src/index.ts init)
+shepherd init --global          # writes ~/.shepherd.yaml — global fallback, so chat works from any directory
 shepherd chat                   # interactive TUI — needs a configured provider (see below)
 shepherd gate                   # runs the gates, prints the verdict
 ```
@@ -122,8 +124,11 @@ shepherd chat --resume <id> --print "continue where we left off"
 ```
 
 Chat needs a configured provider — `providers` + `defaultProvider` + `defaultModel` in
-`.shepherd.yaml` (see the provider section below) — and exits 3 with a pointer to
-`shepherd init` without one. The gate path never loads the TUI code (dynamic import).
+`.shepherd.yaml` (see the provider section below). Without `--config`, resolution is the
+project's `.shepherd.yaml` → the global `~/.shepherd.yaml` (`shepherd init --global`), so
+chat works from any directory; a project config always wins and an explicit `--config`
+beats both. Exits 3 with a pointer when no provider is found anywhere. The gate path
+never loads the TUI code (dynamic import).
 
 `shepherd gate` prints a machine-readable `GateVerdict` JSON on **stdout** (human logs go to
 **stderr**), and exits with:
@@ -177,6 +182,12 @@ providers:
 defaultProvider: omlx
 defaultModel: "Qwen4-35B-A3B-oQ3e-mtp"
 ```
+
+For chat that works from **any directory**, put the provider block in `~/.shepherd.yaml`
+(`shepherd init --global`) — it is the fallback whenever the current directory has no
+`.shepherd.yaml`. Keep the global config provider-centric: gates belong to the project, so
+`shepherd gate` in a bare directory honestly reports `needs-human` ("nothing configured")
+instead of borrowing another project's setup.
 
 The adapter translates at the Provider seam — Anthropic-shaped history/tools become an OpenAI
 request, the OpenAI response becomes a synthesized `BetaMessage` — so the agent loop, guards, and
