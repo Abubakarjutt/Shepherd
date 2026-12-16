@@ -19,3 +19,12 @@ gates:
       - "tests/security-fixtures/**"
 
 enforcement: report-only
+
+# Provider for the interactive chat surface (and fix loop / AI review if ever
+# enabled). Local oMLX server — free, user-requested; no API key needed.
+providers:
+  omlx:
+    kind: openai
+    baseUrl: "http://localhost:8000/v1"
+defaultProvider: omlx
+defaultModel: "Qwen4-35B-A3B-oQ3e-mtp"

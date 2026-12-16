@@ -33,6 +33,13 @@ export interface ProviderStepOptions {
   system: string;
   messages: Anthropic.Beta.BetaMessageParam[];
   tools: Anthropic.Beta.BetaTool[];
+  /**
+   * M6 live display: providers emit assistant TEXT deltas as they stream
+   * (Anthropic `contentBlockDelta.text_delta`; OpenAI SSE `delta.content`).
+   * Thinking/JSON-input deltas are not surfaced — the TUI status line covers
+   * tool progress. Optional: providers must behave identically without it.
+   */
+  onDelta?: (text: string) => void;
 }
 
 export interface ProviderStepResult {

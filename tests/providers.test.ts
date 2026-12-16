@@ -86,6 +86,55 @@ test("model override flows into the request", async () => {
   expect(client.calls[0]!.model).toBe("claude-sonnet-5-5");
 });
 
+// ── M6 streaming deltas ────────────────────────────────────────────────
+
+test("onDelta: text deltas stream live; thinking/JSON deltas stay internal", async () => {
+  const client = new MockStreamClient();
+  client.enqueue(
+    mockMessage({ content: [{ type: "text", text: "Hello world", citations: null }] }),
+    [
+      { type: "message_start" },
+      { type: "contentBlockStart", index: 0 },
+      { type: "contentBlockDelta", delta: { type: "thinking_delta", thinking: "hidden reasoning" } },
+      { type: "contentBlockDelta", delta: { type: "text_delta", text: "Hello " } },
+      { type: "contentBlockDelta", delta: { type: "input_json_delta", partial_json: '{"' } },
+      { type: "contentBlockDelta", delta: null }, // malformed delta — skipped, not fatal
+      { type: "contentBlockDelta", delta: { type: "text_delta", text: "world" } },
+      { type: "contentBlockStop" },
+      { type: "message_stop" },
+    ],
+  );
+  const provider = new AnthropicProvider({ client });
+  const deltas: string[] = [];
+  const result = await provider.step({ ...stepOptions, onDelta: (t) => deltas.push(t) });
+  expect(deltas).toEqual(["Hello ", "world"]);
+  // finalMessage() after iteration returns the accumulated message.
+  expect(result.message.content).toEqual([{ type: "text", text: "Hello world", citations: null }]);
+});
+
+test("no onDelta → the event stream is not iterated; final message still returned", async () => {
+  const client = new MockStreamClient();
+  client.enqueue(mockMessage());
+  const provider = new AnthropicProvider({ client });
+  const result = await provider.step(stepOptions);
+  expect(result.message.stop_reason).toBe("end_turn");
+  expect(result.message.content).toEqual([{ type: "text", text: "done", citations: null }]);
+});
+
+test("stream without an async iterator skips delta iteration safely", async () => {
+  // Older/structural mocks may expose finalMessage() without Symbol.asyncIterator;
+  // the provider's guard must not throw when onDelta is set.
+  const final = mockMessage();
+  const client = {
+    beta: { messages: { stream: () => ({ finalMessage: async () => final }) } },
+  } as unknown as import("../src/providers/types").StreamMessagesClient;
+  const provider = new AnthropicProvider({ client });
+  const deltas: string[] = [];
+  const result = await provider.step({ ...stepOptions, onDelta: (t) => deltas.push(t) });
+  expect(deltas).toEqual([]);
+  expect(result.message).toBe(final);
+});
+
 test("SDK errors classify into ProviderError kinds (most-specific-first chain)", async () => {
   const cases: Array<[unknown, ProviderErrorKind]> = [
     [new Anthropic.BadRequestError(400, {}, "bad", new Headers()), "bad-request"],

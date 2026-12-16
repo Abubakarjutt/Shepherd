@@ -5,6 +5,9 @@
  *   stays purely evidence-driven.
  * - `defaultProvider` selects among configured providers; otherwise the first
  *   configured entry wins.
+ * - `kind` selects the wire protocol: "anthropic" (default, BYOK via apiKeyEnv)
+ *   or "openai" (OpenAI-compatible servers — oMLX, vLLM, Ollama, LM Studio;
+ *   baseUrl + defaultModel required, Bearer auth opt-in via apiKeyEnv).
  * - A missing API-key env var raises ProviderResolutionError — loud, never
  *   silent (strict-config philosophy: a misconfiguration must not masquerade
  *   as "no fix attempted").
@@ -12,6 +15,7 @@
 
 import type { ShepherdConfig } from "../types";
 import { AnthropicProvider, DEFAULT_MODEL } from "./anthropic";
+import { OpenAICompatProvider } from "./openai";
 import type { Provider } from "./types";
 
 export class ProviderResolutionError extends Error {
@@ -25,17 +29,61 @@ export interface ResolvedProvider {
   /** Config key (e.g. "anthropic"). */
   name: string;
   provider: Provider;
+  /** Configured context window (tokens) — basis for chat compaction (M6).
+   *  Undefined = the session's built-in default. */
+  contextWindow?: number;
 }
 
-export function resolveProvider(config: ShepherdConfig): ResolvedProvider | null {
-  const names = Object.keys(config.providers);
-  const first = names[0];
-  if (first === undefined) return null;
-
-  const name = config.defaultProvider ?? first;
+/** Resolve one `providers` entry by config key. `entry.model` beats
+ *  `defaultModel`; either may be unset for kind anthropic (the provider's
+ *  built-in default wins), but kind openai requires one — there is no
+ *  universal default model id. */
+export function resolveProviderEntry(config: ShepherdConfig, name: string): ResolvedProvider {
   const entry = config.providers[name];
   if (entry === undefined) {
-    throw new ProviderResolutionError(`defaultProvider '${name}' is not present in providers`);
+    throw new ProviderResolutionError(`provider '${name}' is not present in providers`);
+  }
+
+  const kind = entry.kind ?? "anthropic";
+  const model = entry.model ?? config.defaultModel;
+  const withWindow = entry.contextWindow !== undefined ? { contextWindow: entry.contextWindow } : {};
+
+  if (kind === "openai") {
+    // OpenAI-compatible server (oMLX, vLLM, Ollama, LM Studio…): baseUrl and
+    // a model id are mandatory. Bearer auth is opt-in: enforced only when
+    // apiKeyEnv is configured (strict-config: set = required, unset = no auth).
+    if (entry.baseUrl === undefined || entry.baseUrl === "") {
+      throw new ProviderResolutionError(
+        `provider '${name}': kind "openai" requires baseUrl — the OpenAI-compatible server address (e.g. http://localhost:8000/v1)`,
+      );
+    }
+    if (model === undefined || model === "") {
+      throw new ProviderResolutionError(
+        `provider '${name}': kind "openai" requires a model — set the entry's \`model\` or the top-level \`defaultModel\` to the model id your server lists (GET ${entry.baseUrl.replace(/\/+$/, "")}/models)`,
+      );
+    }
+    let apiKey: string | undefined;
+    if (entry.apiKeyEnv !== undefined) {
+      const value = process.env[entry.apiKeyEnv];
+      if (value === undefined || value === "") {
+        throw new ProviderResolutionError(
+          `provider '${name}': environment variable ${entry.apiKeyEnv} is not set — add it to the CI job env`,
+        );
+      }
+      apiKey = value;
+    }
+    const provider = new OpenAICompatProvider({
+      model,
+      baseUrl: entry.baseUrl,
+      ...(apiKey !== undefined ? { apiKey } : {}),
+    });
+    return { name, provider, ...withWindow };
+  }
+
+  if (kind !== "anthropic") {
+    throw new ProviderResolutionError(
+      `provider '${name}': unknown kind '${kind}' — expected "anthropic" or "openai"`,
+    );
   }
 
   const apiKeyEnv = entry.apiKeyEnv ?? "ANTHROPIC_API_KEY";
@@ -49,12 +97,26 @@ export function resolveProvider(config: ShepherdConfig): ResolvedProvider | null
   const provider = new AnthropicProvider({
     apiKey,
     ...(entry.baseUrl !== undefined ? { baseUrl: entry.baseUrl } : {}),
-    ...(config.defaultModel !== undefined ? { model: config.defaultModel } : {}),
+    ...(model !== undefined ? { model } : {}),
   });
-  return { name, provider };
+  return { name, provider, ...withWindow };
+}
+
+export function resolveProvider(config: ShepherdConfig): ResolvedProvider | null {
+  const names = Object.keys(config.providers);
+  const first = names[0];
+  if (first === undefined) return null;
+
+  const name = config.defaultProvider ?? first;
+  if (config.providers[name] === undefined) {
+    throw new ProviderResolutionError(`defaultProvider '${name}' is not present in providers`);
+  }
+  return resolveProviderEntry(config, name);
 }
 
 export { DEFAULT_MODEL };
+export { OpenAICompatProvider, DEFAULT_MAX_TOKENS } from "./openai";
+export type { OpenAICompatProviderOptions } from "./openai";
 export type { Provider } from "./types";
 export { ProviderError } from "./types";
 export type { ProviderStepOptions, ProviderStepResult, StreamMessagesClient } from "./types";

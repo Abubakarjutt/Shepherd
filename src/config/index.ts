@@ -7,7 +7,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { COMMAND_ACTION, isBannedRuleResource } from "../permissions/policy";
-import type { HookEntry, PermissionRule, ShepherdConfig } from "../types";
+import type { HookEntry, McpServerConfig, PermissionRule, ProviderEntryConfig, ShepherdConfig } from "../types";
 
 export const DEFAULT_CONFIG_PATH = ".shepherd.yaml";
 
@@ -31,6 +31,7 @@ const TOP_LEVEL_KEYS = new Set([
   "providers",
   "defaultProvider",
   "defaultModel",
+  "mcpServers",
 ]);
 const GATE_KEYS = new Set(["tests", "lint", "typecheck", "build", "advanced", "security", "coverage", "aiReview"]);
 const COMMAND_GATE_KEYS = new Set(["command", "timeoutMs"]);
@@ -42,7 +43,8 @@ const HOOK_ENTRY_KEYS = new Set(["command", "timeoutMs"]);
 const SANDBOX_KEYS = new Set(["mode", "image", "network", "timeoutMs"]);
 const FIXLOOP_KEYS = new Set(["enabled", "maxIterations", "loopWindow", "loopMaxRepeats", "tokenBudget", "wallClockTimeoutMs"]);
 const PERMISSION_KEYS = new Set(["action", "resource", "effect"]);
-const PROVIDER_KEYS = new Set(["apiKeyEnv", "baseUrl"]);
+const PROVIDER_KEYS = new Set(["apiKeyEnv", "baseUrl", "kind", "model", "contextWindow"]);
+const MCP_SERVER_KEYS = new Set(["command", "args", "env", "timeoutMs", "enabled"]);
 const COMMAND_GATES = ["tests", "lint", "typecheck", "build", "advanced"] as const;
 
 // ── Validation helpers ───────────────────────────────────────────────────
@@ -342,21 +344,79 @@ export function validateConfig(raw: Record<string, unknown>, path = "<config>"):
     config.approvers = reqStringArray(raw, "approvers", path);
   }
 
-  // providers (BYOK)
+  // providers (BYOK / OpenAI-compatible servers)
   if (raw.providers !== undefined) {
     const providers = asMapping(raw.providers, `${path}:providers`);
-    const out: Record<string, { apiKeyEnv?: string; baseUrl?: string }> = {};
+    const out: Record<string, ProviderEntryConfig> = {};
     for (const [name, spec] of Object.entries(providers)) {
       const p = `${path}:providers.${name}`;
       const rec = asMapping(spec, p);
       assertKeys(rec, PROVIDER_KEYS, p);
       const apiKeyEnv = optString(rec, "apiKeyEnv", p);
       const baseUrl = optString(rec, "baseUrl", p);
+      const kind = optString(rec, "kind", p);
+      const model = optString(rec, "model", p);
+      const contextWindow = optNumber(rec, "contextWindow", p);
+      if (kind !== undefined && kind !== "anthropic" && kind !== "openai") {
+        throw new ConfigError(`${p}: kind must be "anthropic" or "openai" (got "${kind}")`);
+      }
+      if (contextWindow !== undefined && !Number.isInteger(contextWindow)) {
+        throw new ConfigError(`${p}: contextWindow must be an integer token count (got ${contextWindow})`);
+      }
       out[name] = {};
       if (apiKeyEnv !== undefined) out[name].apiKeyEnv = apiKeyEnv;
       if (baseUrl !== undefined) out[name].baseUrl = baseUrl;
+      if (kind !== undefined) out[name].kind = kind as "anthropic" | "openai";
+      if (model !== undefined) out[name].model = model;
+      if (contextWindow !== undefined) out[name].contextWindow = contextWindow;
     }
     config.providers = out;
+  }
+
+  // mcpServers (M6) — stdio MCP servers for the interactive chat surface
+  if (raw.mcpServers !== undefined) {
+    const servers = asMapping(raw.mcpServers, `${path}:mcpServers`);
+    const out: Record<string, McpServerConfig> = {};
+    for (const [name, spec] of Object.entries(servers)) {
+      const p = `${path}:mcpServers.${name}`;
+      if (!/^[a-zA-Z0-9_-]+$/.test(name)) {
+        throw new ConfigError(`${p}: server name must match [a-zA-Z0-9_-]+ (got "${name}")`);
+      }
+      const rec = asMapping(spec, p);
+      assertKeys(rec, MCP_SERVER_KEYS, p);
+      const command = reqString(rec, "command", p);
+      const rawArgs = rec["args"];
+      let args: string[] | undefined;
+      if (rawArgs !== undefined) {
+        if (!Array.isArray(rawArgs) || rawArgs.some((x) => typeof x !== "string")) {
+          throw new ConfigError(`${p}:args: expected an array of strings`);
+        }
+        args = rawArgs as string[];
+      }
+      let env: Record<string, string> | undefined;
+      const rawEnv = rec["env"];
+      if (rawEnv !== undefined) {
+        const envRec = asMapping(rawEnv, `${p}:env`);
+        env = {};
+        for (const [k, v] of Object.entries(envRec)) {
+          if (typeof v !== "string") throw new ConfigError(`${p}:env.${k}: expected a string`);
+          env[k] = v;
+        }
+      }
+      const timeoutMs = optNumber(rec, "timeoutMs", p);
+      let enabled: boolean | undefined;
+      if (rec["enabled"] !== undefined) {
+        if (typeof rec["enabled"] !== "boolean") throw new ConfigError(`${p}:enabled: expected a boolean`);
+        enabled = rec["enabled"] as boolean;
+      }
+      const entry: McpServerConfig = { command };
+      if (args !== undefined) entry.args = args;
+      if (env !== undefined) entry.env = env;
+      if (timeoutMs !== undefined) entry.timeoutMs = timeoutMs;
+      if (enabled !== undefined) entry.enabled = enabled;
+      out[name] = entry;
+    }
+    config.mcpServers = out;
   }
 
   if (raw.defaultProvider !== undefined) {
@@ -426,13 +486,27 @@ fixLoop:               # bounded auto-fix loop on fail verdicts (M2)
   enabled: true
   maxIterations: 3
 
-# BYOK provider for the fix loop — the API key is read from the named env var.
-# Without a provider entry, fail verdicts stay fail (no auto-fix attempted).
+# Provider for the fix loop + AI review. Without a provider entry, fail
+# verdicts stay fail (no auto-fix attempted, review routes to a human).
 providers:
-  anthropic:
+  anthropic:               # BYOK — the API key is read from the named env var
     apiKeyEnv: ANTHROPIC_API_KEY
+    # model: claude-opus-5-5        # optional per-entry model override (beats defaultModel)
+    # contextWindow: 200000        # optional — chat compaction threshold basis (tokens)
+  # omlx:                    # any OpenAI-compatible server (oMLX, vLLM, Ollama, LM Studio)
+  #   kind: openai
+  #   baseUrl: "http://localhost:8000/v1"
+  #   model: "Qwen4-35B-A3B-oQ3e-mtp"   # required for kind: openai if defaultModel is unset
+  #   # apiKeyEnv: OMLX_API_KEY   # optional Bearer auth — enforced only when set
 defaultProvider: anthropic
-defaultModel: claude-opus-5-5    # Shepherd's default fix model
+defaultModel: claude-opus-5-5    # Shepherd's default fix model — for kind: openai, the model id your server lists
+
+# mcpServers:               # MCP servers (stdio JSON-RPC) — their tools join \`shepherd chat\`
+#   filesystem:
+#     command: "npx"
+#     args: ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
+#     # timeoutMs: 60000       # per-request timeout (default 60s)
+#     # enabled: true          # false = configured but disabled
 
 approvers: []          # override approvers — who may run \`shepherd override <sha> <reason>\` (M4)
 `;

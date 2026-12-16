@@ -16,7 +16,7 @@ import type {
   StreamMessagesClient,
 } from "../src/providers/types";
 
-type QueuedStep = { message: Anthropic.Beta.BetaMessage } | { error: unknown };
+type QueuedStep = { message: Anthropic.Beta.BetaMessage; events?: unknown[] } | { error: unknown };
 
 /** Fill every required BetaUsage field (SDK 1.21.0 — all 12 are required). */
 export function mockUsage(overrides: Partial<Anthropic.Beta.BetaUsage> = {}): Anthropic.Beta.BetaUsage {
@@ -69,8 +69,10 @@ export class MockStreamClient implements StreamMessagesClient {
   readonly calls: Anthropic.Beta.MessageCreateParamsStreaming[] = [];
   private readonly queue: QueuedStep[] = [];
 
-  enqueue(message: Anthropic.Beta.BetaMessage): void {
-    this.queue.push({ message });
+  /** Queue one step's final message; optional `events` are replayed through
+   *  the returned stream's async iterator (M6 delta-display tests). */
+  enqueue(message: Anthropic.Beta.BetaMessage, events?: unknown[]): void {
+    this.queue.push(events !== undefined ? { message, events } : { message });
   }
 
   enqueueError(error: unknown): void {
@@ -82,7 +84,11 @@ export class MockStreamClient implements StreamMessagesClient {
       stream: (params: Anthropic.Beta.MessageCreateParamsStreaming): FinalMessageStream => {
         this.calls.push(params);
         const next = this.queue.shift();
+        let events: unknown[] = [];
+        if (next !== undefined && "message" in next && next.events !== undefined) events = next.events;
         return {
+          // Structural match of the SDK's MessageStream: async-iterable events
+          // AND finalMessage() — AnthropicProvider iterates when onDelta is set.
           finalMessage: async () => {
             if (next === undefined) {
               throw new Error("MockStreamClient: queue exhausted — enqueue a message before the next step");
@@ -90,7 +96,10 @@ export class MockStreamClient implements StreamMessagesClient {
             if ("error" in next) throw next.error;
             return next.message;
           },
-        };
+          [Symbol.asyncIterator]: async function* () {
+            for (const event of events) yield event;
+          },
+        } as FinalMessageStream;
       },
     },
   };
@@ -113,7 +122,9 @@ export class MockProvider implements Provider {
   }
 
   async step(options: ProviderStepOptions): Promise<ProviderStepResult> {
-    this.stepCalls.push(structuredClone(options));
+    // onDelta is a function — structuredClone can't clone it; record the rest.
+    const { onDelta: _onDelta, ...clonable } = options;
+    this.stepCalls.push(structuredClone(clonable));
     const next = this.queue.shift();
     if (next === undefined) {
       throw new Error("MockProvider: queue exhausted — enqueue a message before the next step");

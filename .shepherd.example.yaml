@@ -81,11 +81,34 @@ hooks:                    # M4 — run-level hooks (Claude Code-compatible proto
 
 approvers: []             # M4 — override approvers (required for `shepherd override`)
 
-# BYOK provider for the auto-fix loop and the AI-review gate — the API key is
-# read from the named env var. With no provider entry, fail verdicts stay fail
-# (no auto-fix attempted) and the AI-review gate errors → needs-human.
+# Provider for the auto-fix loop and the AI-review gate. With no provider
+# entry, fail verdicts stay fail (no auto-fix attempted) and the AI-review
+# gate errors → needs-human.
 providers:
-  anthropic:
+  anthropic:               # BYOK — the API key is read from the named env var
     apiKeyEnv: ANTHROPIC_API_KEY
+    # model: claude-opus-5-5        # optional per-entry model override
+    # contextWindow: 200000        # optional — chat compaction threshold
+                                   # (85% of this); defaults to 200_000
+  # Any OpenAI-compatible server works too — oMLX, vLLM, Ollama, LM Studio:
+  # omlx:
+  #   kind: openai
+  #   baseUrl: "http://localhost:8000/v1"
+  #   # apiKeyEnv: OMLX_API_KEY   # optional Bearer auth — enforced only when set
+  #   # model: Qwen4-35B-A3B-oQ3e-mtp
+  # For kind: openai, defaultModel must be the model id your server lists
+  # (GET {baseUrl}/models), e.g. "Qwen4-35B-A3B-oQ3e-mtp".
 defaultProvider: anthropic
 defaultModel: claude-opus-5-5   # Shepherd's default fix model
+
+# MCP servers (M6) — stdio servers started with `shepherd chat`; their tools are
+# merged into the session as mcp_<server>_<tool>. A server that fails to start
+# is logged and skipped — never fatal. enabled: false disables an entry.
+mcpServers: {}
+# mcpServers:
+#   fetch:
+#     command: "uvx"
+#     args: ["mcp-server-fetch"]
+#     env: {}                    # optional extra environment for the server
+#     timeoutMs: 30000          # optional per-call timeout
+#     enabled: true

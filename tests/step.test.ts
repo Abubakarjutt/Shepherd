@@ -20,6 +20,7 @@ import { LoopGuards } from "../src/loop/guards";
 import { workspaceTools } from "../src/tools";
 import type { ToolExecutor } from "../src/tools";
 import { ProviderError } from "../src/providers";
+import type { Provider, ProviderStepOptions } from "../src/providers";
 import { MockProvider, mockMessage, toolUseBlock } from "./mockProvider";
 import type { SessionEvent } from "../src/types";
 
@@ -379,4 +380,37 @@ test("a tool that throws comes back as an is_error result", async () => {
   expect(String(blocks[0]?.content)).toBe("boom failed");
   expect(events.some((e) => e.type === "tool.call" && e.tool === "boom")).toBe(true);
   expect(events.some((e) => e.type === "tool.result" && e.ok === false)).toBe(true);
+});
+
+test("onDelta: runAgentTurn passes the callback through to provider.step", async () => {
+  const deltas: string[] = [];
+  let receivedOnDelta: ((text: string) => void) | undefined;
+  const provider: Provider = {
+    name: "delta-mock",
+    model: "claude-opus-5-5",
+    async step(options: ProviderStepOptions) {
+      receivedOnDelta = options.onDelta;
+      options.onDelta?.("part1 ");
+      options.onDelta?.("part2");
+      return { message: mockMessage() };
+    },
+  };
+  // overrides replace the default provider, so no cast is needed.
+  const result = await runAgentTurn(
+    makeOptions(new MockProvider(), userMsg(), {
+      provider,
+      onDelta: (t) => deltas.push(t),
+    }),
+  );
+  expect(result.status).toBe("completed");
+  expect(typeof receivedOnDelta).toBe("function");
+  expect(deltas).toEqual(["part1 ", "part2"]);
+});
+
+test("runAgentTurn is unchanged when onDelta is not provided", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(mockMessage());
+  const result = await runAgentTurn(makeOptions(provider, userMsg()));
+  expect(result.status).toBe("completed");
+  expect(result.steps).toBe(1);
 });

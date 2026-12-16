@@ -57,7 +57,7 @@ export interface GateVerdict {
   createdAt: string; // ISO 8601
 }
 
-// ── Permissions (policy-as-config; unattended ask→deny) ──────────────────
+// ── Permissions (policy-as-config; unattended ask→deny, interactive ask→user) ──
 
 export type PermissionEffect = "allow" | "deny" | "ask";
 
@@ -71,7 +71,26 @@ export interface PermissionRule {
 export type PermissionDecision =
   | { effect: "allow"; rule: PermissionRule }
   | { effect: "deny"; rule: PermissionRule; feedback: string } // CorrectedError-style
-  | { effect: "ask"; degradedTo: "deny"; reason: "unattended" };
+  /**
+   * "ask" — unattended runs (CI gates) degrade this to deny: no interactive
+   * approver exists. Interactive runs (M5 chat) keep `effect: "ask"` and route
+   * it to the user through the approval seam in src/loop/step.ts.
+   */
+  | {
+      effect: "ask";
+      /** The rule that produced the ask (undefined = safe-command-list fallback). */
+      rule?: PermissionRule;
+      /** Present only when the decision degraded for an unattended run. */
+      degradedTo?: "deny";
+      reason?: "unattended";
+    };
+
+/** M5 interactive approval request — presented to the user; allow → execute, deny → feedback to the model. */
+export interface ApprovalRequest {
+  tool: string; // tool name requesting approval
+  resource: string; // command string or file path
+  reason: string; // why approval is required (configured ask rule vs. safe-command-list fallback)
+}
 
 // ── Hooks (Claude Code-compatible substrate) ─────────────────────────────
 
@@ -126,8 +145,17 @@ export type SessionEvent =
   | { type: "gate.stage"; runId: string; stage: GateStageId; at: string }
   | { type: "gate.evidence"; runId: string; evidence: Evidence; at: string }
   | { type: "model.step"; runId: string; sessionId: string; at: string }
-  | { type: "tool.call"; runId: string; tool: string; at: string }
+  | { type: "tool.call"; runId: string; tool: string; inputSummary?: string; at: string }
   | { type: "tool.result"; runId: string; tool: string; ok: boolean; at: string }
+  /** Interactive-harness context compaction (M6): history was summarized in place. */
+  | {
+      type: "session.compact";
+      runId: string;
+      sessionId: string;
+      estimatedBefore: number;
+      estimatedAfter: number;
+      at: string;
+    }
   | { type: "fix.iteration"; runId: string; n: number; at: string }
   /** One hook command's outcome (design §1 — Claude Code-compatible protocol). */
   | {
@@ -180,6 +208,34 @@ export interface SandboxConfig {
 
 export type EnforcementMode = "report-only" | "enforce";
 
+/** One `providers` entry: BYOK Anthropic (default kind) or an OpenAI-compatible
+ *  server. `model` overrides `defaultModel` for this entry; `contextWindow`
+ *  tunes the interactive harness's compaction threshold (tokens). */
+export interface ProviderEntryConfig {
+  apiKeyEnv?: string;
+  baseUrl?: string;
+  kind?: "anthropic" | "openai";
+  model?: string;
+  contextWindow?: number;
+}
+
+/** One `mcpServers` entry (M6): a stdio MCP server whose tools join the
+ *  interactive harness's tool list. Configured servers are user-trusted —
+ *  their tools are not shell commands, so the permission policy's default
+ *  allow applies (see permissions/policy.ts). */
+export interface McpServerConfig {
+  /** Executable to spawn (argv[0]). */
+  command: string;
+  /** Arguments passed after the command. */
+  args?: string[];
+  /** Merged OVER the process environment for the spawned server. */
+  env?: Record<string, string>;
+  /** Per-request timeout in ms; default 60_000. */
+  timeoutMs?: number;
+  /** Default true — false keeps the entry configured but disabled. */
+  enabled?: boolean;
+}
+
 // ── Config (.shepherd.yaml) ──────────────────────────────────────────────
 
 export interface ShepherdConfig {
@@ -210,7 +266,9 @@ export interface ShepherdConfig {
   permissions: PermissionRule[];
   fixLoop: FixLoopConfig;
   approvers: string[]; // override approvers (PRGate pattern)
-  providers: Record<string, { apiKeyEnv?: string; baseUrl?: string }>; // BYOK
+  providers: Record<string, ProviderEntryConfig>; // BYOK / OpenAI-compatible servers
   defaultProvider?: string;
   defaultModel?: string;
+  /** MCP servers (M6) exposed to the interactive chat surface as tools. */
+  mcpServers?: Record<string, McpServerConfig>;
 }

@@ -79,7 +79,22 @@ export class AnthropicProvider implements Provider {
       messages: options.messages,
     };
     try {
-      const message = await this.client.beta.messages.stream(params).finalMessage();
+      const stream = this.client.beta.messages.stream(params);
+      // M6 live display: when the caller wants deltas, drain the event stream
+      // first (text deltas only — thinking/JSON deltas stay internal); the
+      // SDK stream supports iteration AND finalMessage(), and after the
+      // iteration completes finalMessage() resolves with the accumulated
+      // message. Mock clients without an iterator skip this branch.
+      if (options.onDelta !== undefined && Symbol.asyncIterator in (stream as object)) {
+        for await (const event of stream as unknown as AsyncIterable<Record<string, unknown>>) {
+          if (event["type"] !== "contentBlockDelta") continue;
+          const delta = event["delta"];
+          if (typeof delta !== "object" || delta === null) continue;
+          const d = delta as Record<string, unknown>;
+          if (d["type"] === "text_delta" && typeof d["text"] === "string") options.onDelta(d["text"] as string);
+        }
+      }
+      const message = await stream.finalMessage();
       return { message };
     } catch (err) {
       throw classifyAnthropicError(err);

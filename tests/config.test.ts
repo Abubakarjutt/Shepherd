@@ -243,9 +243,11 @@ test(".shepherd.example.yaml loads as a valid enforce-ready config", () => {
   expect(c.fixLoop.maxIterations).toBe(3);
 });
 
-test("dogfood .shepherd.yaml loads with no providers (fix loop inactive)", () => {
+test("dogfood .shepherd.yaml loads with the local oMLX provider (chat surface; fix loop stays inactive via report-only)", () => {
   const c = loadConfig(join(import.meta.dir, "..", ".shepherd.yaml"));
-  expect(c.providers).toEqual({});
+  expect(c.defaultProvider).toBe("omlx");
+  expect(c.defaultModel).toBe("Qwen4-35B-A3B-oQ3e-mtp");
+  expect(c.providers.omlx).toEqual({ kind: "openai", baseUrl: "http://localhost:8000/v1" });
   expect(c.enforcement).toBe("report-only");
 });
 
@@ -301,4 +303,66 @@ test("advanced gate validated as a command stage", async () => {
   // Same strictness as tests/lint/typecheck: command required, unknown sub-keys rejected.
   expect(() => validateConfig({ gates: { advanced: { command: "x", fuzzers: 2 } } })).toThrow(ConfigError);
   expect(() => validateConfig({ gates: { advanced: {} } })).toThrow(ConfigError);
+});
+
+// ── M6: provider model/contextWindow + mcpServers ──────────────────────
+
+test("provider entries carry model and contextWindow; contextWindow must be an integer", async () => {
+  const p = await writeConfig(
+    "provider-m6.yaml",
+    `providers:
+  omlx:
+    kind: openai
+    baseUrl: "http://localhost:8000/v1"
+    model: "Qwen4-35B-A3B-oQ3e-mtp"
+    contextWindow: 32768
+`,
+  );
+  const c = loadConfig(p);
+  expect(c.providers.omlx?.model).toBe("Qwen4-35B-A3B-oQ3e-mtp");
+  expect(c.providers.omlx?.contextWindow).toBe(32768);
+  expect(() =>
+    validateConfig({ providers: { x: { kind: "openai", contextWindow: 32.5 } } }),
+  ).toThrow(/integer token count/);
+  expect(() => validateConfig({ providers: { x: { kind: "openai", model: 42 } } })).toThrow(ConfigError);
+});
+
+test("mcpServers parse fully: command required, args/env/timeoutMs/enabled optional", async () => {
+  const p = await writeConfig(
+    "mcp.yaml",
+    `mcpServers:
+  fetch:
+    command: "uvx"
+    args: ["mcp-server-fetch"]
+    env:
+      TOKEN: "abc"
+    timeoutMs: 30000
+    enabled: true
+  disabled-one:
+    command: "node"
+    enabled: false
+`,
+  );
+  const c = loadConfig(p);
+  expect(c.mcpServers?.fetch).toEqual({
+    command: "uvx",
+    args: ["mcp-server-fetch"],
+    env: { TOKEN: "abc" },
+    timeoutMs: 30000,
+    enabled: true,
+  });
+  expect(c.mcpServers?.["disabled-one"]).toEqual({ command: "node", enabled: false });
+  // validateConfig path too (no file involved).
+  const v = validateConfig({ mcpServers: { s: { command: "echo" } } });
+  expect(v.mcpServers?.s).toEqual({ command: "echo" });
+});
+
+test("mcpServers validation rejects bad shapes loudly", () => {
+  expect(() => validateConfig({ mcpServers: { "bad name": { command: "x" } } })).toThrow(/server name/);
+  expect(() => validateConfig({ mcpServers: { s: {} } })).toThrow(ConfigError); // command required
+  expect(() => validateConfig({ mcpServers: { s: { command: "x", args: "not-an-array" } } })).toThrow(/array of strings/);
+  expect(() => validateConfig({ mcpServers: { s: { command: "x", args: [1, 2] } } })).toThrow(/array of strings/);
+  expect(() => validateConfig({ mcpServers: { s: { command: "x", env: { K: 5 } } } })).toThrow(/expected a string/);
+  expect(() => validateConfig({ mcpServers: { s: { command: "x", enabled: "yes" } } })).toThrow(/expected a boolean/);
+  expect(() => validateConfig({ mcpServers: { s: { command: "x", unknownKey: 1 } } })).toThrow(ConfigError);
 });

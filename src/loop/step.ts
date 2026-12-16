@@ -10,13 +10,14 @@
  *    schema-invalid input becomes an INVALID_JSON / schema-error tool_result
  *    so the model can self-correct
  *  - permission policy gates every execution; denials are fed back as
- *    CorrectedError-style feedback
+ *    CorrectedError-style feedback; interactive runs (M5 chat) route `ask`
+ *    decisions to the user through the approval seam
  *  - connection drops re-issue the turn (cap 2 consecutive); typed API errors
  *    are not retried here — the SDK's maxRetries already handles transients
  */
 
 import type Anthropic from "@anthropic-ai/sdk";
-import type { PermissionRule, SessionEvent } from "../types";
+import type { ApprovalRequest, PermissionRule, SessionEvent } from "../types";
 import type { Provider } from "../providers";
 import { ProviderError } from "../providers";
 import type { ToolExecutor } from "../tools";
@@ -45,6 +46,12 @@ export interface AgentTurnOptions {
   onEvent?: (event: SessionEvent) => void;
   /** Cap on consecutive truncated/re-issued turns (default 2). */
   maxConsecutiveRetries?: number;
+  /** M5 interactive mode: permission `ask` decisions are routed to the user instead of degrading to deny. */
+  interactive?: boolean;
+  /** M5 approval seam: presented an ApprovalRequest, returns whether the user granted it. */
+  approval?: (request: ApprovalRequest) => Promise<boolean>;
+  /** M6 live display: provider streams assistant TEXT deltas through here as they arrive. */
+  onDelta?: (text: string) => void;
 }
 
 export interface AgentTurnResult {
@@ -57,7 +64,10 @@ export interface AgentTurnResult {
 const now = (): string => new Date().toISOString();
 
 export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurnResult> {
-  const { provider, system, messages, tools, permissions, guards, runId, sessionId, onEvent } = options;
+  const {
+    provider, system, messages, tools, permissions, guards, runId, sessionId, onEvent,
+    interactive, approval, onDelta,
+  } = options;
   const maxRetries = options.maxConsecutiveRetries ?? 2;
   const toolDefs: Anthropic.Beta.BetaTool[] = tools.map((t) => t.definition);
   let steps = 0;
@@ -73,7 +83,12 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
 
     let message: Anthropic.Beta.BetaMessage;
     try {
-      ({ message } = await provider.step({ system, messages, tools: toolDefs }));
+      ({ message } = await provider.step({
+        system,
+        messages,
+        tools: toolDefs,
+        ...(onDelta !== undefined ? { onDelta } : {}),
+      }));
     } catch (err) {
       // Connection drops may be re-issued (cap 2 consecutive); typed errors surface as provider-error.
       if (err instanceof ProviderError && err.kind === "connection" && consecutiveRetries < maxRetries) {
@@ -153,7 +168,12 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
             return { status: "guard-stop", reason: guard.reason, steps, toolCalls };
           }
           toolCalls++;
-          results.push(await executeToolCall(block, tools, permissions, runId, onEvent));
+          results.push(
+            await executeToolCall(block, tools, permissions, runId, onEvent, {
+              interactive: interactive === true,
+              approval,
+            }),
+          );
         }
         // ALL tool results for this turn go in a SINGLE user message.
         history.appendToolResults(messages, results);
@@ -187,6 +207,7 @@ async function executeToolCall(
   permissions: readonly PermissionRule[],
   runId: string,
   onEvent?: (event: SessionEvent) => void,
+  execCtx?: { interactive: boolean; approval?: (request: ApprovalRequest) => Promise<boolean> },
 ): Promise<Anthropic.Beta.BetaToolResultBlockParam> {
   const tool = tools.find((t) => t.name === block.name);
   if (tool === undefined) {
@@ -210,17 +231,46 @@ async function executeToolCall(
     return errorResult(block.id, validationError);
   }
 
-  // Permission gate before execution (policy-as-config; unattended ask→deny).
-  const decision = evaluatePermission(permissions, block.name, toolResource(block.name, block.input));
-  if (decision.effect !== "allow") {
+  const resource = toolResource(block.name, block.input);
+  // Emit the call with a display summary (command/path) BEFORE the gate — the
+  // TUI renders what the agent is attempting, including denied attempts.
+  onEvent?.({
+    type: "tool.call",
+    runId,
+    tool: block.name,
+    ...(resource !== "" ? { inputSummary: truncateSummary(resource) } : {}),
+    at: now(),
+  });
+
+  // Permission gate before execution (policy-as-config; unattended ask→deny,
+  // interactive ask→user via the approval seam).
+  const decision = evaluatePermission(permissions, block.name, resource, {
+    interactive: execCtx?.interactive === true,
+  });
+  if (decision.effect === "ask" && execCtx?.approval !== undefined) {
+    // M5 interactive seam: the user decides. Granted → execute; declined → feedback.
+    const granted = await execCtx.approval({
+      tool: block.name,
+      resource,
+      reason:
+        decision.rule !== undefined
+          ? "a configured permission rule requires approval for this action"
+          : "this command is not in the safe-command list and no config rule matched — user approval requested",
+    });
+    if (!granted) {
+      onEvent?.({ type: "tool.result", runId, tool: block.name, ok: false, at: now() });
+      return errorResult(
+        block.id,
+        "the user declined this action. Do not retry it; find another way within policy, or stop and explain why the task cannot proceed.",
+      );
+    }
+  } else if (decision.effect !== "allow") {
     const feedback = decisionFeedback(decision);
-    onEvent?.({ type: "tool.call", runId, tool: block.name, at: now() });
     onEvent?.({ type: "tool.result", runId, tool: block.name, ok: false, at: now() });
     // Denials are fed back as CorrectedError-style feedback.
     return errorResult(block.id, feedback);
   }
 
-  onEvent?.({ type: "tool.call", runId, tool: block.name, at: now() });
   try {
     const result = await tool.execute(block.input);
     onEvent?.({ type: "tool.result", runId, tool: block.name, ok: !result.isError, at: now() });
@@ -236,6 +286,12 @@ async function executeToolCall(
 
 function errorResult(toolUseId: string, message: string): Anthropic.Beta.BetaToolResultBlockParam {
   return { tool_use_id: toolUseId, type: "tool_result", is_error: true, content: message };
+}
+
+/** Display summary for tool.call events (M5 TUI): one line, truncated. */
+function truncateSummary(resource: string): string {
+  const oneLine = resource.replace(/\s+/g, " ").trim();
+  return oneLine.length > 160 ? `${oneLine.slice(0, 157)}...` : oneLine;
 }
 
 /** The resource a permission rule matches against: file path or command string. */

@@ -1,12 +1,20 @@
 # Shepherd
 
-A verification-first CI PR-gate harness. **The model proposes; the verifier decides.**
-Shepherd runs mandatory quality gates on every pull request and posts a machine-readable
-verdict, so code can ship to `main` without human review — when the gates say so.
+**A coding harness with a verification core.** The model proposes; the verifier decides.
+
+Shepherd has two surfaces over one engine:
+
+- **`shepherd chat`** — an interactive coding harness in the Codex/Claude Code mold: a TUI
+  session with workspace tools, a permission policy, and an in-terminal approval prompt for
+  anything that needs your sign-off.
+- **`shepherd gate`** — the built-in verification pipeline: mandatory quality gates on every
+  pull request and a machine-readable verdict, so code can ship to `main` without human review
+  — when the gates say so.
 
 Unlike general-purpose coding harnesses (OpenCode, Codex CLI, Crush — all of which treat
 verification as advisory or optional), Shepherd's gates are **blocking** and its verdict is
-the single authoritative terminal event of a run.
+the single authoritative terminal event of a run — and the interactive surface runs on the
+same engine, permission policy, and guards as the gate.
 
 - Blueprint: [`docs/design.md`](docs/design.md)
 - Example config: [`.shepherd.example.yaml`](.shepherd.example.yaml)
@@ -21,14 +29,101 @@ the single authoritative terminal event of a run.
 | M2 | Agent fix loop (bounded), Anthropic Messages provider, enforcement mode wiring | **done** |
 | M3 | Coverage thresholds, AI review, change-specs | **done** |
 | M4 | Audit/replay, overrides, advanced tests (fuzz/property/mutation), hooks engine, hardened Action | **done** |
+| M5 | Interactive chat surface: ink TUI, approval seam, `--print` one-shot — harness-first positioning | **done** |
+| M6 | Harness parity: streaming display, `/model` provider switching, context compaction, AGENTS.md discovery, session persistence + `--resume`/`/resume`, skills, MCP servers | **done** |
+
+## Install
+
+Shepherd ships as TypeScript and runs on **Bun** — and since its gates drive `bun test` /
+`bun install` themselves, Bun is a prerequisite either way:
+
+```sh
+bunx shepherd-gate init         # one-off, nothing installed
+npm install -g shepherd-gate    # installs the `shepherd` bin (needs bun on PATH)
+```
+
+Or from source:
+
+```sh
+git clone https://github.com/Abubakarjutt/Shepherd.git && cd Shepherd
+bun install
+```
 
 ## Quickstart
 
 ```sh
-bun install
-bun run src/index.ts init        # writes .shepherd.yaml
-bun run src/index.ts gate        # runs the gates, prints the verdict
+shepherd init                   # writes .shepherd.yaml  (from source: bun run src/index.ts init)
+shepherd chat                   # interactive TUI — needs a configured provider (see below)
+shepherd gate                   # runs the gates, prints the verdict
 ```
+
+## Interactive chat (M5/M6)
+
+`shepherd chat` — or bare `shepherd` on a TTY — opens an ink-based coding session:
+
+- **Tools:** the same four workspace tools as the fix loop — `read_file`, `write_file`,
+  `edit_file`, `run_command` — rooted at your working directory — plus any tools your
+  configured MCP servers expose (see below).
+- **Streaming:** the reply renders live as the model produces it.
+- **Permissions:** safe commands (`ls`, `cat`, `grep`, `git status`, `bun test`, …) run
+  without asking. Anything else a config rule marks `ask` — or any command not in the safe
+  list — prompts you in the terminal (`[y] allow · [n] deny`); a declined action is fed back
+  to the model so it finds another way within policy. Shell wrappers (`sh -c`, `bash -c`,
+  `node -e`, `eval`, `sudo`) and config `deny` rules stay hard-denied in both modes.
+- **Guards:** every message gets one bounded agent turn — repeated-tool-call detection, a
+  400k-token budget, and a 15-minute wall clock — the same guard machinery the gate fix loop
+  uses.
+- **Persona:** the assistant inspects before asserting, makes the smallest targeted change,
+  verifies before claiming done (runs tests/typecheck and reports actual results), never
+  weakens or deletes tests, and cites file paths.
+
+Slash commands: `/help`, `/model` (list configured providers, `(current)` marked;
+`/model <name>` hot-swaps mid-session), `/resume` (list saved sessions; `/resume <n|id>`
+continues one), `/skills`, `/<skill> [args]`, `/clear` (reset the conversation), `/exit`.
+Ctrl+C quits.
+
+**Sessions are saved** to `.shepherd/sessions/<id>.jsonl` (gitignored — machine-local
+conversation state) and can be continued: `shepherd chat --resume <id>` from the CLI, or
+`/resume` inside the TUI. A print run logs its session id so you can resume it later.
+
+**Context compaction:** past 85% of the provider's context window (default 200k tokens;
+override per provider with `contextWindow`), the history is summarized in place by the model
+itself and the conversation continues from the summary — with a `session.compact` marker in
+the saved transcript. A failed summarization is non-fatal: the session continues with full
+history and says so.
+
+**AGENTS.md / CLAUDE.md discovery:** a project context file is found by walking up from the
+working directory and injected into the system prompt, so repo conventions apply to every
+session.
+
+**Skills:** markdown files under `.shepherd/skills/<name>.md` (YAML frontmatter with
+`description`) become invocable: `/skills` lists them, `/<skill> [args]` injects the skill's
+content with your request.
+
+**MCP servers:** `mcpServers` in `.shepherd.yaml` start stdio servers at launch and merge
+their tools into the session (named `mcp_<server>_<tool>`):
+
+```yaml
+mcpServers:
+  fetch:
+    command: "uvx"
+    args: ["mcp-server-fetch"]
+    timeoutMs: 30000
+```
+
+A server that fails to start is a logged note, never fatal — the session continues without
+it. `enabled: false` skips a server entirely.
+
+One-shot, no TTY required:
+
+```sh
+shepherd chat --print "summarize what src/index.ts does"
+shepherd chat --resume <id> --print "continue where we left off"
+```
+
+Chat needs a configured provider — `providers` + `defaultProvider` + `defaultModel` in
+`.shepherd.yaml` (see the provider section below) — and exits 3 with a pointer to
+`shepherd init` without one. The gate path never loads the TUI code (dynamic import).
 
 `shepherd gate` prints a machine-readable `GateVerdict` JSON on **stdout** (human logs go to
 **stderr**), and exits with:
@@ -67,6 +162,26 @@ Provider: Anthropic Messages API via the official `@anthropic-ai/sdk` (default m
 fallbacks are **enabled** (`fallbacks: "default"` + the `server-side-fallback-2026-07-01` beta
 header): if the primary model is overloaded, the request is served by a fallback model
 transparently.
+
+**OpenAI-compatible servers.** Any server speaking OpenAI's chat/completions protocol — oMLX,
+vLLM, Ollama, LM Studio — can serve the fix loop, AI review, and the chat surface. Mark the provider entry
+`kind: openai` with a `baseUrl`; `defaultModel` must then be the model id the server lists
+(`GET {baseUrl}/models`, e.g. `Qwen4-35B-A3B-oQ3e-mtp` on a local oMLX instance). Bearer auth is
+opt-in: `apiKeyEnv` is enforced only when set (local servers usually need none).
+
+```yaml
+providers:
+  omlx:
+    kind: openai
+    baseUrl: "http://localhost:8000/v1"
+defaultProvider: omlx
+defaultModel: "Qwen4-35B-A3B-oQ3e-mtp"
+```
+
+The adapter translates at the Provider seam — Anthropic-shaped history/tools become an OpenAI
+request, the OpenAI response becomes a synthesized `BetaMessage` — so the agent loop, guards, and
+review gate are untouched. Unsupported history block types, malformed responses, and missing
+config fail loudly as typed errors, never silently.
 
 Without a provider, or with `enforcement: report-only`, the fix loop is skipped and the verdict
 says exactly why (`auto-fix skipped: …` / `auto-fix unavailable: …`). `--no-fix` skips the block

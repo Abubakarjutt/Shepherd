@@ -1,7 +1,8 @@
 /**
  * Permission policy — execpolicy-as-config (design §6, OpenCode permission.ts
  * semantics): ordered rules, last-match-wins, unattended `ask` degrades to
- * deny, plus two hard rails:
+ * deny (interactive runs keep the ask and route it to the user — M5), plus
+ * two hard rails:
  *
  *  1. Safe-command auto-approval: when no config rule matches, read-only
  *     inspection commands and the repo's own test/typecheck commands are
@@ -173,7 +174,13 @@ function ruleMatches(rule: PermissionRule, action: string, resource: string): bo
   return resourceMatches(rule.resource, resource);
 }
 
-function applyRule(rule: PermissionRule): PermissionDecision {
+/** Evaluation context — M5 seam: interactive runs keep `ask` decisions instead of degrading them. */
+export interface PolicyContext {
+  /** Interactive mode (chat TUI): `ask` decisions are presented to the user rather than degrading to deny. */
+  interactive?: boolean;
+}
+
+function applyRule(rule: PermissionRule, ctx?: PolicyContext): PermissionDecision {
   if (rule.effect === "allow") return { effect: "allow", rule };
   if (rule.effect === "deny") {
     const scope = rule.resource !== undefined ? `, resource '${rule.resource}'` : "";
@@ -185,7 +192,9 @@ function applyRule(rule: PermissionRule): PermissionDecision {
         "find another way within policy, or stop and report why the task cannot proceed.",
     };
   }
-  // effect "ask": unattended CI has no interactive approver — degrade to deny.
+  // effect "ask": interactive runs keep the ask — src/loop/step.ts routes it to the user.
+  if (ctx?.interactive === true) return { effect: "ask", rule };
+  // Unattended CI has no interactive approver — degrade to deny (shape preserved exactly).
   return { effect: "ask", degradedTo: "deny", reason: "unattended" };
 }
 
@@ -198,6 +207,7 @@ export function evaluatePermission(
   rules: readonly PermissionRule[],
   action: string,
   resource: string,
+  ctx?: PolicyContext,
 ): PermissionDecision {
   // Hard rail: interpreter/shell wrappers are never allowed, rules or no rules.
   if (action === COMMAND_ACTION && isBannedCommand(resource)) {
@@ -212,7 +222,7 @@ export function evaluatePermission(
 
   let decision: PermissionDecision | null = null;
   for (const rule of rules) {
-    if (ruleMatches(rule, action, resource)) decision = applyRule(rule);
+    if (ruleMatches(rule, action, resource)) decision = applyRule(rule, ctx);
   }
   if (decision !== null) return decision;
 
@@ -221,6 +231,9 @@ export function evaluatePermission(
     if (isSafeCommand(resource)) {
       return { effect: "allow", rule: { action: COMMAND_ACTION, resource: "<safe-command-list>", effect: "allow" } };
     }
+    // Interactive harness: unknown commands are presented to the user instead
+    // of hard-denied — the banned-wrapper rail above still applies in both modes.
+    if (ctx?.interactive === true) return { effect: "ask" };
     return {
       effect: "deny",
       rule: { action: COMMAND_ACTION, resource: "<safe-command-list>", effect: "deny" },
@@ -237,5 +250,7 @@ export function evaluatePermission(
 export function decisionFeedback(decision: PermissionDecision): string {
   if (decision.effect === "allow") return "";
   if (decision.effect === "deny") return decision.feedback;
-  return "action requires interactive approval, which is unavailable in unattended CI runs (degraded to deny)";
+  return decision.degradedTo !== undefined
+    ? "action requires interactive approval, which is unavailable in unattended CI runs (degraded to deny)"
+    : "action requires user approval — approval was not granted (treated as denied)";
 }

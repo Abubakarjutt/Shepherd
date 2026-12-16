@@ -1,15 +1,21 @@
 #!/usr/bin/env bun
 /**
- * Shepherd CLI — headless-first; CI is the primary surface.
+ * Shepherd CLI — a coding harness with a verification core. Two surfaces:
  *
- * stdout = machine-readable GateVerdict JSON (one document, piped to jq).
- * stderr = human logs. Exit codes: 0 pass · 1 fail · 2 needs-human ·
+ *  · interactive chat (TTY, or `chat --print` for one-shot) — the agent loop
+ *    with workspace tools and interactive approval prompts (M5);
+ *  · headless gate (CI) — mandatory quality gates emitting a GateVerdict.
+ *
+ * gate stdout = machine-readable GateVerdict JSON (one document, piped to jq).
+ * gate stderr = human logs. Exit codes: 0 pass · 1 fail · 2 needs-human ·
  * 3 config/internal/usage error.
  */
 
 import { existsSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
+import type Anthropic from "@anthropic-ai/sdk";
 import { appendOverride, findOverride, isValidSha, loadOverrides } from "./ci/overrides";
+import { loadSession } from "./chat/persistence";
 import { CONFIG_TEMPLATE, ConfigError, DEFAULT_CONFIG_PATH, loadConfig } from "./config";
 import { detectBaseRef } from "./gates/diff";
 import { countConfiguredGates, runConfiguredGates } from "./gates/pipeline";
@@ -17,8 +23,10 @@ import type { PipelineResult } from "./gates/pipeline";
 import { assembleVerdict, EXIT_CODES, EXIT_CONFIG_ERROR } from "./gates/verdict";
 import { runHooks } from "./hooks/engine";
 import { runFixLoop } from "./loop/fixLoop";
-import { ProviderResolutionError, resolveProvider } from "./providers";
-import type { ResolvedProvider } from "./providers";
+import { ProviderResolutionError, resolveProvider, resolveProviderEntry } from "./providers";
+import type { Provider, ResolvedProvider } from "./providers";
+import type { McpServerClient } from "./mcp/client";
+import type { ToolExecutor } from "./tools";
 import { isValidRunId, latestRunId, readRollout, Rollout, runsDir } from "./sessions/rollout";
 import { loadSpec } from "./specs/loader";
 import type { Spec } from "./specs/parser";
@@ -33,7 +41,7 @@ import type {
 } from "./types";
 
 interface CliOptions {
-  cmd: "gate" | "init" | "override" | "audit" | "help";
+  cmd: "gate" | "init" | "override" | "audit" | "chat" | "help";
   config?: string;
   sandbox?: "docker" | "local";
   image?: string;
@@ -46,13 +54,22 @@ interface CliOptions {
   run?: string;
   /** audit: --latest. */
   latest?: boolean;
+  /** chat: --print <text> — one-shot headless turn (no TTY needed). */
+  print?: string;
+  /** chat: --resume <sessionId> — continue a saved session (.shepherd/sessions/). */
+  resume?: string;
   /** Positional args (override: <sha> <reason...>). */
   positional?: string[];
 }
 
-const HELP = `shepherd — verification-first CI PR-gate harness
+const HELP = `shepherd — coding harness with a verification core
 
 Usage:
+  shepherd chat    [--print <text>]
+                             interactive coding harness (TTY): conversation +
+                             workspace tools + approval prompts. Bare invocation
+                             on a TTY also starts chat. --print runs one turn
+                             headlessly and prints the reply to stdout.
   shepherd gate    [flags]   run mandatory quality gates, emit GateVerdict JSON
   shepherd init    [flags]   write a starter .shepherd.yaml
   shepherd override <40-char-sha> <reason> --approver <name>
@@ -79,6 +96,12 @@ audit flags:
   --latest            audit the most recent run
   --cwd <path>        repository root (default: .)
 
+chat flags:
+  --config <path>     config file (default: .shepherd.yaml)
+  --cwd <path>        repository root (default: .)
+  --print <text>      one-shot: send one message, print the reply, exit
+  --resume <id>       continue a saved session (.shepherd/sessions/<id>.jsonl)
+
 Exit codes: 0 pass · 1 fail · 2 needs-human · 3 config/internal/usage error
 audit exit codes: 0 rollout verified · 3 audit failed (missing/corrupt/mismatch)
 stdout is the machine-readable verdict (or audit report); human logs go to stderr.
@@ -102,7 +125,9 @@ function log(msg: string): void {
 function parseArgs(argv: string[]): CliOptions {
   const first = argv[0];
   const cmd =
-    first === "gate" || first === "init" || first === "override" || first === "audit" ? first : "help";
+    first === "gate" || first === "init" || first === "override" || first === "audit" || first === "chat"
+      ? first
+      : "help";
   const opts: CliOptions = { cmd, positional: [] };
 
   const flags = new Map<string, string>();
@@ -136,6 +161,8 @@ function parseArgs(argv: string[]): CliOptions {
   if (flags.has("approver")) opts.approver = flags.get("approver");
   if (flags.has("run")) opts.run = flags.get("run");
   if (flags.has("latest")) opts.latest = true;
+  if (flags.has("print")) opts.print = flags.get("print");
+  if (flags.has("resume")) opts.resume = flags.get("resume");
   if (flags.has("sandbox")) {
     const v = flags.get("sandbox");
     if (v !== "docker" && v !== "local") {
@@ -560,7 +587,7 @@ function logEvent(event: SessionEvent, log: (msg: string) => void): void {
       log("· model step");
       break;
     case "tool.call":
-      log(`· tool: ${event.tool}`);
+      log(`· tool: ${event.tool}${event.inputSummary !== undefined ? `: ${event.inputSummary}` : ""}`);
       break;
     case "tool.result":
       log(`· tool result: ${event.tool} (${event.ok ? "ok" : "failed"})`);
@@ -829,6 +856,179 @@ function cmdAudit(opts: CliOptions): void {
   });
 }
 
+// ── chat (M5/M6) ─────────────────────────────────────────────────────────
+
+/** Load config + resolve the provider for interactive use; exits 3 on any failure. */
+async function loadChatProvider(
+  opts: CliOptions,
+  cwd: string,
+): Promise<{ config: ShepherdConfig; resolved: ResolvedProvider }> {
+  let config;
+  try {
+    config = loadConfig(opts.config, cwd);
+  } catch (err) {
+    if (err instanceof ConfigError) {
+      log(`config error: ${err.message}`);
+      log(`hint: run \`shepherd init\` in ${cwd} to create a starter .shepherd.yaml`);
+      process.exit(EXIT_CONFIG_ERROR);
+    }
+    throw err;
+  }
+  let resolved: ResolvedProvider | null;
+  try {
+    resolved = resolveProvider(config);
+  } catch (err) {
+    if (err instanceof ProviderResolutionError) {
+      log(`provider error: ${err.message}`);
+      process.exit(EXIT_CONFIG_ERROR);
+    }
+    throw err;
+  }
+  if (resolved === null) {
+    log("no providers configured — add a providers entry to .shepherd.yaml (see `shepherd init`)");
+    process.exit(EXIT_CONFIG_ERROR);
+  }
+  return { config, resolved };
+}
+
+/** M6 MCP startup: every configured (enabled) stdio server; failures become notes, never fatal. */
+async function startMcpServers(
+  config: ShepherdConfig,
+): Promise<{ clients: McpServerClient[]; extraTools: ToolExecutor[]; notes: string[] }> {
+  const { McpServerClient } = await import("./mcp/client");
+  const clients: McpServerClient[] = [];
+  const extraTools: ToolExecutor[] = [];
+  const notes: string[] = [];
+  for (const [name, spec] of Object.entries(config.mcpServers ?? {})) {
+    if (spec.enabled === false) {
+      notes.push(`mcp: server '${name}' is disabled in config`);
+      continue;
+    }
+    const client = new McpServerClient(name, {
+      command: spec.command,
+      ...(spec.args !== undefined ? { args: spec.args } : {}),
+      ...(spec.env !== undefined ? { env: spec.env } : {}),
+      ...(spec.timeoutMs !== undefined ? { timeoutMs: spec.timeoutMs } : {}),
+    });
+    try {
+      await client.start();
+      clients.push(client);
+      const tools = client.toolExecutors();
+      extraTools.push(...tools);
+      notes.push(`mcp: server '${name}' connected (${tools.length} tools)`);
+    } catch (err) {
+      notes.push(
+        `mcp: server '${name}' failed to start — continuing without it (${err instanceof Error ? err.message : String(err)})`,
+      );
+    }
+  }
+  return { clients, extraTools, notes };
+}
+
+async function stopMcpServers(clients: McpServerClient[]): Promise<void> {
+  for (const client of clients) {
+    try {
+      await client.stop(); // idempotent, never throws
+    } catch {
+      /* best-effort teardown */
+    }
+  }
+}
+
+/** M6 /model catalog: every configured provider, resolution failures carried as notes. */
+function buildProviderCatalog(config: ShepherdConfig): { name: string; provider?: Provider; note?: string }[] {
+  const catalog: { name: string; provider?: Provider; note?: string }[] = [];
+  for (const name of Object.keys(config.providers)) {
+    try {
+      catalog.push({ name, provider: resolveProviderEntry(config, name).provider });
+    } catch (err) {
+      catalog.push({ name, note: err instanceof Error ? err.message : String(err) });
+    }
+  }
+  return catalog;
+}
+
+/** --resume: load the saved session or exit 3 (after stopping any MCP servers we started). */
+async function loadResume(
+  opts: CliOptions,
+  cwd: string,
+  clients: McpServerClient[],
+): Promise<{ sessionId: string; messages: Anthropic.Beta.BetaMessageParam[] } | undefined> {
+  if (opts.resume === undefined) return undefined;
+  const loaded = loadSession(cwd, opts.resume);
+  if (loaded === null) {
+    log(`no saved session '${opts.resume}' under ${cwd}/.shepherd/sessions/`);
+    await stopMcpServers(clients);
+    process.exit(EXIT_CONFIG_ERROR);
+  }
+  return { sessionId: loaded.sessionId, messages: loaded.messages };
+}
+
+/** Interactive TUI — requires a TTY. ink/react load via dynamic import so the gate path stays fast. */
+async function cmdChat(opts: CliOptions): Promise<void> {
+  const cwd = resolve(opts.cwd ?? process.cwd());
+  if (!process.stdin.isTTY || !process.stdout.isTTY) {
+    log(
+      "shepherd chat requires an interactive terminal — in CI/headless use `shepherd gate` " +
+        "(or `shepherd chat --print <text>` for a one-shot turn)",
+    );
+    process.exit(EXIT_CONFIG_ERROR);
+  }
+  const { config, resolved } = await loadChatProvider(opts, cwd);
+  const mcp = await startMcpServers(config);
+  const resumeFrom = await loadResume(opts, cwd, mcp.clients);
+  const { launchChat } = await import("./chat/tui");
+  const instance = launchChat({
+    provider: resolved.provider,
+    providerName: resolved.name,
+    model: resolved.provider.model,
+    cwd,
+    permissions: config.permissions,
+    persist: true,
+    ...(resumeFrom !== undefined ? { resumeFrom } : {}),
+    ...(resolved.contextWindow !== undefined ? { contextWindow: resolved.contextWindow } : {}),
+    extraTools: mcp.extraTools,
+    catalog: buildProviderCatalog(config),
+    mcpNotes: mcp.notes,
+  });
+  await instance.waitUntilExit();
+  await stopMcpServers(mcp.clients);
+}
+
+/** One-shot print mode: a single turn, the reply on stdout, exit 0 completed / 3 otherwise. No TTY needed. */
+async function cmdChatPrint(opts: CliOptions): Promise<void> {
+  const text = opts.print;
+  if (text === undefined || text.trim() === "") {
+    log("usage: shepherd chat --print <text> — one-shot turn (reply on stdout)");
+    process.exit(EXIT_CONFIG_ERROR);
+  }
+  const cwd = resolve(opts.cwd ?? process.cwd());
+  const { config, resolved } = await loadChatProvider(opts, cwd);
+  const mcp = await startMcpServers(config);
+  const resumeFrom = await loadResume(opts, cwd, mcp.clients);
+  const { ChatSession } = await import("./chat/session");
+  const session = new ChatSession({
+    provider: resolved.provider,
+    cwd,
+    permissions: config.permissions,
+    persist: true,
+    ...(resumeFrom !== undefined ? { resumeFrom } : {}),
+    ...(resolved.contextWindow !== undefined ? { contextWindow: resolved.contextWindow } : {}),
+    extraTools: mcp.extraTools,
+  });
+  log(`session: ${session.sessionId} (saved under .shepherd/sessions/ — resume with --resume ${session.sessionId})`);
+  const mark = session.messages.length;
+  const result = await session.send(text);
+  const reply = session.textSince(mark);
+  await stopMcpServers(mcp.clients);
+  if (result.status === "completed") {
+    if (reply !== "") console.log(reply);
+    process.exit(0);
+  }
+  log(`turn ended (${result.status})${result.reason !== undefined ? `: ${result.reason}` : ""}`);
+  process.exit(EXIT_CONFIG_ERROR);
+}
+
 // ── main ─────────────────────────────────────────────────────────────────
 
 async function main(): Promise<void> {
@@ -846,9 +1046,18 @@ async function main(): Promise<void> {
     case "audit":
       cmdAudit(opts);
       break;
+    case "chat":
+      if (opts.print !== undefined) await cmdChatPrint(opts);
+      else await cmdChat(opts);
+      break;
     default:
-      log(HELP);
-      process.exit(EXIT_CONFIG_ERROR);
+      // Bare invocation on a TTY starts the interactive harness; otherwise print usage.
+      if (process.argv.slice(2).length === 0 && process.stdin.isTTY && process.stdout.isTTY) {
+        await cmdChat(opts);
+      } else {
+        log(HELP);
+        process.exit(EXIT_CONFIG_ERROR);
+      }
       break;
   }
 }
