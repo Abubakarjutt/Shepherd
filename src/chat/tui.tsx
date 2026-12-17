@@ -4,9 +4,10 @@
  * Layout: <Static> transcript on top (scrolls away permanently), a dynamic
  * activity area (streaming deltas, status with a braille spinner, the approval
  * prompt), then a persistent bottom rail — live context meter, provider/model,
- * cwd — and the input line last, so the real terminal cursor always lands on
- * the prompt. Slash hints render between rail and input while typing a
- * single-token command (tab completes the first match).
+ * cwd — and the input line last, with the hardware caret placed at the
+ * insertion point (useCursor), so typing behaves like every terminal prompt.
+ * Slash hints render between rail and input while typing a single-token
+ * command (tab completes the first match).
  *
  * Design: semantic ANSI colors only, never a forced background — the UI adapts
  * to the user's terminal theme instead of hardcoding dark. One memorable
@@ -25,8 +26,10 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Box, render, Static, Text, useApp, useInput } from "ink";
+import { Box, render, Static, Text, useApp, useCursor, useInput } from "ink";
 import type { Instance } from "ink";
+import stringWidth from "string-width";
+import wrapAnsi from "wrap-ansi";
 import type Anthropic from "@anthropic-ai/sdk";
 import type { ApprovalRequest, PermissionRule, SessionEvent } from "../types";
 import type { Provider } from "../providers";
@@ -122,6 +125,32 @@ function meterColor(fraction: number): "green" | "yellow" | "red" {
   return "green";
 }
 
+/** The input prompt — width is measured at runtime; the caret math must use the same value. */
+const PROMPT = "❯ ";
+const PROMPT_WIDTH = stringWidth(PROMPT);
+
+/**
+ * Where the hardware caret sits while typing: just past the last character of
+ * the input line. The input is the LAST element of the dynamic frame, so rows
+ * are counted from the frame top — separator (row 0), context rail (row 1),
+ * slash hints (the next rows), then the value itself. The value wraps exactly
+ * the way ink wraps a Text inside the fixed-width Box around it: same wrapAnsi
+ * call, same maxWidth — so the caret lands on the final wrapped row, not row 0.
+ */
+export function caretPosition(
+  value: string,
+  cols: number,
+  hintCount: number,
+): { x: number; y: number } {
+  const maxWidth = Math.max(1, cols - 2 - PROMPT_WIDTH);
+  const lines = wrapAnsi(value, maxWidth, { trim: false, hard: true }).split("\n");
+  const lastLine = lines.at(-1) ?? "";
+  return {
+    x: 1 + PROMPT_WIDTH + stringWidth(lastLine),
+    y: 2 + hintCount + lines.length - 1,
+  };
+}
+
 export interface ChatAppProps {
   initialSession: ChatSession;
   /** Builds a fresh session (same seams/options); /resume calls it with the loaded history. */
@@ -151,6 +180,7 @@ export function ChatApp({
   onProviderSwitch,
 }: ChatAppProps) {
   const { exit } = useApp();
+  const { setCursorPosition } = useCursor();
   const [session, setSession] = useState(initialSession);
   // Config key of the active provider (provider.name is the protocol, e.g. "openai").
   const [currentKey, setCurrentKey] = useState(providerName);
@@ -480,6 +510,18 @@ export function ChatApp({
   const home = process.env.HOME ?? "";
   const shortCwd = home !== "" && cwd.startsWith(home) ? `~${cwd.slice(home.length)}` : cwd;
 
+  // Put the hardware cursor at the insertion point. Writing the position during
+  // render makes ink's useCursor insertion effect apply it in the SAME commit,
+  // so the caret tracks every keystroke — a passive effect would lag one render
+  // behind and the caret would trail the text by a character. While a turn runs
+  // or an approval waits, the input is hidden: nothing to type into, hide the
+  // cursor (ink restores the shell cursor automatically on unmount).
+  if (!busy && pending === null) {
+    setCursorPosition(caretPosition(value, cols, hints.length));
+  } else {
+    setCursorPosition(undefined);
+  }
+
   return (
     <Box flexDirection="column">
       <Static items={items}>
@@ -577,9 +619,14 @@ export function ChatApp({
       {!busy && pending === null && (
         <Box paddingX={1}>
           <Text color="cyan" bold>
-            ❯{" "}
+            {PROMPT}
           </Text>
-          <Text>{value}</Text>
+          {/* Fixed width makes the wrap point deterministic: prompt + this Box
+              fills the row exactly (cols - 2), so Yoga never shrinks the prompt
+              and the value wraps at the width caretPosition computes. */}
+          <Box width={Math.max(1, cols - 2 - PROMPT_WIDTH)}>
+            <Text>{value}</Text>
+          </Box>
         </Box>
       )}
     </Box>

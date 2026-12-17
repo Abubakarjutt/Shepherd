@@ -8,6 +8,8 @@
         "@anthropic-ai/sdk": "^1.21.0",
         "ink": "^8.0.0",
         "react": "^19.3.1",
+        "string-width": "^8.2.0",
+        "wrap-ansi": "^10.0.2",
       },
       "devDependencies": {
         "@types/bun": "latest",

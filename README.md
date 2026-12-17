@@ -78,7 +78,8 @@ shepherd gate                   # runs the gates, prints the verdict
   — green, then yellow, then red as compaction nears), the provider · model, and your working
   directory. Turns animate a braille spinner with elapsed seconds; tool calls show as `▸`
   lines with ✓/✗ verdicts. Typing a slash command surfaces matching hints, and Tab completes
-  the first one.
+  the first one. The typing caret is drawn at the insertion point — like a real terminal — so
+  you always see where the next character lands, even as a long line wraps or hints stack up.
 - **Guards:** every message gets one bounded agent turn — repeated-tool-call detection, a
   400k-token budget, and a 15-minute wall clock — the same guard machinery the gate fix loop
   uses.
