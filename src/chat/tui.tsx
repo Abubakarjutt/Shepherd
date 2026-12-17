@@ -110,6 +110,7 @@ const BUILTIN_HINTS: ReadonlyArray<[string, string]> = [
   ["/resume", "list saved sessions"],
   ["/skills", "list available skills"],
   ["/permissions", "show mode + rules"],
+  ["/mode", "cycle or set permission mode"],
   ["/clear", "start a new conversation"],
   ["/exit", "leave shepherd"],
 ];
@@ -123,6 +124,8 @@ const HELP_TEXT =
   "  /resume <n|id>   resume a saved session (number from /resume, or session id)\n" +
   "  /skills          list skills (builtin, workspace, Claude Code ~/.claude/skills)\n" +
   "  /permissions     show permission mode + active rules\n" +
+  "  /mode            cycle permission mode (same as shift+tab)\n" +
+  "  /mode <name>      set directly: default, edits, or bypass\n" +
   "  /<skill> [args]  invoke a skill with your request\n" +
   "  /clear           start a new conversation\n" +
   "  /exit            leave shepherd (also: ctrl+c)\n" +
@@ -134,12 +137,52 @@ const HELP_TEXT =
   "read-only commands and the repo's own test/typecheck commands are auto-approved; everything else asks.\n" +
   "hard rails never bend: banned interpreter/shell wrappers are denied, deny rules win, unattended runs ignore modes.";
 
-/** System note shown when the permission mode changes (Shift+Tab cycle). */
+/** System note shown when the permission mode changes (Shift+Tab cycle or /mode). */
 const MODE_NOTES: Record<PermissionMode, string> = {
   default: "permission mode: default — asks route to you",
   edits: "permission mode: auto-edits — file edits are approved automatically; commands still ask",
   bypass: "permission mode: bypass — ALL prompts are approved automatically; deny rules and banned wrappers still block",
 };
+
+/**
+ * Shift+Tab encoding normalizer. Terminals disagree on the bytes: standard
+ * xterm sends '\x1b[Z' (ink parses it as tab+shift), but SS3-mode terminals
+ * send '\x1bOZ' and modifyOtherKeys terminals send '\x1b[9;2~' — ink parses
+ * both to a NAMELESS key that ChatApp silently ignores, which is exactly the
+ * "nothing happens when I press Shift+Tab" symptom. Rewrite both encodings to
+ * the canonical one before ink's parser sees them. Only these two exact
+ * sequences are touched: '\x1bOP' (F1), kitty '\x1b[9;2u' (ink already
+ * parses it correctly) and plain text pass through untouched.
+ */
+const CANONICAL_SHIFT_TAB = "\u001b[Z";
+const SHIFT_TAB_ENCODINGS = ["\u001bOZ", "\u001b[9;2~"] as const;
+
+export function normalizeShiftTab(chunk: string): string {
+  let out = chunk;
+  for (const encoding of SHIFT_TAB_ENCODINGS) out = out.split(encoding).join(CANONICAL_SHIFT_TAB);
+  return out;
+}
+
+/**
+ * Patch a readable stream so ink's stdin loop (which reads chunks via
+ * stream.read()) receives canonical Shift+Tab bytes regardless of which
+ * encoding the terminal uses. Idempotent — a marker property stops a second
+ * patch from double-wrapping when launchChat runs more than once per process.
+ */
+export function patchShiftTabEncoding(stream: NodeJS.ReadableStream): void {
+  interface Patchable {
+    read(...args: unknown[]): unknown;
+    __shepherdShiftTabPatched?: boolean;
+  }
+  const marked = stream as unknown as Patchable;
+  if (marked.__shepherdShiftTabPatched === true) return;
+  marked.__shepherdShiftTabPatched = true;
+  const original = marked.read.bind(stream);
+  marked.read = (...args: unknown[]) => {
+    const chunk = original(...args);
+    return typeof chunk === "string" ? normalizeShiftTab(chunk) : chunk;
+  };
+}
 
 function truncate(text: string, max: number): string {
   const oneLine = text.replace(/\s+/g, " ").trim();
@@ -215,6 +258,11 @@ export function ChatApp({
   const [session, setSession] = useState(initialSession);
   // Permission mode (auto mode) — Shift+Tab cycles; bridge.mode keeps resumed sessions in sync.
   const [mode, setMode] = useState<PermissionMode>(bridge.mode);
+  // Synchronous mirror of `mode`: a coalesced input chunk can cycle the mode
+  // several times in one tick, and the state closure would go stale — two
+  // Shift+Tabs in one chunk would both read the same mode and emit duplicate
+  // notes instead of advancing default → edits → bypass.
+  const modeRef = useRef<PermissionMode>(bridge.mode);
   // Config key of the active provider (provider.name is the protocol, e.g. "openai").
   const [currentKey, setCurrentKey] = useState(providerName);
   const [items, setItems] = useState<ViewItem[]>(() => {
@@ -502,11 +550,35 @@ export function ChatApp({
         ...prev,
         nextItem(
           "system",
-          `permission mode: ${mode} (shift+tab cycles default → auto-edits → bypass)\n` +
+          `permission mode: ${modeRef.current} (shift+tab or /mode cycles default → auto-edits → bypass)\n` +
             `rules (ordered, last match wins):\n${rulesText}\n${sourceNote}\n` +
             "hard rails: banned interpreter/shell wrappers are never granted; deny rules always win over asks",
         ),
       ]);
+      return;
+    }
+
+    // /mode — encoding-independent alternative to Shift+Tab: cycle (no arg)
+    // or set directly (default | edits | bypass). Some terminals' Shift+Tab
+    // bytes never reach the parser as tab+shift, so this command is the
+    // guaranteed way to switch modes.
+    if (text === "/mode" || text.startsWith("/mode ")) {
+      const arg = text.slice("/mode".length).trim();
+      const named: PermissionMode | null =
+        arg === "default" ? "default" : arg === "edits" ? "edits" : arg === "bypass" ? "bypass" : null;
+      if (arg !== "" && named === null) {
+        setItems((prev) => [
+          ...prev,
+          nextItem("system", `unknown mode "${arg}" — use /mode (cycle) or /mode default|edits|bypass`),
+        ]);
+        return;
+      }
+      const target = named ?? cyclePermissionMode(modeRef.current);
+      modeRef.current = target;
+      setMode(target);
+      bridge.mode = target; // resumed sessions inherit the choice
+      session.setMode(target);
+      setItems((prev) => [...prev, nextItem("system", MODE_NOTES[target])]);
       return;
     }
 
@@ -523,7 +595,7 @@ export function ChatApp({
     }
 
     void runTurn(text, text);
-  }, [value, busy, pending, session, currentKey, catalog, skills, cwd, permissions, mode, makeSession, runTurn, exit, onProviderSwitch]);
+  }, [value, busy, pending, session, currentKey, catalog, skills, cwd, permissions, makeSession, runTurn, exit, onProviderSwitch]);
 
   // Slash hints while typing a single-token command: built-ins + skills, prefix-matched.
   const hints: Array<[string, string]> = [];
@@ -564,9 +636,11 @@ export function ChatApp({
     if (busy) return; // the turn owns the screen; ignore input while it runs
     // Shift+Tab cycles the permission mode (Claude Code style) — idle only.
     // Checked BEFORE plain tab completion: ink reports Shift+Tab as key.tab +
-    // key.shift ('\x1b[Z') with empty input.
+    // key.shift with empty input. launchChat's stdin patch normalizes the
+    // non-xterm encodings ('\x1bOZ', '\x1b[9;2~') to the canonical '\x1b[Z'.
     if (key.tab && key.shift) {
-      const next = cyclePermissionMode(mode);
+      const next = cyclePermissionMode(modeRef.current);
+      modeRef.current = next;
       setMode(next);
       bridge.mode = next; // resumed sessions inherit the choice
       session.setMode(next);
@@ -764,6 +838,10 @@ export function ChatApp({
  */
 export function launchChat(options: ChatLaunchOptions): Instance {
   const bridge: ChatBridge = { approval: null, onEvent: null, mode: "default" };
+  // Terminals disagree on the Shift+Tab bytes — patch stdin so every encoding
+  // reaches ink's parser as the canonical tab+shift sequence (see
+  // normalizeShiftTab). Idempotent across repeated launches in one process.
+  patchShiftTabEncoding(process.stdin);
   // /model hot-swaps update this, so resumed sessions inherit the chosen provider.
   let currentProvider = options.provider;
   // Skills are discovered once at launch (builtin + workspace + Claude Code dirs)
