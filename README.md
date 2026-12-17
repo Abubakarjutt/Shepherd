@@ -33,6 +33,7 @@ same engine, permission policy, and guards as the gate.
 | M6 | Harness parity: streaming display, `/model` provider switching, context compaction, AGENTS.md discovery, session persistence + `--resume`/`/resume`, skills, MCP servers | **done** |
 | — | Config resolution: project `.shepherd.yaml` → global `~/.shepherd.yaml` fallback (`shepherd init --global`) — `shepherd` works from any directory | **done** |
 | — | TUI redesign: Claude Code-class interface — bottom-rail live context meter, slash hints + Tab completion, braille spinner, safer approval keys | **done** |
+| — | Permissions interface + auto modes: three-option approval with persisted "always allow" rules, `/permissions` view, Shift+Tab auto modes (edits / bypass) | **done** |
 
 ## Install
 
@@ -70,10 +71,17 @@ shepherd gate                   # runs the gates, prints the verdict
 - **Streaming:** the reply renders live as the model produces it.
 - **Permissions:** safe commands (`ls`, `cat`, `grep`, `git status`, `bun test`, …) run
   without asking. Anything else a config rule marks `ask` — or any command not in the safe
-  list — prompts you in the terminal: `y` allows, `n` or `Esc` denies (Enter never allows —
-  an accidental return can't sign off an action); a declined action is fed back to the model
-  so it finds another way within policy. Shell wrappers (`sh -c`, `bash -c`, `node -e`,
-  `eval`, `sudo`) and config `deny` rules stay hard-denied in both modes.
+  list — prompts you with three options: `1`/`y` allow once, `2`/`a` always allow (the rule
+  is saved to `.shepherd/permissions.json` — machine-local, gitignored — and applies to the
+  live session immediately), `3`/`n` or `Esc` deny. Enter never allows — an accidental
+  return can't sign off an action; a declined action is fed back to the model so it finds
+  another way within policy. Shell wrappers (`sh -c`, `bash -c`, `node -e`, `eval`, `sudo`)
+  and config `deny` rules stay hard-denied in every mode.
+- **Auto modes:** Shift+Tab cycles `default → auto-edits → bypass`. auto-edits approves
+  file-edit prompts (`write_file` / `edit_file`) without asking — commands still prompt;
+  bypass approves every prompt. The active mode shows on the bottom rail (`auto-edits ·` /
+  `bypass ·`). Hard rails never bend: banned wrappers and deny rules stay denied, and
+  unattended runs (CI, `--print`) ignore modes entirely — an `ask` there still degrades to deny.
 - **Interface:** a persistent bottom rail carries the live context meter (`ctx ███░░░░░░░ 30%`
   — green, then yellow, then red as compaction nears), the provider · model, and your working
   directory. Turns animate a braille spinner with elapsed seconds; tool calls show as `▸`
@@ -89,7 +97,8 @@ shepherd gate                   # runs the gates, prints the verdict
 
 Slash commands: `/help`, `/model` (list configured providers, `(current)` marked;
 `/model <name>` hot-swaps mid-session), `/resume` (list saved sessions; `/resume <n|id>`
-continues one), `/skills`, `/<skill> [args]`, `/clear` (reset the conversation), `/exit`.
+continues one), `/skills`, `/<skill> [args]`, `/permissions` (current mode + the effective
+rules, tagged `[config]` or `[local]`), `/clear` (reset the conversation), `/exit`.
 Ctrl+C quits.
 
 **Sessions are saved** to `.shepherd/sessions/<id>.jsonl` (gitignored — machine-local

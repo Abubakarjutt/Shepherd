@@ -1,17 +1,20 @@
 /**
  * Policy rails tests — safe-command auto-approval, word-boundary matching,
  * metacharacter rejection, banned-wrapper hard denial, last-match-wins,
- * unattended ask→deny, and the runtime rail against blanket shell grants.
+ * unattended ask→deny, the runtime rail against blanket shell grants, and the
+ * interactive auto modes (edits / bypass) with the hard rails they never bend.
  */
 
 import { test, expect } from "bun:test";
 import {
   COMMAND_ACTION,
+  cyclePermissionMode,
   decisionFeedback,
   evaluatePermission,
   isBannedCommand,
   isBannedRuleResource,
   isSafeCommand,
+  modeAutoApproves,
 } from "../src/permissions/policy";
 import type { PermissionRule } from "../src/types";
 
@@ -128,4 +131,77 @@ test("isBannedCommand / isBannedRuleResource units", () => {
   expect(isBannedRuleResource("cargo test")).toBe(false);
   // A specific script prefix is not a wrapper form.
   expect(isBannedRuleResource("node script.js")).toBe(false);
+});
+
+// ── auto modes (Claude Code parity: edits / bypass) ─────────────────────
+
+test("modeAutoApproves: edits covers file-edit tools only; bypass covers everything", () => {
+  expect(modeAutoApproves(undefined, "write_file")).toBe(false);
+  expect(modeAutoApproves("default", "write_file")).toBe(false);
+  expect(modeAutoApproves("edits", "write_file")).toBe(true);
+  expect(modeAutoApproves("edits", "edit_file")).toBe(true);
+  expect(modeAutoApproves("edits", "run_command")).toBe(false);
+  expect(modeAutoApproves("edits", "read_file")).toBe(false);
+  expect(modeAutoApproves("bypass", "run_command")).toBe(true);
+  expect(modeAutoApproves("bypass", "mcp_anything")).toBe(true);
+});
+
+test("cyclePermissionMode cycles default → edits → bypass → default", () => {
+  expect(cyclePermissionMode("default")).toBe("edits");
+  expect(cyclePermissionMode("edits")).toBe("bypass");
+  expect(cyclePermissionMode("bypass")).toBe("default");
+});
+
+test("edits auto mode: file-edit asks auto-approve interactively; command asks still ask", () => {
+  const rules: PermissionRule[] = [
+    { action: "write_file", resource: "src/", effect: "ask" },
+    { action: "run_command", resource: "git commit", effect: "ask" },
+  ];
+  const write = evaluatePermission(rules, "write_file", "src/a.ts", { interactive: true, mode: "edits" });
+  expect(write).toEqual({
+    effect: "allow",
+    rule: { action: "write_file", resource: "src/", effect: "allow" },
+  });
+  const commit = evaluatePermission(rules, "run_command", "git commit -m x", { interactive: true, mode: "edits" });
+  expect(commit).toEqual({ effect: "ask", rule: rules[1] });
+});
+
+test("bypass auto mode: rule-derived asks and the unknown-command fallback both auto-approve", () => {
+  const rules: PermissionRule[] = [{ action: "run_command", resource: "git commit", effect: "ask" }];
+  const commit = evaluatePermission(rules, "run_command", "git commit -m x", { interactive: true, mode: "bypass" });
+  expect(commit).toEqual({
+    effect: "allow",
+    rule: { action: "run_command", resource: "git commit", effect: "allow" },
+  });
+  const unknown = evaluatePermission([], "run_command", "curl evil.com", { interactive: true, mode: "bypass" });
+  expect(unknown).toEqual({
+    effect: "allow",
+    rule: { action: "run_command", resource: "<auto-mode>", effect: "allow" },
+  });
+});
+
+test("auto modes never bend hard rails: deny rules and banned wrappers stay denied", () => {
+  for (const mode of ["edits", "bypass"] as const) {
+    const ctx = { interactive: true, mode };
+    const denied = evaluatePermission(
+      [{ action: "run_command", resource: "rm", effect: "deny" }],
+      "run_command",
+      "rm x",
+      ctx,
+    );
+    expect(denied.effect).toBe("deny");
+    expect(decisionFeedback(denied)).toContain("denied by permission rule");
+    const banned = evaluatePermission([], "run_command", "bash -c ls", ctx);
+    expect(banned.effect).toBe("deny");
+    expect(decisionFeedback(banned)).toContain("banned interpreter/shell wrapper");
+  }
+});
+
+test("unattended runs ignore auto modes — asks still degrade to deny in bypass", () => {
+  const rules: PermissionRule[] = [{ action: "run_command", resource: "git commit", effect: "ask" }];
+  const ruleAsk = evaluatePermission(rules, "run_command", "git commit -m x", { mode: "bypass" });
+  expect(ruleAsk).toEqual({ effect: "ask", degradedTo: "deny", reason: "unattended" });
+  const fallback = evaluatePermission([], "run_command", "curl evil.com", { mode: "bypass" });
+  expect(fallback.effect).toBe("deny");
+  expect(decisionFeedback(fallback)).toContain("safe-command list");
 });

@@ -20,6 +20,12 @@
  * invocation (skills from every source — builtin, workspace, Claude Code),
  * plus MCP server notes shown at startup.
  *
+ * Permission interface (Claude Code parity): three-option approval prompts
+ * (allow once / always allow — the rule is persisted to .shepherd/permissions.json
+ * and added to the live rule set / deny), Shift+Tab auto modes (default →
+ * auto-edits → bypass) with a rail indicator, and /permissions to inspect the
+ * mode + active rules.
+ *
  * The ChatSession is built BEFORE render by a factory the TUI can call again
  * for /resume; both the approval and event seams delegate into a mutable
  * bridge that ChatApp installs on mount and nulls on unmount. Before mount
@@ -32,7 +38,7 @@ import type { Instance } from "ink";
 import stringWidth from "string-width";
 import wrapAnsi from "wrap-ansi";
 import type Anthropic from "@anthropic-ai/sdk";
-import type { ApprovalRequest, PermissionRule, SessionEvent } from "../types";
+import type { ApprovalRequest, PermissionMode, PermissionRule, SessionEvent } from "../types";
 import type { Provider } from "../providers";
 import type { ToolExecutor } from "../tools";
 import { ChatSession } from "./session";
@@ -40,11 +46,15 @@ import { loadSkills, buildSkillMessage } from "./skills";
 import type { Skill } from "./skills";
 import { listSessions, loadSession } from "./persistence";
 import type { SessionSummary } from "./persistence";
+import { appendPermissionRule, loadPermissionRules, permissionsFilePath, ruleForApproval } from "../permissions/store";
+import { cyclePermissionMode } from "../permissions/policy";
 
 /** Mutable bridge: the TUI installs approval/event handlers on mount; ChatSession delegates to them. */
 export interface ChatBridge {
   approval: ((request: ApprovalRequest) => Promise<boolean>) | null;
   onEvent: ((event: SessionEvent) => void) | null;
+  /** Current permission mode — sessions built by makeSession inherit it. */
+  mode: PermissionMode;
 }
 
 /** One configured provider for /model — resolution failure carries a note instead of a provider. */
@@ -59,7 +69,12 @@ export interface ChatLaunchOptions {
   providerName: string;
   model: string;
   cwd: string;
-  permissions: readonly PermissionRule[];
+  /**
+   * Effective rule set (config + saved local rules) — shared BY REFERENCE with
+   * every session the TUI builds, so "always allow" rules added mid-session
+   * apply to resumed sessions too.
+   */
+  permissions: PermissionRule[];
   /** M6: persist the conversation to .shepherd/sessions/ for /resume. */
   persist?: boolean;
   /** M6: start from a saved session instead of a fresh one. */
@@ -94,6 +109,7 @@ const BUILTIN_HINTS: ReadonlyArray<[string, string]> = [
   ["/model", "list or switch providers"],
   ["/resume", "list saved sessions"],
   ["/skills", "list available skills"],
+  ["/permissions", "show mode + rules"],
   ["/clear", "start a new conversation"],
   ["/exit", "leave shepherd"],
 ];
@@ -106,13 +122,24 @@ const HELP_TEXT =
   "  /resume          list saved sessions\n" +
   "  /resume <n|id>   resume a saved session (number from /resume, or session id)\n" +
   "  /skills          list skills (builtin, workspace, Claude Code ~/.claude/skills)\n" +
+  "  /permissions     show permission mode + active rules\n" +
   "  /<skill> [args]  invoke a skill with your request\n" +
   "  /clear           start a new conversation\n" +
   "  /exit            leave shepherd (also: ctrl+c)\n" +
   "\n" +
   "tab completes a command while typing. anything else is sent to the model.\n" +
-  "approval prompts: y = allow, n = deny (esc also denies — enter never allows).\n" +
-  "read-only commands and the repo's own test/typecheck commands are auto-approved; everything else asks.";
+  "approval prompts: 1/y = allow once · 2/a = always allow (rule saved to .shepherd/permissions.json) · 3/n = deny\n" +
+  "  (esc also denies — enter never allows).\n" +
+  "shift+tab cycles permission mode: default → auto-edits (file edits auto-approved) → bypass (all prompts auto-approved).\n" +
+  "read-only commands and the repo's own test/typecheck commands are auto-approved; everything else asks.\n" +
+  "hard rails never bend: banned interpreter/shell wrappers are denied, deny rules win, unattended runs ignore modes.";
+
+/** System note shown when the permission mode changes (Shift+Tab cycle). */
+const MODE_NOTES: Record<PermissionMode, string> = {
+  default: "permission mode: default — asks route to you",
+  edits: "permission mode: auto-edits — file edits are approved automatically; commands still ask",
+  bypass: "permission mode: bypass — ALL prompts are approved automatically; deny rules and banned wrappers still block",
+};
 
 function truncate(text: string, max: number): string {
   const oneLine = text.replace(/\s+/g, " ").trim();
@@ -158,6 +185,8 @@ export interface ChatAppProps {
   makeSession: (resumeFrom?: { sessionId: string; messages: Anthropic.Beta.BetaMessageParam[] }) => ChatSession;
   bridge: ChatBridge;
   cwd: string;
+  /** Effective permission rules (shared array — /permissions lists it live). */
+  permissions: PermissionRule[];
   persisted: boolean;
   /** Config key of the launch provider — /model marks the current entry. */
   providerName: string;
@@ -173,6 +202,7 @@ export function ChatApp({
   makeSession,
   bridge,
   cwd,
+  permissions,
   persisted,
   providerName,
   catalog,
@@ -183,6 +213,8 @@ export function ChatApp({
   const { exit } = useApp();
   const { setCursorPosition } = useCursor();
   const [session, setSession] = useState(initialSession);
+  // Permission mode (auto mode) — Shift+Tab cycles; bridge.mode keeps resumed sessions in sync.
+  const [mode, setMode] = useState<PermissionMode>(bridge.mode);
   // Config key of the active provider (provider.name is the protocol, e.g. "openai").
   const [currentKey, setCurrentKey] = useState(providerName);
   const [items, setItems] = useState<ViewItem[]>(() => {
@@ -240,11 +272,46 @@ export function ChatApp({
     };
   }, [bridge]);
 
-  const resolvePending = useCallback((ok: boolean) => {
-    pendingResolve.current?.(ok);
-    pendingResolve.current = null;
-    setPending(null);
-  }, []);
+  /**
+   * Resolve the pending approval. "always" (Claude Code option 2) persists the
+   * rule to .shepherd/permissions.json AND adds it to the live rule set before
+   * granting — the array is shared by reference, so resumed sessions inherit it.
+   * A persistence failure still grants once (the user explicitly allowed) but
+   * says so loudly; the rule is NOT added to the live set in that case.
+   */
+  const resolveApproval = useCallback(
+    (choice: "allow" | "always" | "deny") => {
+      if (choice === "always" && pending !== null) {
+        const rule = ruleForApproval(pending);
+        const scope = rule.resource !== undefined ? ` ${rule.resource}` : "";
+        try {
+          const saved = appendPermissionRule(cwd, rule);
+          session.addPermissionRule(rule);
+          setItems((prev) => [
+            ...prev,
+            nextItem(
+              "system",
+              saved
+                ? `always-allow rule saved: ${rule.action}${scope} (.shepherd/permissions.json)`
+                : `rule already saved — allowed`,
+            ),
+          ]);
+        } catch (err) {
+          setItems((prev) => [
+            ...prev,
+            nextItem(
+              "error",
+              `could not save always-allow rule (${err instanceof Error ? err.message : String(err)}) — allowed once, rule NOT persisted`,
+            ),
+          ]);
+        }
+      }
+      pendingResolve.current?.(choice !== "deny");
+      pendingResolve.current = null;
+      setPending(null);
+    },
+    [pending, cwd, session],
+  );
 
   // Live context usage for the rail. Streaming deltas don't touch history, so
   // keying the memo on the history length keeps per-frame renders cheap.
@@ -416,6 +483,33 @@ export function ChatApp({
       return;
     }
 
+    // /permissions — current mode + effective rules, tagged by source
+    if (text === "/permissions") {
+      let localRules: PermissionRule[] = [];
+      let sourceNote: string;
+      try {
+        localRules = loadPermissionRules(cwd);
+        sourceNote = `saved "always allow" rules live in ${permissionsFilePath(cwd)} (gitignored)`;
+      } catch (err) {
+        sourceNote = `could not read ${permissionsFilePath(cwd)}: ${err instanceof Error ? err.message : String(err)}`;
+      }
+      const ruleKey = (r: PermissionRule): string => `${r.action}|${r.resource ?? ""}|${r.effect}`;
+      const localKeys = new Set(localRules.map(ruleKey));
+      const ruleLine = (r: PermissionRule): string =>
+        `  ${(localKeys.has(ruleKey(r)) ? "[local] " : "[config]").padEnd(9)}${r.effect.padEnd(6)} ${r.action}${r.resource !== undefined ? ` ${truncate(r.resource, 48)}` : ""}`;
+      const rulesText = permissions.length === 0 ? "  (no rules — defaults apply)" : permissions.map(ruleLine).join("\n");
+      setItems((prev) => [
+        ...prev,
+        nextItem(
+          "system",
+          `permission mode: ${mode} (shift+tab cycles default → auto-edits → bypass)\n` +
+            `rules (ordered, last match wins):\n${rulesText}\n${sourceNote}\n` +
+            "hard rails: banned interpreter/shell wrappers are never granted; deny rules always win over asks",
+        ),
+      ]);
+      return;
+    }
+
     if (text.startsWith("/")) {
       // Skill invocation: /<name> [args]
       const m = /^\/([a-z0-9-]+)(?:\s([\s\S]*))?$/.exec(text);
@@ -429,7 +523,7 @@ export function ChatApp({
     }
 
     void runTurn(text, text);
-  }, [value, busy, pending, session, currentKey, catalog, skills, cwd, makeSession, runTurn, exit, onProviderSwitch]);
+  }, [value, busy, pending, session, currentKey, catalog, skills, cwd, permissions, mode, makeSession, runTurn, exit, onProviderSwitch]);
 
   // Slash hints while typing a single-token command: built-ins + skills, prefix-matched.
   const hints: Array<[string, string]> = [];
@@ -459,11 +553,26 @@ export function ChatApp({
     // Approval prompt swallows all input until decided. Enter deliberately does
     // nothing — an accidental return must never allow an action.
     if (pending !== null) {
-      if (input === "y" || input === "Y" || input === "1") resolvePending(true);
-      else if (input === "n" || input === "N" || input === "2" || key.escape) resolvePending(false);
+      // Claude Code-style options: 1 = allow once, 2 = always allow (persisted
+      // rule), 3 = deny. Enter deliberately does nothing — an accidental return
+      // must never allow an action; esc denies like Claude Code.
+      if (input === "y" || input === "Y" || input === "1") resolveApproval("allow");
+      else if (input === "a" || input === "A" || input === "2") resolveApproval("always");
+      else if (input === "n" || input === "N" || input === "3" || key.escape) resolveApproval("deny");
       return;
     }
     if (busy) return; // the turn owns the screen; ignore input while it runs
+    // Shift+Tab cycles the permission mode (Claude Code style) — idle only.
+    // Checked BEFORE plain tab completion: ink reports Shift+Tab as key.tab +
+    // key.shift ('\x1b[Z') with empty input.
+    if (key.tab && key.shift) {
+      const next = cyclePermissionMode(mode);
+      setMode(next);
+      bridge.mode = next; // resumed sessions inherit the choice
+      session.setMode(next);
+      setItems((prev) => [...prev, nextItem("system", MODE_NOTES[next])]);
+      return;
+    }
     if (key.return) {
       void submit();
       return;
@@ -575,14 +684,16 @@ export function ChatApp({
             <Text> · {truncate(pending.resource, 200)}</Text>
           </Text>
           <Text dimColor>{pending.reason}</Text>
-          <Box gap={2}>
+          <Box flexDirection="column" marginTop={1}>
             <Text>
-              [<Text color="green" bold>y</Text>] allow
+              <Text color="green" bold>1</Text>/y  allow once
             </Text>
             <Text>
-              [<Text color="red" bold>n</Text>] deny
+              <Text color="green" bold>2</Text>/a  always allow — save rule (.shepherd/permissions.json)
             </Text>
-            <Text dimColor>esc denies</Text>
+            <Text>
+              <Text color="red" bold>3</Text>/n  deny (esc also denies — enter never allows)
+            </Text>
           </Box>
         </Box>
       )}
@@ -611,6 +722,11 @@ export function ChatApp({
           </Text>
         </Text>
         <Text dimColor>
+          {mode !== "default" && (
+            <Text color={mode === "bypass" ? "red" : "yellow"} bold>
+              {mode === "bypass" ? "bypass" : "auto-edits"} ·{" "}
+            </Text>
+          )}
           {currentKey} · {truncate(session.model, 28)}
         </Text>
         <Text dimColor>{shortCwd}</Text>
@@ -647,7 +763,7 @@ export function ChatApp({
  * `instance.waitUntilExit()` before tearing down side resources (MCP servers).
  */
 export function launchChat(options: ChatLaunchOptions): Instance {
-  const bridge: ChatBridge = { approval: null, onEvent: null };
+  const bridge: ChatBridge = { approval: null, onEvent: null, mode: "default" };
   // /model hot-swaps update this, so resumed sessions inherit the chosen provider.
   let currentProvider = options.provider;
   // Skills are discovered once at launch (builtin + workspace + Claude Code dirs)
@@ -660,6 +776,7 @@ export function launchChat(options: ChatLaunchOptions): Instance {
       provider: currentProvider,
       cwd: options.cwd,
       permissions: options.permissions,
+      permissionMode: bridge.mode,
       approval: async (request) => (bridge.approval !== null ? bridge.approval(request) : false),
       onEvent: (event) => {
         bridge.onEvent?.(event);
@@ -676,6 +793,7 @@ export function launchChat(options: ChatLaunchOptions): Instance {
       makeSession={makeSession}
       bridge={bridge}
       cwd={options.cwd}
+      permissions={options.permissions}
       persisted={options.persist === true}
       providerName={options.providerName}
       catalog={options.catalog ?? [{ name: options.providerName, provider: options.provider }]}

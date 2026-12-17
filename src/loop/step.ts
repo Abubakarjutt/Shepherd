@@ -17,7 +17,7 @@
  */
 
 import type Anthropic from "@anthropic-ai/sdk";
-import type { ApprovalRequest, PermissionRule, SessionEvent } from "../types";
+import type { ApprovalRequest, PermissionMode, PermissionRule, SessionEvent } from "../types";
 import type { Provider } from "../providers";
 import { ProviderError } from "../providers";
 import type { ToolExecutor } from "../tools";
@@ -48,6 +48,8 @@ export interface AgentTurnOptions {
   maxConsecutiveRetries?: number;
   /** M5 interactive mode: permission `ask` decisions are routed to the user instead of degrading to deny. */
   interactive?: boolean;
+  /** Permission mode (auto mode): with `interactive`, asks the mode covers are auto-approved instead. */
+  permissionMode?: PermissionMode;
   /** M5 approval seam: presented an ApprovalRequest, returns whether the user granted it. */
   approval?: (request: ApprovalRequest) => Promise<boolean>;
   /** M6 live display: provider streams assistant TEXT deltas through here as they arrive. */
@@ -66,7 +68,7 @@ const now = (): string => new Date().toISOString();
 export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurnResult> {
   const {
     provider, system, messages, tools, permissions, guards, runId, sessionId, onEvent,
-    interactive, approval, onDelta,
+    interactive, permissionMode, approval, onDelta,
   } = options;
   const maxRetries = options.maxConsecutiveRetries ?? 2;
   const toolDefs: Anthropic.Beta.BetaTool[] = tools.map((t) => t.definition);
@@ -171,6 +173,7 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
           results.push(
             await executeToolCall(block, tools, permissions, runId, onEvent, {
               interactive: interactive === true,
+              mode: permissionMode,
               approval,
             }),
           );
@@ -207,7 +210,7 @@ async function executeToolCall(
   permissions: readonly PermissionRule[],
   runId: string,
   onEvent?: (event: SessionEvent) => void,
-  execCtx?: { interactive: boolean; approval?: (request: ApprovalRequest) => Promise<boolean> },
+  execCtx?: { interactive: boolean; mode?: PermissionMode; approval?: (request: ApprovalRequest) => Promise<boolean> },
 ): Promise<Anthropic.Beta.BetaToolResultBlockParam> {
   const tool = tools.find((t) => t.name === block.name);
   if (tool === undefined) {
@@ -246,6 +249,7 @@ async function executeToolCall(
   // interactive ask→user via the approval seam).
   const decision = evaluatePermission(permissions, block.name, resource, {
     interactive: execCtx?.interactive === true,
+    mode: execCtx?.mode,
   });
   if (decision.effect === "ask" && execCtx?.approval !== undefined) {
     // M5 interactive seam: the user decides. Granted → execute; declined → feedback.

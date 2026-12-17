@@ -2,6 +2,7 @@
  * M5/M6 chat session tests — the persistent conversation over runAgentTurn with
  * the interactive approval seam. ALL mocks; no live API calls. Also covers the
  * interactive policy ctx (ask kept for interactive runs, hard rails intact),
+ * the auto modes (edits / bypass) and the live rule updates behind "always allow",
  * and the M6 surface: streaming deltas, thinking-strip portability, JSONL
  * persistence + resume, context compaction, provider hot-swap, AGENTS.md
  * injection, and MCP-style extra tool merging.
@@ -13,6 +14,7 @@ import { join } from "node:path";
 import { ChatSession } from "../src/chat/session";
 import type { ChatSessionOptions } from "../src/chat/session";
 import { loadSession } from "../src/chat/persistence";
+import { ConfigError } from "../src/config";
 import { evaluatePermission } from "../src/permissions/policy";
 import type { Provider } from "../src/providers";
 import type { ToolExecutor } from "../src/tools";
@@ -448,4 +450,167 @@ test("extraTools merge with workspace tools; duplicates collapse; extras execute
   const blocks = toolResults(session);
   expect(blocks.length).toBe(1);
   expect(String(blocks[0]?.content)).toBe('echo: {"text":"hi"}');
+});
+
+// ── permission modes + live rule updates (TUI "always allow" / Shift+Tab) ──
+
+test("bypass mode: unknown commands execute without invoking the approval callback", async () => {
+  const approvals: ApprovalRequest[] = [];
+  const provider = new MockProvider();
+  provider.enqueue(
+    mockMessage({
+      stop_reason: "tool_use",
+      content: [toolUseBlock("tu_1", "run_command", { command: "touch bypass-marker.txt", timeout_ms: null })],
+    }),
+  );
+  provider.enqueue(mockMessage());
+  const session = makeSession(provider, {
+    permissionMode: "bypass",
+    approval: async (req) => {
+      approvals.push(req);
+      return true;
+    },
+  });
+  const result = await session.send("touch a marker");
+  expect(result.status).toBe("completed");
+  expect(approvals.length).toBe(0);
+  expect(existsSync(join(root, "bypass-marker.txt"))).toBe(true);
+  const blocks = toolResults(session);
+  expect(blocks.length).toBe(1);
+  expect(String(blocks[0]?.content)).toContain("exit code: 0");
+});
+
+test("edits mode: file-edit asks auto-approve; command asks still route to the callback", async () => {
+  const rules: PermissionRule[] = [
+    { action: "write_file", resource: "src/", effect: "ask" },
+    { action: "run_command", resource: "git commit", effect: "ask" },
+  ];
+  const approvals: ApprovalRequest[] = [];
+  const provider = new MockProvider();
+  provider.enqueue(
+    mockMessage({
+      stop_reason: "tool_use",
+      content: [toolUseBlock("tu_w", "write_file", { path: "src/a.ts", content: "hello" })],
+    }),
+  );
+  provider.enqueue(
+    mockMessage({
+      stop_reason: "tool_use",
+      content: [toolUseBlock("tu_c", "run_command", { command: "git commit -m x", timeout_ms: null })],
+    }),
+  );
+  provider.enqueue(mockMessage());
+  const session = makeSession(provider, {
+    permissions: rules,
+    permissionMode: "edits",
+    approval: async (req) => {
+      approvals.push(req);
+      return true;
+    },
+  });
+  const result = await session.send("write and commit");
+  expect(result.status).toBe("completed");
+  expect(existsSync(join(root, "src/a.ts"))).toBe(true); // the edit ask was auto-approved
+  expect(approvals.length).toBe(1); // only the command ask reached the user
+  expect(approvals[0]?.tool).toBe("run_command");
+});
+
+test("mode getter reflects the option; setMode switches the live session into bypass", async () => {
+  const approvals: ApprovalRequest[] = [];
+  const provider = new MockProvider();
+  const session = makeSession(provider, {
+    approval: async (req) => {
+      approvals.push(req);
+      return true;
+    },
+  });
+  expect(session.mode).toBe("default");
+  provider.enqueue(
+    mockMessage({
+      stop_reason: "tool_use",
+      content: [toolUseBlock("tu_1", "run_command", { command: "true", timeout_ms: null })],
+    }),
+  );
+  provider.enqueue(mockMessage());
+  await session.send("run true");
+  expect(approvals.length).toBe(1); // default mode asked
+  session.setMode("bypass");
+  expect(session.mode).toBe("bypass");
+  provider.enqueue(
+    mockMessage({
+      stop_reason: "tool_use",
+      content: [toolUseBlock("tu_2", "run_command", { command: "touch setmode-marker.txt", timeout_ms: null })],
+    }),
+  );
+  provider.enqueue(mockMessage());
+  await session.send("touch a marker");
+  expect(approvals.length).toBe(1); // bypass did not ask again
+  expect(existsSync(join(root, "setmode-marker.txt"))).toBe(true);
+});
+
+test("addPermissionRule inserts a live rule — the next matching call skips the prompt", async () => {
+  const approvals: ApprovalRequest[] = [];
+  const provider = new MockProvider();
+  const session = makeSession(provider, {
+    approval: async (req) => {
+      approvals.push(req);
+      return true;
+    },
+  });
+  session.addPermissionRule({ action: "run_command", resource: "true", effect: "allow" });
+  provider.enqueue(
+    mockMessage({
+      stop_reason: "tool_use",
+      content: [toolUseBlock("tu_1", "run_command", { command: "true", timeout_ms: null })],
+    }),
+  );
+  provider.enqueue(mockMessage());
+  await session.send("run true");
+  expect(approvals.length).toBe(0);
+  const blocks = toolResults(session);
+  expect(String(blocks[0]?.content)).toContain("exit code: 0");
+});
+
+test("addPermissionRule rejects policy-violating rules (same rails as config)", () => {
+  const session = makeSession(new MockProvider());
+  expect(() => session.addPermissionRule({ action: "run_command", effect: "allow" })).toThrow(ConfigError);
+  expect(() =>
+    session.addPermissionRule({ action: "run_command", resource: "bash -c ls", effect: "allow" }),
+  ).toThrow(ConfigError);
+});
+
+test("sessions sharing one rule array see rules added to any of them (TUI live update)", async () => {
+  const shared: PermissionRule[] = [];
+  const approvalsA: ApprovalRequest[] = [];
+  const approvalsB: ApprovalRequest[] = [];
+  const providerA = new MockProvider();
+  const providerB = new MockProvider();
+  const a = makeSession(providerA, {
+    permissions: shared,
+    approval: async (r) => {
+      approvalsA.push(r);
+      return true;
+    },
+  });
+  const b = makeSession(providerB, {
+    permissions: shared,
+    approval: async (r) => {
+      approvalsB.push(r);
+      return true;
+    },
+  });
+  a.addPermissionRule({ action: "run_command", resource: "true", effect: "allow" });
+  expect(shared.length).toBe(1);
+  providerA.enqueue(
+    mockMessage({ stop_reason: "tool_use", content: [toolUseBlock("tu_a", "run_command", { command: "true", timeout_ms: null })] }),
+  );
+  providerA.enqueue(mockMessage());
+  providerB.enqueue(
+    mockMessage({ stop_reason: "tool_use", content: [toolUseBlock("tu_b", "run_command", { command: "true", timeout_ms: null })] }),
+  );
+  providerB.enqueue(mockMessage());
+  await a.send("run true");
+  await b.send("run true");
+  expect(approvalsA.length).toBe(0);
+  expect(approvalsB.length).toBe(0);
 });

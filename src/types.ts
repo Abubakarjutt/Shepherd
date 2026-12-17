@@ -85,6 +85,16 @@ export type PermissionDecision =
       reason?: "unattended";
     };
 
+/**
+ * Interactive permission mode (Claude Code parity), cycled in the TUI with Shift+Tab:
+ * - "default": asks route to the user through the approval seam.
+ * - "edits": file-edit asks (write_file / edit_file) auto-approve; commands still ask.
+ * - "bypass": every ask auto-approve.
+ * Hard rails never bend: banned interpreter/shell wrappers stay denied, deny rules stay
+ * denied, and unattended runs ignore modes entirely (ask still degrades to deny).
+ */
+export type PermissionMode = "default" | "edits" | "bypass";
+
 /** M5 interactive approval request — presented to the user; allow → execute, deny → feedback to the model. */
 export interface ApprovalRequest {
   tool: string; // tool name requesting approval

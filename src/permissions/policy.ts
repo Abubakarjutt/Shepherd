@@ -12,9 +12,13 @@
  *     of config rules, and config validation rejects rules that would grant
  *     them — a `bash -c "<anything>"` rule is how a policy silently becomes
  *     no policy.
+ *
+ * Interactive auto modes (Claude Code parity, Shift+Tab in the TUI) may downgrade
+ * `ask` decisions — "edits" covers file-edit tools, "bypass" covers everything —
+ * but only asks, only interactively: hard rails and unattended semantics never bend.
  */
 
-import type { PermissionDecision, PermissionRule } from "../types";
+import type { PermissionDecision, PermissionMode, PermissionRule } from "../types";
 
 /** The tool-name actions the policy understands (must match src/tools names). */
 export const COMMAND_ACTION = "run_command";
@@ -174,10 +178,42 @@ function ruleMatches(rule: PermissionRule, action: string, resource: string): bo
   return resourceMatches(rule.resource, resource);
 }
 
+/** Actions the "edits" auto mode approves without prompting (file-edit tools). */
+const EDIT_ACTIONS: readonly string[] = ["write_file", "edit_file"];
+
+/**
+ * Claude Code-style permission modes (cycled in the TUI with Shift+Tab): does the
+ * mode auto-approve `ask` decisions for this action? Modes only exist for
+ * interactive sessions — unattended runs ignore them (ask still degrades to
+ * deny). Hard rails are never bent by a mode: banned interpreter/shell wrappers
+ * stay denied and deny rules stay denied.
+ */
+export function modeAutoApproves(mode: PermissionMode | undefined, action: string): boolean {
+  if (mode === "bypass") return true;
+  if (mode === "edits") return EDIT_ACTIONS.includes(action);
+  return false;
+}
+
+/** Cycle order matching Claude Code's Shift+Tab: default → edits → bypass → default. */
+export function cyclePermissionMode(mode: PermissionMode): PermissionMode {
+  if (mode === "default") return "edits";
+  if (mode === "edits") return "bypass";
+  return "default";
+}
+
 /** Evaluation context — M5 seam: interactive runs keep `ask` decisions instead of degrading them. */
 export interface PolicyContext {
   /** Interactive mode (chat TUI): `ask` decisions are presented to the user rather than degrading to deny. */
   interactive?: boolean;
+  /** Permission mode (auto mode): with `interactive`, asks the mode covers are auto-approved instead. */
+  mode?: PermissionMode;
+}
+
+/** Normalize an auto-mode-downgraded ask into an allow decision, keeping the rule's scope for traceability. */
+function modeAllowRule(rule: PermissionRule | undefined, action: string): PermissionRule {
+  const out: PermissionRule = { action, effect: "allow" };
+  if (rule?.resource !== undefined) out.resource = rule.resource;
+  return out;
 }
 
 function applyRule(rule: PermissionRule, ctx?: PolicyContext): PermissionDecision {
@@ -224,6 +260,17 @@ export function evaluatePermission(
   for (const rule of rules) {
     if (ruleMatches(rule, action, resource)) decision = applyRule(rule, ctx);
   }
+  // Auto-mode downgrade (Claude Code style): an interactive session in edits/bypass
+  // mode approves `ask` decisions the mode covers — ONLY asks. Deny decisions, the
+  // banned-wrapper rail above, and unattended degradation are never mode-affected.
+  if (
+    decision !== null &&
+    decision.effect === "ask" &&
+    ctx?.interactive === true &&
+    modeAutoApproves(ctx.mode, action)
+  ) {
+    return { effect: "allow", rule: modeAllowRule(decision.rule, action) };
+  }
   if (decision !== null) return decision;
 
   // No config rule matched → built-in defaults.
@@ -233,7 +280,13 @@ export function evaluatePermission(
     }
     // Interactive harness: unknown commands are presented to the user instead
     // of hard-denied — the banned-wrapper rail above still applies in both modes.
-    if (ctx?.interactive === true) return { effect: "ask" };
+    if (ctx?.interactive === true) {
+      // bypass auto-approves these too; edits does not (commands still ask).
+      if (modeAutoApproves(ctx.mode, action)) {
+        return { effect: "allow", rule: { action, resource: "<auto-mode>", effect: "allow" } };
+      }
+      return { effect: "ask" };
+    }
     return {
       effect: "deny",
       rule: { action: COMMAND_ACTION, resource: "<safe-command-list>", effect: "deny" },

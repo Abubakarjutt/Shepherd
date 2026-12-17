@@ -23,6 +23,7 @@ import type { PipelineResult } from "./gates/pipeline";
 import { assembleVerdict, EXIT_CODES, EXIT_CONFIG_ERROR } from "./gates/verdict";
 import { runHooks } from "./hooks/engine";
 import { runFixLoop } from "./loop/fixLoop";
+import { loadPermissionRules } from "./permissions/store";
 import { ProviderResolutionError, resolveProvider, resolveProviderEntry } from "./providers";
 import type { Provider, ResolvedProvider } from "./providers";
 import type { McpServerClient } from "./mcp/client";
@@ -34,6 +35,7 @@ import type {
   Evidence,
   GateVerdict,
   OverrideRecord,
+  PermissionRule,
   SandboxConfig,
   SessionEvent,
   ShepherdConfig,
@@ -910,6 +912,20 @@ async function loadChatProvider(
   return { config, resolved };
 }
 
+/** Load machine-local persisted allow rules (.shepherd/permissions.json); exits 3 on a corrupt file. */
+function loadPersistedRules(cwd: string): PermissionRule[] {
+  try {
+    return loadPermissionRules(cwd);
+  } catch (err) {
+    if (err instanceof ConfigError) {
+      log(`permissions error: ${err.message}`);
+      log("hint: fix or delete .shepherd/permissions.json, then retry");
+      process.exit(EXIT_CONFIG_ERROR);
+    }
+    throw err;
+  }
+}
+
 /** M6 MCP startup: every configured (enabled) stdio server; failures become notes, never fatal. */
 async function startMcpServers(
   config: ShepherdConfig,
@@ -994,6 +1010,7 @@ async function cmdChat(opts: CliOptions): Promise<void> {
     process.exit(EXIT_CONFIG_ERROR);
   }
   const { config, resolved } = await loadChatProvider(opts, cwd);
+  const persisted = loadPersistedRules(cwd);
   const mcp = await startMcpServers(config);
   const resumeFrom = await loadResume(opts, cwd, mcp.clients);
   const { launchChat } = await import("./chat/tui");
@@ -1002,7 +1019,7 @@ async function cmdChat(opts: CliOptions): Promise<void> {
     providerName: resolved.name,
     model: resolved.provider.model,
     cwd,
-    permissions: config.permissions,
+    permissions: [...config.permissions, ...persisted],
     persist: true,
     ...(resumeFrom !== undefined ? { resumeFrom } : {}),
     ...(resolved.contextWindow !== undefined ? { contextWindow: resolved.contextWindow } : {}),
@@ -1023,13 +1040,14 @@ async function cmdChatPrint(opts: CliOptions): Promise<void> {
   }
   const cwd = resolve(opts.cwd ?? process.cwd());
   const { config, resolved } = await loadChatProvider(opts, cwd);
+  const persisted = loadPersistedRules(cwd);
   const mcp = await startMcpServers(config);
   const resumeFrom = await loadResume(opts, cwd, mcp.clients);
   const { ChatSession } = await import("./chat/session");
   const session = new ChatSession({
     provider: resolved.provider,
     cwd,
-    permissions: config.permissions,
+    permissions: [...config.permissions, ...persisted],
     persist: true,
     ...(resumeFrom !== undefined ? { resumeFrom } : {}),
     ...(resolved.contextWindow !== undefined ? { contextWindow: resolved.contextWindow } : {}),

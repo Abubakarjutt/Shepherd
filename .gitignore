@@ -11,3 +11,7 @@ research/repos/
 # Shepherd interactive session transcripts (.shepherd/sessions/*.jsonl) —
 # machine-local conversation state, never committed.
 .shepherd/sessions/
+
+# Shepherd machine-local permission rules (.shepherd/permissions.json) —
+# written by the TUI's "always allow" approval, never committed.
+.shepherd/permissions.json

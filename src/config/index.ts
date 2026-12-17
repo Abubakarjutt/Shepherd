@@ -177,6 +177,44 @@ function loadConfigFile(p: string, displayPath: string): ShepherdConfig {
   return validateConfig(asMapping(raw, displayPath), displayPath);
 }
 
+/**
+ * Validate + normalize an ordered permission rule set (design §6 rails). Shared by the
+ * config loader AND the "always allow" rule store (src/permissions/store.ts) so a
+ * persisted rule passes exactly the rails a config rule must: allow rules for
+ * COMMAND_ACTION / "*" must name a resource prefix (no blanket shell grants), and no
+ * ALLOW rule may reference a banned interpreter/shell wrapper. Fails loudly at load —
+ * a misconfigured policy must never silently disable gates.
+ */
+export function parsePermissionRules(raw: unknown, path: string): PermissionRule[] {
+  if (!Array.isArray(raw)) {
+    throw new ConfigError(`${path}: expected an array`);
+  }
+  return raw.map((rule, i) => {
+    const p = `${path}[${i}]`;
+    const rec = asMapping(rule, p);
+    assertKeys(rec, PERMISSION_KEYS, p);
+    const action = reqString(rec, "action", p);
+    const effect = rec.effect;
+    if (effect !== "allow" && effect !== "deny" && effect !== "ask") {
+      throw new ConfigError(`${p}.effect: expected "allow", "deny", or "ask"`);
+    }
+    const resource = optString(rec, "resource", p);
+    if ((action === COMMAND_ACTION || action === "*") && effect === "allow" && resource === undefined) {
+      throw new ConfigError(
+        `${p}: allow rules for action "${action}" must specify a resource prefix — blanket shell grants are not allowed`,
+      );
+    }
+    if (effect === "allow" && resource !== undefined && isBannedRuleResource(resource)) {
+      throw new ConfigError(
+        `${p}.resource: "${resource}" references a banned interpreter/shell wrapper — policy rails forbid granting it`,
+      );
+    }
+    const out: PermissionRule = { action, effect };
+    if (resource !== undefined) out.resource = resource;
+    return out;
+  });
+}
+
 export function validateConfig(raw: Record<string, unknown>, path = "<config>"): ShepherdConfig {
   assertKeys(raw, TOP_LEVEL_KEYS, path);
   const config = defaultConfig();
@@ -310,40 +348,9 @@ export function validateConfig(raw: Record<string, unknown>, path = "<config>"):
     config.enforcement = raw.enforcement;
   }
 
-  // permissions (ordered, last-match-wins — OpenCode semantics)
+  // permissions (ordered, last-match-wins — OpenCode semantics; rails in parsePermissionRules)
   if (raw.permissions !== undefined) {
-    if (!Array.isArray(raw.permissions)) {
-      throw new ConfigError(`${path}:permissions: expected an array`);
-    }
-    config.permissions = raw.permissions.map((rule, i) => {
-      const p = `${path}:permissions[${i}]`;
-      const rec = asMapping(rule, p);
-      assertKeys(rec, PERMISSION_KEYS, p);
-      const action = reqString(rec, "action", p);
-      const effect = rec.effect;
-      if (effect !== "allow" && effect !== "deny" && effect !== "ask") {
-        throw new ConfigError(`${p}.effect: expected "allow", "deny", or "ask"`);
-      }
-      const resource = optString(rec, "resource", p);
-      // Policy rails (design §6): a rule that can grant arbitrary shell must
-      // name a resource prefix, and no ALLOW rule may reference a banned
-      // interpreter/shell wrapper — deny rules may (they harden further).
-      // Validated here so a misconfigured policy fails loudly at load, not
-      // silently at runtime.
-      if ((action === COMMAND_ACTION || action === "*") && effect === "allow" && resource === undefined) {
-        throw new ConfigError(
-          `${p}: allow rules for action "${action}" must specify a resource prefix — blanket shell grants are not allowed`,
-        );
-      }
-      if (effect === "allow" && resource !== undefined && isBannedRuleResource(resource)) {
-        throw new ConfigError(
-          `${p}.resource: "${resource}" references a banned interpreter/shell wrapper — policy rails forbid granting it`,
-        );
-      }
-      const out: PermissionRule = { action, effect };
-      if (resource !== undefined) out.resource = resource;
-      return out;
-    });
+    config.permissions = parsePermissionRules(raw.permissions, `${path}:permissions`);
   }
 
   // fixLoop

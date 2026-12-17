@@ -18,12 +18,15 @@
  *    context window, with a session.compact event + persistence marker
  *  - JSONL persistence under .shepherd/sessions/ for /resume
  *  - provider hot-swap (setProvider) for /model
+ *  - permission modes (auto mode, Shift+Tab) + live "always allow" rules
+ *    (Claude Code parity — see src/permissions/store.ts)
  *  - AGENTS.md / CLAUDE.md discovery injected into the system prompt
  *  - extra tool executors (MCP server tools) merged with workspace tools
  */
 
 import type Anthropic from "@anthropic-ai/sdk";
-import type { ApprovalRequest, FixLoopConfig, PermissionRule, SessionEvent } from "../types";
+import type { ApprovalRequest, FixLoopConfig, PermissionMode, PermissionRule, SessionEvent } from "../types";
+import { ConfigError, parsePermissionRules } from "../config";
 import type { Provider } from "../providers";
 import type { ToolExecutor } from "../tools";
 import { workspaceTools } from "../tools";
@@ -40,7 +43,14 @@ export interface ChatSessionOptions {
   provider: Provider;
   /** Absolute workspace root — all tools are confined to it. */
   cwd: string;
-  permissions?: readonly PermissionRule[];
+  /**
+   * Effective rule set (config + saved local rules), stored BY REFERENCE — the
+   * TUI shares one array across the sessions it builds, so "always allow" rules
+   * added mid-session (addPermissionRule) also apply to resumed sessions.
+   */
+  permissions?: PermissionRule[];
+  /** Permission mode (auto mode): asks the mode covers are auto-approved instead of prompting. */
+  permissionMode?: PermissionMode;
   /**
    * Interactive approval (M5). When absent, `ask` decisions degrade to deny
    * exactly like unattended CI — the print/headless mode relies on this.
@@ -128,7 +138,9 @@ export class ChatSession {
   readonly messages: Anthropic.Beta.BetaMessageParam[] = [];
 
   private provider: Provider;
-  private readonly permissions: readonly PermissionRule[];
+  /** Live rule set — mutable contents (addPermissionRule); the array itself is shared by reference. */
+  private permissions: PermissionRule[];
+  private currentMode: PermissionMode;
   private readonly approval: ((request: ApprovalRequest) => Promise<boolean>) | undefined;
   private readonly onEvent: ((event: SessionEvent) => void) | undefined;
   private readonly system: string;
@@ -150,10 +162,16 @@ export class ChatSession {
     return this.provider.model;
   }
 
+  /** Current permission mode (auto mode) — for the TUI rail. */
+  get mode(): PermissionMode {
+    return this.currentMode;
+  }
+
   constructor(options: ChatSessionOptions) {
     this._sessionId = options.resumeFrom?.sessionId ?? crypto.randomUUID();
     this.provider = options.provider;
     this.permissions = options.permissions ?? [];
+    this.currentMode = options.permissionMode ?? "default";
     this.approval = options.approval;
     this.onEvent = options.onEvent;
     this.cwd = options.cwd;
@@ -211,6 +229,24 @@ export class ChatSession {
     this.provider = provider;
   }
 
+  /** Shift+Tab auto mode: hot-swap the permission mode (TUI cycles default → edits → bypass). */
+  setMode(mode: PermissionMode): void {
+    this.currentMode = mode;
+  }
+
+  /**
+   * Claude Code-style "always allow": add a rule to the live rule set. Validated
+   * through the same rails as config rules (parsePermissionRules) — an invalid
+   * rule fails loudly instead of silently weakening policy. Because the array is
+   * shared by reference, the rule also covers sessions built from the same array.
+   */
+  addPermissionRule(rule: PermissionRule): void {
+    // parsePermissionRules maps rules one-to-one; the guard satisfies noUncheckedIndexedAccess.
+    const [validated] = parsePermissionRules([rule], "addPermissionRule");
+    if (validated === undefined) throw new ConfigError("addPermissionRule: invalid permission rule");
+    this.permissions.push(validated);
+  }
+
   /**
    * Send one user message and run the agent loop until the turn settles.
    * `onDelta` (M6) receives assistant text deltas live as the provider streams.
@@ -239,6 +275,7 @@ export class ChatSession {
         sessionId: this.sessionId,
         ...(this.onEvent !== undefined ? { onEvent: this.onEvent } : {}),
         interactive: this.approval !== undefined,
+        permissionMode: this.currentMode,
         ...(this.approval !== undefined ? { approval: this.approval } : {}),
         ...(onDelta !== undefined ? { onDelta } : {}),
       });
