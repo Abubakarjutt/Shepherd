@@ -278,6 +278,13 @@ export class ChatSession {
     return parts.join("\n\n");
   }
 
+  /** Live context usage for the TUI rail — estimated tokens vs the window. */
+  contextUsage(): { tokens: number; window: number; fraction: number } {
+    const tokens = estimateTokens(this.messages);
+    const window = this.contextWindow;
+    return { tokens, window, fraction: window > 0 ? Math.min(1, tokens / window) : 0 };
+  }
+
   // ── M6 internals ─────────────────────────────────────────────────────
 
   /** Strip thinking/redacted_thinking blocks from every assistant message. */

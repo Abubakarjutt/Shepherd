@@ -32,6 +32,7 @@ same engine, permission policy, and guards as the gate.
 | M5 | Interactive chat surface: ink TUI, approval seam, `--print` one-shot — harness-first positioning | **done** |
 | M6 | Harness parity: streaming display, `/model` provider switching, context compaction, AGENTS.md discovery, session persistence + `--resume`/`/resume`, skills, MCP servers | **done** |
 | — | Config resolution: project `.shepherd.yaml` → global `~/.shepherd.yaml` fallback (`shepherd init --global`) — `shepherd` works from any directory | **done** |
+| — | TUI redesign: Claude Code-class interface — bottom-rail live context meter, slash hints + Tab completion, braille spinner, safer approval keys | **done** |
 
 ## Install
 
@@ -69,9 +70,15 @@ shepherd gate                   # runs the gates, prints the verdict
 - **Streaming:** the reply renders live as the model produces it.
 - **Permissions:** safe commands (`ls`, `cat`, `grep`, `git status`, `bun test`, …) run
   without asking. Anything else a config rule marks `ask` — or any command not in the safe
-  list — prompts you in the terminal (`[y] allow · [n] deny`); a declined action is fed back
-  to the model so it finds another way within policy. Shell wrappers (`sh -c`, `bash -c`,
-  `node -e`, `eval`, `sudo`) and config `deny` rules stay hard-denied in both modes.
+  list — prompts you in the terminal: `y` allows, `n` or `Esc` denies (Enter never allows —
+  an accidental return can't sign off an action); a declined action is fed back to the model
+  so it finds another way within policy. Shell wrappers (`sh -c`, `bash -c`, `node -e`,
+  `eval`, `sudo`) and config `deny` rules stay hard-denied in both modes.
+- **Interface:** a persistent bottom rail carries the live context meter (`ctx ███░░░░░░░ 30%`
+  — green, then yellow, then red as compaction nears), the provider · model, and your working
+  directory. Turns animate a braille spinner with elapsed seconds; tool calls show as `▸`
+  lines with ✓/✗ verdicts. Typing a slash command surfaces matching hints, and Tab completes
+  the first one.
 - **Guards:** every message gets one bounded agent turn — repeated-tool-call detection, a
   400k-token budget, and a 15-minute wall clock — the same guard machinery the gate fix loop
   uses.

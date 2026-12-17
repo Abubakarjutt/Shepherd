@@ -1,11 +1,18 @@
 /**
  * M6 interactive TUI (ink) — the conversation surface over ChatSession.
  *
- * Layout: <Static> conversation history (scrolls up permanently), then a
- * dynamic area with the live streaming region (assistant text deltas as the
- * provider emits them), the status line, the approval prompt (when the policy
- * asks), and the input line. Input is a hand-rolled line editor on useInput —
- * ink 8 ships no TextInput component.
+ * Layout: <Static> transcript on top (scrolls away permanently), a dynamic
+ * activity area (streaming deltas, status with a braille spinner, the approval
+ * prompt), then a persistent bottom rail — live context meter, provider/model,
+ * cwd — and the input line last, so the real terminal cursor always lands on
+ * the prompt. Slash hints render between rail and input while typing a
+ * single-token command (tab completes the first match).
+ *
+ * Design: semantic ANSI colors only, never a forced background — the UI adapts
+ * to the user's terminal theme instead of hardcoding dark. One memorable
+ * element: the rail's context meter, green → yellow → red as the window
+ * approaches the compaction threshold. Motion is activity-only: the spinner and
+ * elapsed seconds run while a turn is in flight, nothing ambient.
  *
  * M6 commands: /model (list + hot-swap via resolveProviderEntry catalog),
  * /resume (list saved sessions + resume by number or id), /skills and /<name>
@@ -17,7 +24,7 @@
  * (or after unmount) the bridge defaults to deny — the safe direction.
  */
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Box, render, Static, Text, useApp, useInput } from "ink";
 import type { Instance } from "ink";
 import type Anthropic from "@anthropic-ai/sdk";
@@ -65,12 +72,27 @@ export interface ChatLaunchOptions {
 
 type ViewItem = {
   id: number;
-  kind: "user" | "assistant" | "tool" | "system";
+  kind: "brand" | "user" | "assistant" | "tool" | "system" | "error";
   text: string;
+  /** Tool verdict — set when the result arrives; rendered as a colored ✓/✗. */
+  ok?: boolean;
 };
 
 let itemCounter = 0;
 const nextItem = (kind: ViewItem["kind"], text: string): ViewItem => ({ id: ++itemCounter, kind, text });
+
+/** Braille spinner frames — the only ambient motion, and only while busy. */
+const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+/** Built-in slash commands for the typing hints (workspace skills are appended live). */
+const BUILTIN_HINTS: ReadonlyArray<[string, string]> = [
+  ["/help", "show commands"],
+  ["/model", "list or switch providers"],
+  ["/resume", "list saved sessions"],
+  ["/skills", "list workspace skills"],
+  ["/clear", "start a new conversation"],
+  ["/exit", "leave shepherd"],
+];
 
 const HELP_TEXT =
   "slash commands:\n" +
@@ -84,12 +106,20 @@ const HELP_TEXT =
   "  /clear           start a new conversation\n" +
   "  /exit            leave shepherd (also: ctrl+c)\n" +
   "\n" +
-  "anything else is sent to the model. approval prompts: y = allow, n = deny.\n" +
+  "tab completes a command while typing. anything else is sent to the model.\n" +
+  "approval prompts: y = allow, n = deny (esc also denies — enter never allows).\n" +
   "read-only commands and the repo's own test/typecheck commands are auto-approved; everything else asks.";
 
 function truncate(text: string, max: number): string {
   const oneLine = text.replace(/\s+/g, " ").trim();
   return oneLine.length > max ? `${oneLine.slice(0, max - 1)}…` : oneLine;
+}
+
+/** Meter hue by context pressure — red at the compaction threshold (session.ts COMPACT_THRESHOLD_FRACTION). */
+function meterColor(fraction: number): "green" | "yellow" | "red" {
+  if (fraction >= 0.85) return "red";
+  if (fraction >= 0.6) return "yellow";
+  return "green";
 }
 
 export interface ChatAppProps {
@@ -125,11 +155,11 @@ export function ChatApp({
   // Config key of the active provider (provider.name is the protocol, e.g. "openai").
   const [currentKey, setCurrentKey] = useState(providerName);
   const [items, setItems] = useState<ViewItem[]>(() => {
-    const welcome =
-      "shepherd chat · the model proposes, the verifier decides\n" +
-      `session ${initialSession.sessionId} · ${persisted ? "history saved (.shepherd/sessions/)" : "history not saved"}\n` +
-      "type a message to begin · /help for commands";
-    const out: ViewItem[] = [nextItem("system", welcome)];
+    const out: ViewItem[] = [
+      nextItem("brand", "the model proposes, the verifier decides"),
+      nextItem("system", `session ${initialSession.sessionId} · ${persisted ? "history saved (.shepherd/sessions/)" : "history not saved"}`),
+      nextItem("system", "type a message to begin · /help for commands"),
+    ];
     for (const note of mcpNotes) out.push(nextItem("system", note));
     return out;
   });
@@ -138,9 +168,25 @@ export function ChatApp({
   const [status, setStatus] = useState<string | null>(null);
   const [streamText, setStreamText] = useState("");
   const [pending, setPending] = useState<ApprovalRequest | null>(null);
+  const [spin, setSpin] = useState(0);
+  const [elapsed, setElapsed] = useState(0);
   const pendingResolve = useRef<((ok: boolean) => void) | null>(null);
   const turnEvents = useRef<SessionEvent[]>([]);
   const resumeList = useRef<SessionSummary[]>([]);
+  const busyStart = useRef(0);
+
+  // Spinner + elapsed clock — runs only while a turn is in flight.
+  useEffect(() => {
+    if (!busy) return;
+    busyStart.current = Date.now();
+    setSpin(0);
+    setElapsed(0);
+    const id = setInterval(() => {
+      setSpin((s) => (s + 1) % SPINNER.length);
+      setElapsed(Math.max(0, Math.floor((Date.now() - busyStart.current) / 1000)));
+    }, 100);
+    return () => clearInterval(id);
+  }, [busy]);
 
   // Install the session's approval/event seams; remove them on unmount.
   useEffect(() => {
@@ -153,8 +199,9 @@ export function ChatApp({
       turnEvents.current.push(event);
       if (event.type === "model.step") setStatus("thinking…");
       else if (event.type === "tool.call") {
-        setStatus(`⚙ ${event.tool}${event.inputSummary !== undefined ? `: ${truncate(event.inputSummary, 70)}` : ""}`);
-      } else if (event.type === "tool.result") setStatus(`· ${event.tool} ${event.ok ? "✓" : "✗"}`);
+        setStatus(`▸ ${event.tool}${event.inputSummary !== undefined ? `(${truncate(event.inputSummary, 60)})` : ""}`);
+      } else if (event.type === "tool.result") setStatus(`▸ ${event.tool} ${event.ok ? "✓" : "✗"}`);
+      else if (event.type === "session.compact") setStatus("compacting context…");
     };
     return () => {
       bridge.approval = null;
@@ -167,6 +214,10 @@ export function ChatApp({
     pendingResolve.current = null;
     setPending(null);
   }, []);
+
+  // Live context usage for the rail. Streaming deltas don't touch history, so
+  // keying the memo on the history length keeps per-frame renders cheap.
+  const usage = useMemo(() => session.contextUsage(), [session, session.messages.length]);
 
   /** One agent turn: display text (what the user typed), sent text (possibly skill-wrapped). */
   const runTurn = useCallback(
@@ -188,11 +239,11 @@ export function ChatApp({
             if (additions.length > 0) additions.push(nextItem("system", ""));
             openTool = nextItem(
               "tool",
-              `⚙ ${event.tool}${event.inputSummary !== undefined ? `: ${event.inputSummary}` : ""}`,
+              `${event.tool}${event.inputSummary !== undefined ? `(${truncate(event.inputSummary, 80)})` : ""}`,
             );
             additions.push(openTool);
           } else if (event.type === "tool.result" && openTool !== null) {
-            openTool.text += event.ok ? " ✓" : " ✗";
+            openTool.ok = event.ok;
             openTool = null;
           }
         }
@@ -207,7 +258,7 @@ export function ChatApp({
       } catch (err) {
         setItems((prev) => [
           ...prev,
-          nextItem("system", `error: ${err instanceof Error ? err.message : String(err)}`),
+          nextItem("error", `error: ${err instanceof Error ? err.message : String(err)}`),
         ]);
       } finally {
         setBusy(false);
@@ -218,8 +269,8 @@ export function ChatApp({
     [session],
   );
 
-  const submit = useCallback(async () => {
-    const text = value.trim();
+  const submit = useCallback(async (typed?: string) => {
+    const text = (typed ?? value).trim();
     if (text === "" || busy || pending !== null) return;
     setValue("");
 
@@ -234,7 +285,7 @@ export function ChatApp({
     if (text === "/clear") {
       session.reset();
       turnEvents.current = [];
-      setItems([nextItem("system", "· conversation cleared")]);
+      setItems([nextItem("system", "conversation cleared")]);
       return;
     }
 
@@ -243,9 +294,9 @@ export function ChatApp({
       const arg = text.slice("/model".length).trim();
       if (arg === "") {
         const lines = catalog.map((e) => {
-          const current = e.name === currentKey ? "  (current)" : "";
-          const note = e.note !== undefined ? `  — ${e.note}` : e.provider !== undefined ? `  · ${e.provider.model}` : "";
-          return `  ${e.name}${current}${note}`;
+          const current = e.name === currentKey ? "(current)" : "";
+          const tail = e.note !== undefined ? e.note : e.provider !== undefined ? e.provider.model : "";
+          return `  ${e.name.padEnd(14)}${current}${current !== "" && tail !== "" ? " " : ""}${tail}`;
         });
         setItems((prev) => [
           ...prev,
@@ -263,7 +314,7 @@ export function ChatApp({
         session.setProvider(prov);
         setCurrentKey(entry.name);
         onProviderSwitch?.(entry);
-        setItems((prev) => [...prev, nextItem("system", `· switched to ${entry.name} (${prov.model})`)]);
+        setItems((prev) => [...prev, nextItem("system", `switched to ${entry.name} (${prov.model})`)]);
       }
       return;
     }
@@ -307,7 +358,7 @@ export function ChatApp({
       setSession(next);
       setItems((prev) => [
         ...prev,
-        nextItem("system", `· resumed session ${loaded.sessionId} (${loaded.messages.length} messages)`),
+        nextItem("system", `resumed session ${loaded.sessionId} (${loaded.messages.length} messages)`),
       ]);
       return;
     }
@@ -320,7 +371,7 @@ export function ChatApp({
           nextItem("system", "no skills — add markdown files to .shepherd/skills/ (optional name/description frontmatter)"),
         ]);
       } else {
-        const lines = skills.map((s) => `  /${s.name} — ${s.description}`);
+        const lines = skills.map((s) => `  ${`/${s.name}`.padEnd(17)}${truncate(s.description, 60)}`);
         setItems((prev) => [...prev, nextItem("system", `workspace skills:\n${lines.join("\n")}`)]);
       }
       return;
@@ -341,11 +392,36 @@ export function ChatApp({
     void runTurn(text, text);
   }, [value, busy, pending, session, currentKey, catalog, skills, cwd, makeSession, runTurn, exit, onProviderSwitch]);
 
+  // Slash hints while typing a single-token command: built-ins + skills, prefix-matched.
+  const hints: Array<[string, string]> = [];
+  if (value.startsWith("/") && !value.includes(" ") && value.length >= 2) {
+    const word = value.toLowerCase();
+    for (const [cmd, desc] of BUILTIN_HINTS) if (cmd.startsWith(word)) hints.push([cmd, desc]);
+    for (const s of skills) {
+      const cmd = `/${s.name}`;
+      if (cmd.startsWith(word)) hints.push([cmd, truncate(s.description, 48)]);
+    }
+    if (hints.length > 6) hints.length = 6;
+  }
+
+  // Tab completion: the first command matching a single-token slash prefix.
+  const completePrefix = (text: string): string | null => {
+    if (!text.startsWith("/") || text.includes(" ") || text.length < 2) return null;
+    const word = text.toLowerCase();
+    for (const [cmd] of BUILTIN_HINTS) if (cmd.startsWith(word)) return `${cmd} `;
+    for (const s of skills) {
+      const cmd = `/${s.name}`;
+      if (cmd.startsWith(word)) return `${cmd} `;
+    }
+    return null;
+  };
+
   useInput((input, key) => {
-    // Approval prompt swallows all input until decided.
+    // Approval prompt swallows all input until decided. Enter deliberately does
+    // nothing — an accidental return must never allow an action.
     if (pending !== null) {
-      if (input === "y" || input === "Y" || key.return) resolvePending(true);
-      else if (input === "n" || input === "N" || key.escape) resolvePending(false);
+      if (input === "y" || input === "Y" || input === "1") resolvePending(true);
+      else if (input === "n" || input === "N" || input === "2" || key.escape) resolvePending(false);
       return;
     }
     if (busy) return; // the turn owns the screen; ignore input while it runs
@@ -353,58 +429,154 @@ export function ChatApp({
       void submit();
       return;
     }
+    if (key.tab && hints.length > 0) {
+      const first = hints[0];
+      if (first !== undefined) setValue(`${first[0]} `);
+      return;
+    }
     if (key.backspace || key.delete) {
       setValue((prev) => prev.slice(0, -1));
       return;
     }
-    if (input !== "" && !key.ctrl && !key.meta) setValue((prev) => prev + input);
+    if (input !== "" && !key.ctrl && !key.meta) {
+      // Coalesced chunks (fast typing, paste) can carry control characters:
+      // ink only names a LONE '\r'/'\t' chunk as return/tab, so embedded ones
+      // would otherwise land in the input verbatim and never fire their
+      // action. An embedded tab completes the slash prefix formed by
+      // everything typed so far; newlines flatten to spaces and submit.
+      const hasReturn = /[\r\n]/.test(input);
+      const tabAt = input.indexOf("\t");
+      if (tabAt !== -1) {
+        const head = input.slice(0, tabAt).replace(/[\r\n]+/g, " ").trim();
+        const done = completePrefix(`${value}${head}`);
+        if (done !== null) {
+          const tail = input.slice(tabAt + 1).replace(/[\r\n]+/g, " ").trim();
+          const next = `${done}${tail}`;
+          if (hasReturn) void submit(next.trim());
+          else setValue(next);
+          return;
+        }
+        if (!hasReturn) {
+          setValue((prev) => prev + input); // no match: keep the tab as literal text
+          return;
+        }
+        // No match but the chunk carries a newline: fall through to flatten+submit.
+      }
+      if (hasReturn) {
+        const flat = input.replace(/[\r\n]+/g, " ").trim();
+        void submit(value === "" ? flat : `${value} ${flat}`);
+        return;
+      }
+      setValue((prev) => prev + input);
+    }
   });
+
+  // Piped stdout / unset winsize report columns 0 — match ink's own fallback
+  // (getWindowSize treats 0 as "unknown") so the separator stays aligned.
+  const rawCols = process.stdout.columns ?? 0;
+  const cols = rawCols > 0 ? rawCols : 80;
+  const filled = Math.min(10, Math.max(0, Math.round(usage.fraction * 10)));
+  const pct = Math.round(usage.fraction * 100);
+  const home = process.env.HOME ?? "";
+  const shortCwd = home !== "" && cwd.startsWith(home) ? `~${cwd.slice(home.length)}` : cwd;
 
   return (
     <Box flexDirection="column">
-      <Box justifyContent="space-between" paddingX={1} borderStyle="round" borderColor="gray">
-        <Text bold color="cyan">
-          shepherd
-        </Text>
-        <Text dimColor>
-          {currentKey} · {session.model} · {cwd} · {session.sessionId}
-        </Text>
-      </Box>
       <Static items={items}>
         {(item) => (
           <Box key={item.id} paddingX={1}>
+            {item.kind === "brand" && (
+              <Text>
+                <Text bold color="cyan">
+                  shepherd
+                </Text>
+                <Text dimColor> · {item.text}</Text>
+              </Text>
+            )}
             {item.kind === "user" && (
-              <Text color="blue" bold>
-                ❯ {item.text}
+              <Text>
+                <Text color="cyan" bold>
+                  ❯{" "}
+                </Text>
+                <Text>{item.text}</Text>
               </Text>
             )}
             {item.kind === "assistant" && <Text>{item.text}</Text>}
-            {item.kind === "tool" && <Text dimColor>{item.text}</Text>}
+            {item.kind === "tool" && (
+              <Text dimColor>
+                ▸ {item.text}
+                {item.ok === true && <Text color="green"> ✓</Text>}
+                {item.ok === false && <Text color="red"> ✗</Text>}
+              </Text>
+            )}
             {item.kind === "system" && <Text dimColor>{item.text}</Text>}
+            {item.kind === "error" && <Text color="red">{item.text}</Text>}
           </Box>
         )}
       </Static>
       {pending !== null && (
         <Box flexDirection="column" borderStyle="round" borderColor="yellow" margin={1} paddingX={1}>
           <Text bold color="yellow">
-            approval required
+            approval
           </Text>
           <Text>
-            {pending.tool}: {truncate(pending.resource, 200)}
+            <Text bold>{pending.tool}</Text>
+            <Text> · {truncate(pending.resource, 200)}</Text>
           </Text>
           <Text dimColor>{pending.reason}</Text>
-          <Text>[y] allow   [n] deny</Text>
+          <Box gap={2}>
+            <Text>
+              [<Text color="green" bold>y</Text>] allow
+            </Text>
+            <Text>
+              [<Text color="red" bold>n</Text>] deny
+            </Text>
+            <Text dimColor>esc denies</Text>
+          </Box>
         </Box>
       )}
       {busy && (
         <Box flexDirection="column" paddingX={1}>
           {streamText !== "" && <Text>{streamText}</Text>}
-          <Text color="cyan">{status ?? "working…"}</Text>
+          <Text>
+            <Text color="cyan">{SPINNER[spin] ?? "⠋"}</Text>
+            <Text dimColor>
+              {" "}
+              {status ?? "working…"}
+              {elapsed > 0 ? ` ${elapsed}s` : ""}
+            </Text>
+          </Text>
+        </Box>
+      )}
+      <Box paddingX={1}>
+        <Text dimColor>{"─".repeat(Math.max(0, cols - 2))}</Text>
+      </Box>
+      <Box paddingX={1} justifyContent="space-between">
+        <Text>
+          <Text dimColor>ctx </Text>
+          <Text color={meterColor(usage.fraction)}>{"█".repeat(filled)}</Text>
+          <Text dimColor>
+            {"░".repeat(10 - filled)} {pct}%
+          </Text>
+        </Text>
+        <Text dimColor>
+          {currentKey} · {truncate(session.model, 28)}
+        </Text>
+        <Text dimColor>{shortCwd}</Text>
+      </Box>
+      {hints.length > 0 && (
+        <Box flexDirection="column" paddingLeft={2} paddingRight={1}>
+          {hints.map(([cmd, desc]) => (
+            <Text key={cmd} dimColor>
+              {cmd.padEnd(12)}
+              {desc}
+            </Text>
+          ))}
         </Box>
       )}
       {!busy && pending === null && (
         <Box paddingX={1}>
-          <Text color="blue" bold>
+          <Text color="cyan" bold>
             ❯{" "}
           </Text>
           <Text>{value}</Text>

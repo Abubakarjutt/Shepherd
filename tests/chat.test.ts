@@ -327,6 +327,20 @@ test("compaction failure is non-fatal — the turn continues on the full history
   expect(session.messages.length).toBe(4); // full history kept
 });
 
+test("contextUsage reports estimated tokens, window, and fraction for the TUI meter", async () => {
+  const provider = new MockProvider();
+  const session = makeSession(provider, { contextWindow: 1000 });
+  const empty = session.contextUsage();
+  expect(empty.tokens).toBe(0);
+  expect(empty.window).toBe(1000);
+  expect(empty.fraction).toBe(0);
+  provider.enqueue(mockMessage({ content: [{ type: "text", text: "x".repeat(2000), citations: null }] }));
+  await session.send("hello");
+  const after = session.contextUsage();
+  expect(after.tokens).toBeGreaterThan(0);
+  expect(after.fraction).toBe(after.tokens / 1000);
+});
+
 test("thinking blocks are stripped from stored history (portable across providers)", async () => {
   const provider = new MockProvider();
   provider.enqueue(
