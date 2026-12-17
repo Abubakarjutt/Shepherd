@@ -19,6 +19,7 @@ import { evaluatePermission } from "../src/permissions/policy";
 import type { Provider } from "../src/providers";
 import type { ToolExecutor } from "../src/tools";
 import { MockProvider, mockMessage, toolUseBlock } from "./mockProvider";
+import { TASK_SYSTEM_PROMPT } from "../src/loop/task";
 import type { ApprovalRequest, PermissionRule, SessionEvent } from "../src/types";
 
 const root = mkdtempSync(join(tmpdir(), "shepherd-chat-"));
@@ -613,4 +614,42 @@ test("sessions sharing one rule array see rules added to any of them (TUI live u
   await b.send("run true");
   expect(approvalsA.length).toBe(0);
   expect(approvalsB.length).toBe(0);
+});
+
+// ── Subagent delegation wiring ─────────────────────────────────────────
+
+test("chat: session exposes the task tool alongside the workspace tools", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(mockMessage());
+  const session = makeSession(provider);
+  await session.send("hi");
+  const names = (provider.stepCalls[0]?.tools ?? []).map((t) => t.name);
+  expect(names).toContain("task");
+  expect(names).toContain("read_file");
+  expect(names).toContain("run_command");
+  expect(names.length).toBe(7); // 6 workspace tools + task (no skills → no use_skill)
+});
+
+test("chat: delegation through send() — the child runs isolated and only its report returns", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(
+    mockMessage({
+      stop_reason: "tool_use",
+      content: [toolUseBlock("tu_1", "task", { description: "research", prompt: "find X" })],
+    }),
+  );
+  provider.enqueue(mockMessage({ content: [{ type: "text", text: "child found X", citations: null }] }));
+  provider.enqueue(mockMessage()); // parent end_turn
+  const session = makeSession(provider);
+  const result = await session.send("delegate");
+  expect(result.status).toBe("completed");
+  expect(result.toolCalls).toBe(1);
+  const results = toolResults(session);
+  expect(String(results[0]?.content)).toContain("[subagent status: completed");
+  expect(String(results[0]?.content)).toContain("child found X");
+  // The child's recorded step: task system prompt, prompt-only history, no task tool.
+  const childCall = provider.stepCalls[1];
+  expect(childCall?.system).toBe(TASK_SYSTEM_PROMPT);
+  expect(childCall?.messages).toEqual([{ role: "user", content: "find X" }]);
+  expect((childCall?.tools ?? []).map((t) => t.name)).not.toContain("task");
 });

@@ -1,0 +1,160 @@
+/**
+ * Subagent delegation — the `task` tool (Claude Code / Codex parity).
+ *
+ * The parent model delegates one well-scoped task to a child agent turn:
+ * the child gets its OWN conversation (the prompt is the only context it
+ * sees), its OWN bounded guard budget, and the workspace tools WITHOUT the
+ * task tool — a structural recursion guard: subagents cannot spawn subagents.
+ *
+ * Policy is NOT forked: the child runs under the SAME permission rules
+ * (shared by reference — mid-session "always allow" rules reach it), the
+ * SAME approval seam, the SAME tool hooks, and the SAME runId/sessionId
+ * (events attribute to the parent run). Provider and permission mode are
+ * read through getters, so /model hot-swaps and Shift+Tab reach running
+ * subagents.
+ *
+ * Only the child's final report returns to the parent — its full history
+ * stays local, keeping the parent's context economical.
+ */
+
+import type Anthropic from "@anthropic-ai/sdk";
+import type {
+  ApprovalRequest,
+  FixLoopConfig,
+  PermissionMode,
+  PermissionRule,
+  SandboxConfig,
+  SessionEvent,
+} from "../types";
+import type { Provider } from "../providers";
+import type { ToolExecutor } from "../tools";
+import { workspaceTools } from "../tools";
+import type { ToolHookConfig } from "../hooks/tools";
+import { LoopGuards } from "./guards";
+import { runAgentTurn } from "./step";
+
+/** Hard cap on the report the parent sees (chars) — keeps the parent's context economical. */
+export const MAX_TASK_RESULT_CHARS = 30_000;
+
+/**
+ * The subagent's own bounded budget: one agent turn, a tighter stuck-detection
+ * window than the parent, and a token budget / wall clock below the parent's
+ * (chat send: 400k tokens / 15 min) so a runaway delegate cannot burn the
+ * whole task budget.
+ */
+export const SUBAGENT_GUARD_CONFIG: FixLoopConfig = {
+  enabled: true,
+  // The iteration cap belongs to the fix loop; a delegate is one agent turn.
+  maxIterations: 1,
+  loopWindow: 8,
+  loopMaxRepeats: 3,
+  tokenBudget: 150_000,
+  wallClockTimeoutMs: 600_000, // 10 min per delegate
+};
+
+export const TASK_SYSTEM_PROMPT = [
+  "You are Shepherd's task agent — a focused subagent delegated ONE self-contained task by the main agent.",
+  "Complete the task in the user message, then report.",
+  "You have the workspace tools (read/write/edit files, glob, grep, run commands) confined to the workspace. You cannot delegate further — no subagent tool is available to you.",
+  "Your report is the ONLY thing the main agent sees: include what you did and found, exact file paths and key identifiers, and any errors, test results, or open questions. Keep it dense and factual — no preamble, no questions back to the user.",
+].join("\n");
+
+export interface TaskToolOptions {
+  /** Current provider — read fresh per call so /model hot-swaps reach running subagents. */
+  getProvider: () => Provider;
+  /** Current permission mode — read fresh per call so Shift+Tab hot-swaps reach running subagents. */
+  getMode: () => PermissionMode;
+  /** Workspace root — the subagent's tools are confined to it. */
+  cwd: string;
+  /** Sandbox for the subagent's commands (the session's — local/no-network for chat). */
+  sandbox: SandboxConfig;
+  /** Live rule set BY REFERENCE — config + saved local rules + mid-session "always allow" rules. */
+  permissions: readonly PermissionRule[];
+  runId: string;
+  sessionId: string;
+  /** Forwarded as-is: subagent events attribute to the parent run. */
+  onEvent?: (event: SessionEvent) => void;
+  /** Forwarded as-is: the subagent's `ask` decisions reach the same user. */
+  approval?: (request: ApprovalRequest) => Promise<boolean>;
+  /** Forwarded as-is: subagent tool calls obey the same PreToolUse/PostToolUse policy. */
+  toolHooks?: ToolHookConfig;
+}
+
+/** Concatenated assistant text across the child's local history — the report. */
+function extractReport(messages: Anthropic.Beta.BetaMessageParam[]): string {
+  const parts: string[] = [];
+  for (const m of messages) {
+    if (m.role !== "assistant") continue;
+    const content = m.content;
+    if (typeof content === "string") {
+      parts.push(content);
+      continue;
+    }
+    for (const block of content) {
+      if (typeof block === "object" && block !== null && (block as { type?: string }).type === "text") {
+        const text = (block as { text?: unknown }).text;
+        if (typeof text === "string") parts.push(text);
+      }
+    }
+  }
+  return parts.join("\n\n").trim();
+}
+
+export function createTaskTool(options: TaskToolOptions): ToolExecutor {
+  return {
+    name: "task",
+    definition: {
+      name: "task",
+      description:
+        "Delegate a well-scoped, self-contained task to a subagent. The subagent works in the same workspace under the same permission policy, with its own bounded budget and its own conversation — it has NOT seen this conversation, so the prompt must carry everything it needs. Only its final report returns here; its intermediate work stays out of your context. Use it for research, bulk edits, or verification runs you want kept separate; for quick single-step work, do it yourself.",
+      strict: true,
+      input_schema: {
+        type: "object",
+        properties: {
+          description: { type: "string", description: "One-line label for the task (shown to the user)" },
+          prompt: { type: "string", description: "Complete, self-contained instructions for the subagent" },
+        },
+        required: ["description", "prompt"],
+        additionalProperties: false,
+      },
+    },
+    async execute(input: unknown) {
+      const rec = input as Record<string, unknown>;
+      const description = rec["description"];
+      const prompt = rec["prompt"];
+      if (typeof description !== "string" || description.trim() === "") {
+        return { content: "description must be a non-empty string", isError: true };
+      }
+      if (typeof prompt !== "string" || prompt.trim() === "") {
+        return { content: "prompt must be a non-empty string", isError: true };
+      }
+      // The child's history is local — only the extracted report returns.
+      const childMessages: Anthropic.Beta.BetaMessageParam[] = [{ role: "user", content: prompt }];
+      const result = await runAgentTurn({
+        provider: options.getProvider(),
+        system: TASK_SYSTEM_PROMPT,
+        messages: childMessages,
+        // Structural recursion guard: the subagent's toolset has no `task`.
+        tools: workspaceTools({ root: options.cwd, sandbox: options.sandbox }),
+        permissions: options.permissions,
+        guards: new LoopGuards(SUBAGENT_GUARD_CONFIG),
+        runId: options.runId,
+        sessionId: options.sessionId,
+        ...(options.onEvent !== undefined ? { onEvent: options.onEvent } : {}),
+        interactive: options.approval !== undefined,
+        permissionMode: options.getMode(),
+        ...(options.approval !== undefined ? { approval: options.approval } : {}),
+        ...(options.toolHooks !== undefined ? { toolHooks: options.toolHooks } : {}),
+      });
+      let report = extractReport(childMessages);
+      if (report === "") {
+        report = "(the subagent produced no report text)";
+      } else if (report.length > MAX_TASK_RESULT_CHARS) {
+        report = `[report truncated at ${MAX_TASK_RESULT_CHARS} chars]\n${report.slice(-MAX_TASK_RESULT_CHARS)}`;
+      }
+      const header = `[subagent status: ${result.status}${result.reason !== undefined ? ` — ${result.reason}` : ""} · ${result.steps} steps · ${result.toolCalls} tool calls]`;
+      const content = `${header}\n${report}`;
+      return result.status === "completed" ? { content } : { content, isError: true };
+    },
+  };
+}

@@ -25,7 +25,7 @@
  */
 
 import type Anthropic from "@anthropic-ai/sdk";
-import type { ApprovalRequest, FixLoopConfig, HookEntry, PermissionMode, PermissionRule, SessionEvent } from "../types";
+import type { ApprovalRequest, FixLoopConfig, HookEntry, PermissionMode, PermissionRule, SandboxConfig, SessionEvent } from "../types";
 import { ConfigError, parsePermissionRules } from "../config";
 import type { Provider } from "../providers";
 import type { ToolExecutor } from "../tools";
@@ -33,6 +33,8 @@ import { workspaceTools } from "../tools";
 import { LoopGuards } from "../loop/guards";
 import { runAgentTurn } from "../loop/step";
 import type { AgentTurnResult } from "../loop/step";
+import { createTaskTool } from "../loop/task";
+import type { ToolHookConfig } from "../hooks/tools";
 import { CHAT_SYSTEM_PROMPT } from "./prompt";
 import { loadProjectContext } from "../context/agents";
 import { appendSessionEvent } from "./persistence";
@@ -90,6 +92,13 @@ const CHAT_GUARD_CONFIG: FixLoopConfig = {
   tokenBudget: 400_000,
   wallClockTimeoutMs: 900_000, // 15 min per task
 };
+
+/**
+ * Chat tool sandbox: local execution, no network. Shared by the workspace
+ * tools, subagent delegates, and tool hooks — the session never grants its
+ * agent (or its delegates) network access.
+ */
+const CHAT_SANDBOX: SandboxConfig = { mode: "local", network: "none" };
 
 /** Default context window when the config doesn't say (tokens). */
 const DEFAULT_CONTEXT_WINDOW = 200_000;
@@ -154,7 +163,8 @@ export class ChatSession {
   private readonly cwd: string;
   private readonly persist: boolean;
   private readonly contextWindow: number;
-  private readonly toolHooks: { pre?: HookEntry[]; post?: HookEntry[] } | undefined;
+  /** Full hook config (cwd + sandbox baked in) — governs session turns, subagent turns, and delegates. */
+  private readonly toolHooks: ToolHookConfig | undefined;
 
   get sessionId(): string {
     return this._sessionId;
@@ -184,7 +194,14 @@ export class ChatSession {
     this.cwd = options.cwd;
     this.persist = options.persist === true;
     this.contextWindow = options.contextWindow ?? DEFAULT_CONTEXT_WINDOW;
-    this.toolHooks = options.toolHooks;
+    // Tool hooks are harness-side policy: they run under the session's
+    // local/no-network sandbox regardless of workspace configuration. Built
+    // once — the same config governs session turns, subagent turns, and (via
+    // the task tool) every tool call a delegate makes.
+    this.toolHooks =
+      options.toolHooks !== undefined
+        ? { ...options.toolHooks, cwd: options.cwd, sandbox: CHAT_SANDBOX }
+        : undefined;
     this.messages.push(...(options.resumeFrom?.messages ?? []));
 
     // AGENTS.md / CLAUDE.md discovery (M6): project context is injected under
@@ -201,7 +218,7 @@ export class ChatSession {
     this.system = sections.join("\n\n");
 
     // MCP tools (M6) merge with workspace tools; workspace names win on collision.
-    const workspace = workspaceTools({ root: options.cwd, sandbox: { mode: "local", network: "none" } });
+    const workspace = workspaceTools({ root: options.cwd, sandbox: CHAT_SANDBOX });
     const seen = new Set(workspace.map((t) => t.name));
     const extra: ToolExecutor[] = [];
     for (const t of options.extraTools ?? []) {
@@ -212,6 +229,26 @@ export class ChatSession {
     // use_skill: the agent's on-demand skill loader — only added when skills exist.
     if (skills.length > 0 && !seen.has("use_skill")) {
       extra.push(createUseSkillTool(skills));
+    }
+    // task: subagent delegation. Provider/mode are read through getters so
+    // /model hot-swaps and Shift+Tab reach running delegates; permissions are
+    // shared by reference; the approval seam, events, and hooks are forwarded
+    // as-is. (An MCP server providing a "task" tool wins — extraTools first.)
+    if (!seen.has("task")) {
+      extra.push(
+        createTaskTool({
+          getProvider: () => this.provider,
+          getMode: () => this.currentMode,
+          cwd: options.cwd,
+          sandbox: CHAT_SANDBOX,
+          permissions: this.permissions,
+          runId: this.runId,
+          sessionId: this.sessionId,
+          ...(this.onEvent !== undefined ? { onEvent: this.onEvent } : {}),
+          ...(this.approval !== undefined ? { approval: this.approval } : {}),
+          ...(this.toolHooks !== undefined ? { toolHooks: this.toolHooks } : {}),
+        }),
+      );
     }
     this.tools = [...workspace, ...extra];
 
@@ -287,16 +324,9 @@ export class ChatSession {
         ...(this.approval !== undefined ? { approval: this.approval } : {}),
         ...(onDelta !== undefined ? { onDelta } : {}),
         // Tool hooks run under the session's sandbox — local, no network —
-        // regardless of what the workspace tools were configured with.
-        ...(this.toolHooks !== undefined
-          ? {
-              toolHooks: {
-                ...this.toolHooks,
-                sandbox: { mode: "local" as const, network: "none" as const },
-                cwd: this.cwd,
-              },
-            }
-          : {}),
+        // with cwd baked in at construction (the same config the task tool
+        // forwards to subagent delegates).
+        ...(this.toolHooks !== undefined ? { toolHooks: this.toolHooks } : {}),
       });
     } finally {
       // Portability: thinking blocks never survive into stored/resumable history.
