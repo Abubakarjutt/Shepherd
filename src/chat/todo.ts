@@ -18,6 +18,8 @@ export interface TodoTool {
   tool: ToolExecutor;
   /** Read a copy of the current list — host-side view, invisible to the model. */
   getTodos: () => TodoItem[];
+  /** Empty the list — session.reset() calls this so /clear never leaves a stale checklist. */
+  clearTodos: () => void;
 }
 
 export function createTodoTool(): TodoTool {
@@ -79,5 +81,5 @@ export function createTodoTool(): TodoTool {
       return { content: `todo list updated (${done}/${next.length} complete):\n${lines.join("\n")}` };
     },
   };
-  return { tool, getTodos: () => [...todos] };
+  return { tool, getTodos: () => [...todos], clearTodos: () => { todos = []; } };
 }

@@ -177,6 +177,8 @@ export class ChatSession {
   private readonly toolHooks: ToolHookConfig | undefined;
   /** Host-side view of the agent's todo list (set when the todo tool is added). */
   private todoGet: () => TodoItem[] = () => [];
+  /** Clear hook for the todo list — reset() empties the checklist along with the messages. */
+  private todoClear: (() => void) | undefined;
 
   get sessionId(): string {
     return this._sessionId;
@@ -275,6 +277,7 @@ export class ChatSession {
     if (!seen.has("todo")) {
       const todoTool = createTodoTool();
       this.todoGet = todoTool.getTodos;
+      this.todoClear = todoTool.clearTodos;
       extra.push(todoTool.tool);
     }
     // web_fetch: harness-side HTTP fetch — the single auditable egress point.
@@ -381,6 +384,7 @@ export class ChatSession {
   /** Start a new conversation (session/run identity is kept for event attribution). */
   reset(): void {
     this.messages.length = 0;
+    this.todoClear?.(); // the checklist belonged to the cleared conversation
     if (this.persist) {
       try {
         appendSessionEvent(this.cwd, this._sessionId, { type: "session.reset", at: now() });

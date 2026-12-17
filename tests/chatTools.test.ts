@@ -112,6 +112,14 @@ test("todo: clearing with an empty list", async () => {
   expect(getTodos()).toEqual([]);
 });
 
+test("todo: clearTodos empties the list — session.reset relies on this", async () => {
+  const { tool, getTodos, clearTodos } = createTodoTool();
+  await tool.execute({ todos: [{ content: "a", status: "pending" }, { content: "b", status: "in_progress" }] });
+  expect(getTodos().length).toBe(2);
+  clearTodos();
+  expect(getTodos()).toEqual([]);
+});
+
 test("todo: invalid items are rejected with indexed messages", async () => {
   const { tool } = createTodoTool();
   const notArray = await tool.execute({ todos: "nope" });

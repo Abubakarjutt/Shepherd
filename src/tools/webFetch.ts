@@ -4,10 +4,12 @@
  * local/no-network), so this tool is the single, auditable egress point.
  *
  * Private and local addresses are blocked — localhost, loopback, RFC1918,
- * link-local (cloud metadata), and local-name suffixes — so the tool cannot
- * be turned into a pivot into the user's LAN or machine. HTML is stripped to
- * readable text; responses are capped; a hung host times out instead of
- * pinning the agent turn.
+ * link-local (cloud metadata), IPv4-mapped IPv6 (dotted or Bun's hex form),
+ * and local-name suffixes — so the tool cannot be turned into a pivot into
+ * the user's LAN or machine. Redirects are re-validated at EVERY hop (a public
+ * URL must not 302-pivot into a private one). HTML is stripped to readable
+ * text; responses are capped; a hung host times out instead of pinning the
+ * agent turn.
  */
 
 import type { ToolExecutor } from "./index";
@@ -39,15 +41,32 @@ function isPrivateIPv4(host: string): boolean {
   return false;
 }
 
+/** IPv4-mapped IPv6 (::ffff:x) in dotted OR hex form → true if the embedded IPv4 is private.
+ *  Bun canonicalizes ::ffff:127.0.0.1 to the hex form ::ffff:7f00:1, so BOTH must be handled —
+ *  a dotted-quad-only check is dead code for normalized URLs (the hex form slips through). */
+function isPrivateMappedIPv6(v: string): boolean {
+  const mapped = /^::ffff:([0-9a-f.:]+)$/.exec(v);
+  if (mapped === null || mapped[1] === undefined) return false;
+  const embedded = mapped[1];
+  // Dotted-quad form: ::ffff:127.0.0.1
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(embedded)) return isPrivateIPv4(embedded);
+  // Hex form (Bun's canonical output): two 16-bit groups = the IPv4 address.
+  const hex = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(embedded);
+  if (hex !== null && hex[1] !== undefined && hex[2] !== undefined) {
+    const high = parseInt(hex[1], 16);
+    const low = parseInt(hex[2], 16);
+    return isPrivateIPv4(`${(high >> 8) & 255}.${high & 255}.${(low >> 8) & 255}.${low & 255}`);
+  }
+  return false;
+}
+
 /** Private/local IPv6 (brackets stripped): ::1, ::, fc00::/7, fe80::/10, IPv4-mapped private. */
 function isPrivateIPv6(host: string): boolean {
   const v = host.toLowerCase().replace(/^\[|\]$/g, "");
   if (v === "::1" || v === "::") return true;
   if (/^f[c-d][0-9a-f]{2}:/.test(v)) return true; // fc00::/7 — unique local
   if (/^fe[89ab][0-9a-f]:/.test(v)) return true; // fe80::/10 — link-local
-  const mapped = /^::ffff:([0-9a-f.:]+)$/.exec(v);
-  if (mapped !== null && mapped[1] !== undefined && isPrivateIPv4(mapped[1])) return true; // IPv4-mapped private address
-  return false;
+  return isPrivateMappedIPv6(v); // IPv4-mapped private address (dotted or hex form)
 }
 
 /** Hostnames that name the machine or its network, never a public destination. */
@@ -112,30 +131,53 @@ export function webFetchTool(options: WebFetchOptions = {}): ToolExecutor {
       } catch {
         return { content: `invalid URL: "${url}"`, isError: true };
       }
-      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-        return {
-          content: `unsupported protocol "${parsed.protocol.replace(/:$/, "")}" — web_fetch reads http and https only`,
-          isError: true,
-        };
+      // Manual redirect loop: EVERY hop is re-validated (protocol + private-host),
+      // so a public URL cannot 302-pivot into localhost or a cloud-metadata endpoint.
+      const signal = AbortSignal.timeout(FETCH_TIMEOUT_MS);
+      const MAX_REDIRECTS = 10;
+      let currentUrl = parsed;
+      let res: Response | undefined;
+      let hops = 0;
+      for (;;) {
+        if (currentUrl.protocol !== "http:" && currentUrl.protocol !== "https:") {
+          return {
+            content: `unsupported protocol "${currentUrl.protocol.replace(/:$/, "")}" — web_fetch reads http and https only`,
+            isError: true,
+          };
+        }
+        if (!options.allowLocalHosts && isPrivateHost(currentUrl.hostname)) {
+          return {
+            content: `blocked: "${currentUrl.hostname}" is a private or local address — web_fetch only reaches public hosts`,
+            isError: true,
+          };
+        }
+        try {
+          res = await fetch(currentUrl.toString(), {
+            redirect: "manual",
+            signal,
+            headers: { "user-agent": "shepherd-web-fetch/1.0" },
+          });
+        } catch (err) {
+          return { content: `fetch failed: ${err instanceof Error ? err.message : String(err)}`, isError: true };
+        }
+        if (![301, 302, 303, 307, 308].includes(res.status)) break;
+        hops += 1;
+        if (hops > MAX_REDIRECTS) {
+          return { content: `fetch failed: too many redirects (>${MAX_REDIRECTS})`, isError: true };
+        }
+        const location = res.headers.get("location");
+        if (location === null || location === "") break; // redirect without target — treat as final
+        try {
+          currentUrl = new URL(location, currentUrl.toString());
+        } catch {
+          return { content: `redirect target is not a valid URL: "${location}"`, isError: true };
+        }
       }
-      if (!options.allowLocalHosts && isPrivateHost(parsed.hostname)) {
-        return {
-          content: `blocked: "${parsed.hostname}" is a private or local address — web_fetch only reaches public hosts`,
-          isError: true,
-        };
-      }
-      let res: Response;
-      try {
-        res = await fetch(parsed.toString(), {
-          redirect: "follow",
-          signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-          headers: { "user-agent": "shepherd-web-fetch/1.0" },
-        });
-      } catch (err) {
-        return { content: `fetch failed: ${err instanceof Error ? err.message : String(err)}`, isError: true };
+      if (res === undefined) {
+        return { content: "fetch failed: no response", isError: true };
       }
       if (!res.ok) {
-        return { content: `fetch failed: HTTP ${res.status} ${res.statusText} for ${parsed.toString()}`, isError: true };
+        return { content: `fetch failed: HTTP ${res.status} ${res.statusText} for ${currentUrl.toString()}`, isError: true };
       }
       const contentType = res.headers.get("content-type") ?? "";
       if (!isTextual(contentType)) {
@@ -174,7 +216,7 @@ export function webFetchTool(options: WebFetchOptions = {}): ToolExecutor {
         body = body.slice(0, MAX_FETCH_CHARS);
         truncated = true;
       }
-      const finalUrl = res.url !== "" ? res.url : parsed.toString();
+      const finalUrl = res.url !== "" ? res.url : currentUrl.toString();
       return {
         content: `fetched ${finalUrl} (${contentType || "content-type unknown"})\n${body}${
           truncated ? `\n\n[truncated at ${MAX_FETCH_CHARS} chars]` : ""

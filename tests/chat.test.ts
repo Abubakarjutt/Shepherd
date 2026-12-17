@@ -204,6 +204,24 @@ test("reset starts a new conversation", async () => {
   expect(session.messages.length).toBe(0);
 });
 
+test("reset empties the todo list along with the messages (no stale checklist after /clear)", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(
+    mockMessage({
+      stop_reason: "tool_use",
+      content: [toolUseBlock("tu_1", "todo", { todos: [{ content: "step one", status: "in_progress" }] })],
+    }),
+  );
+  provider.enqueue(mockMessage({ content: [{ type: "text", text: "checklist set", citations: null }] }));
+  const session = makeSession(provider);
+  const result = await session.send("make a checklist");
+  expect(result.status).toBe("completed");
+  expect(session.getTodos().length).toBe(1);
+  session.reset();
+  expect(session.messages.length).toBe(0);
+  expect(session.getTodos()).toEqual([]);
+});
+
 // ── interactive policy ctx ───────────────────────────────────────────────
 
 test("policy interactive: configured ask rule keeps the ask with its rule", () => {
