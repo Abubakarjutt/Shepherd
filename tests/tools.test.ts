@@ -5,7 +5,7 @@
  */
 
 import { test, expect, afterAll } from "bun:test";
-import { mkdtempSync, rmSync, symlinkSync, existsSync, realpathSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, existsSync, realpathSync } from "node:fs";
 import { writeFile, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -69,6 +69,21 @@ test("validateToolInput enforces the strict read_file schema", () => {
   expect(validateToolInput(readSchema, { path: 123, offset: null, limit: null })).toContain('field "path" expected type string');
   expect(validateToolInput(readSchema, { path: "a.ts", offset: "5", limit: null })).toContain('field "offset" expected type integer');
   expect(validateToolInput(readSchema, { path: null, offset: null, limit: null })).toContain('field "path" must not be null');
+});
+
+const grepSchema = get("grep").definition.input_schema;
+
+test("validateToolInput enforces the strict grep schema", () => {
+  const valid = { pattern: "x", path: null, glob: null, ignore_case: null, output_mode: null, max_results: null };
+  expect(validateToolInput(grepSchema, valid)).toBeNull();
+  // required fields — first missing in schema order
+  expect(validateToolInput(grepSchema, { pattern: "x", path: null })).toBe('missing required field "glob"');
+  // types
+  expect(validateToolInput(grepSchema, { ...valid, pattern: 5 })).toContain('field "pattern" expected type string');
+  expect(validateToolInput(grepSchema, { ...valid, ignore_case: "yes" })).toContain('field "ignore_case" expected type boolean');
+  expect(validateToolInput(grepSchema, { ...valid, max_results: "5" })).toContain('field "max_results" expected type integer');
+  // strict: extra keys rejected
+  expect(validateToolInput(grepSchema, { ...valid, extra: 1 })).toContain('unknown field "extra"');
 });
 
 // ── read_file ───────────────────────────────────────────────────────────
@@ -174,6 +189,110 @@ test("run_command returns exit codes as data, enforces timeouts and caps", async
   const tooLong = await get("run_command").execute({ command: `echo ${"x".repeat(MAX_COMMAND_CHARS)}`, timeout_ms: null });
   expect(tooLong.isError).toBe(true);
   expect(tooLong.content).toBe(`command exceeds ${MAX_COMMAND_CHARS} chars`);
+});
+
+// ── glob ────────────────────────────────────────────────────────────────
+
+test("glob matches patterns against workspace-relative paths", async () => {
+  mkdirSync(join(root, "globdir/sub"), { recursive: true });
+  await writeFile(join(root, "globdir/a.ts"), "a");
+  await writeFile(join(root, "globdir/sub/b.ts"), "b");
+  await writeFile(join(root, "globdir/c.txt"), "c");
+  mkdirSync(join(root, "node_modules"), { recursive: true });
+  await writeFile(join(root, "node_modules/dep.ts"), "dep");
+  await writeFile(join(outside, "hidden.ts"), "hidden");
+  symlinkSync(outside, join(root, "linkdir"));
+
+  // ** crosses directories; node_modules and symlinks are never scanned
+  const all = await get("glob").execute({ pattern: "**/*.ts", path: null });
+  expect(all.isError).toBeUndefined();
+  expect(all.content).toBe("globdir/a.ts\nglobdir/sub/b.ts");
+
+  // * does not cross / — scoped search finds only the direct child
+  const scoped = await get("glob").execute({ pattern: "*.ts", path: "globdir" });
+  expect(scoped.content).toBe("globdir/a.ts");
+
+  // file target: matched by workspace-relative path or basename
+  const fileTarget = await get("glob").execute({ pattern: "*.ts", path: "globdir/a.ts" });
+  expect(fileTarget.content).toBe("globdir/a.ts");
+  const noMatch = await get("glob").execute({ pattern: "*.rs", path: "globdir/a.ts" });
+  expect(noMatch.content).toBe('no files matched "*.rs"');
+
+  // escapes, missing paths, empty patterns
+  const escape = await get("glob").execute({ pattern: "*.ts", path: "../outside" });
+  expect(escape.isError).toBe(true);
+  expect(escape.content).toContain("escapes the workspace");
+  const missing = await get("glob").execute({ pattern: "*.ts", path: "nope" });
+  expect(missing.isError).toBe(true);
+  expect(missing.content).toBe("path not found: nope");
+  const empty = await get("glob").execute({ pattern: "  ", path: null });
+  expect(empty.isError).toBe(true);
+  expect(empty.content).toBe("pattern must be a non-empty string");
+
+  rmSync(join(root, "linkdir"), { force: true });
+});
+
+// ── grep ────────────────────────────────────────────────────────────────
+
+test("grep content mode reports path:line:match, skips binaries, honors ignore_case", async () => {
+  mkdirSync(join(root, "grepdir"), { recursive: true });
+  await writeFile(join(root, "grepdir/one.ts"), "const target = 1;\nnothing here\nconst TARGET = 3;");
+  await writeFile(join(root, "grepdir/two.tsx"), "unrelated line\nconst target = 2;");
+  await writeFile(
+    join(root, "grepdir/bin.dat"),
+    Buffer.concat([Buffer.from("const target = 99;"), Buffer.from([0]), Buffer.from("tail")]),
+  );
+
+  const hits = await get("grep").execute({ pattern: "target", path: null, glob: null, ignore_case: null, output_mode: null, max_results: null });
+  expect(hits.isError).toBeUndefined();
+  // case-sensitive: one.ts:3 (TARGET) excluded; bin.dat skipped as binary
+  expect(hits.content).toBe("grepdir/one.ts:1:const target = 1;\ngrepdir/two.tsx:2:const target = 2;");
+
+  const ci = await get("grep").execute({ pattern: "target", path: null, glob: null, ignore_case: true, output_mode: null, max_results: null });
+  expect(ci.content).toBe("grepdir/one.ts:1:const target = 1;\ngrepdir/one.ts:3:const TARGET = 3;\ngrepdir/two.tsx:2:const target = 2;");
+});
+
+test("grep files_with_matches, count, glob filter, and max_results capping", async () => {
+  const base = { path: null, glob: null, ignore_case: null, output_mode: null, max_results: null };
+
+  const files = await get("grep").execute({ pattern: "target", ...base, output_mode: "files_with_matches" });
+  expect(files.content).toBe("grepdir/one.ts\ngrepdir/two.tsx");
+
+  const counts = await get("grep").execute({ pattern: "target", ...base, ignore_case: true, output_mode: "count" });
+  expect(counts.content).toBe("grepdir/one.ts:2\ngrepdir/two.tsx:1");
+
+  // glob filter without / matches basenames at any depth — one.ts excluded
+  const filtered = await get("grep").execute({ pattern: "const", ...base, glob: "*.tsx" });
+  expect(filtered.content).toBe("grepdir/two.tsx:2:const target = 2;");
+
+  // max_results caps hits; total counts beyond the cap power the note
+  const capped = await get("grep").execute({ pattern: "const", ...base, max_results: 1 });
+  expect(capped.content).toBe(
+    "grepdir/one.ts:1:const target = 1;\n[2 more matches truncated — narrow with path/glob, or raise max_results]",
+  );
+
+  const none = await get("grep").execute({ pattern: "zzz-no-such-token", ...base });
+  expect(none.content).toBe('no matches for "zzz-no-such-token"');
+
+  const badRegex = await get("grep").execute({ pattern: "([", ...base });
+  expect(badRegex.isError).toBe(true);
+  expect(badRegex.content).toContain("invalid regex");
+
+  const badMode = await get("grep").execute({ pattern: "target", ...base, output_mode: "bogus" });
+  expect(badMode.isError).toBe(true);
+  expect(badMode.content).toContain("output_mode must be");
+
+  // single-file target
+  const single = await get("grep").execute({ pattern: "target", path: "grepdir/one.ts", glob: null, ignore_case: null, output_mode: "count", max_results: null });
+  expect(single.content).toBe("grepdir/one.ts:1");
+});
+
+test("grep never follows symlinked directories", async () => {
+  await writeFile(join(outside, "leak.txt"), "const target = 'leaked';");
+  symlinkSync(outside, join(root, "leakdir"));
+  const res = await get("grep").execute({ pattern: "leaked", path: null, glob: null, ignore_case: null, output_mode: null, max_results: null });
+  expect(res.content).toBe('no matches for "leaked"');
+  rmSync(join(root, "leakdir"), { force: true });
 });
 
 // ── Definitions ─────────────────────────────────────────────────────────

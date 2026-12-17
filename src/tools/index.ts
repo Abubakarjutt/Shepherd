@@ -13,7 +13,8 @@
  * validation is not path validation.
  */
 
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import type { Dirent, Stats } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type Anthropic from "@anthropic-ai/sdk";
 import { runCommand } from "../gates/runner";
@@ -24,6 +25,9 @@ export const MAX_WRITE_CHARS = 200_000;
 export const MAX_COMMAND_OUTPUT_CHARS = 16_000;
 export const MAX_COMMAND_CHARS = 8_000;
 export const DEFAULT_COMMAND_TIMEOUT_MS = 120_000;
+export const MAX_GLOB_RESULTS = 1000;
+export const MAX_GREP_OUTPUT_CHARS = 20_000;
+export const DEFAULT_GREP_RESULTS = 100;
 
 export interface ToolResult {
   content: string;
@@ -165,6 +169,73 @@ export function resolveWorkspacePath(root: string, rawPath: unknown): string {
 function intOrNull(rec: Record<string, unknown>, key: string): number | null {
   const v = rec[key];
   return typeof v === "number" && Number.isInteger(v) ? v : null;
+}
+
+// ── Workspace scan (glob/grep) ─────────────────────────────────
+
+/** Directories never scanned — dependency/VCS/build noise dominates results. */
+const SCAN_SKIP_DIRS = new Set(["node_modules", ".git", "dist", "build", "coverage", ".shepherd"]);
+/** Hard cap on files examined per search — keeps scans bounded on huge trees. */
+const MAX_SCAN_FILES = 5_000;
+/** Files larger than this are skipped by grep (minified bundles, fixtures…). */
+const MAX_SCAN_FILE_BYTES = 1_000_000;
+/** Per-line cap in grep content mode — one giant line must not eat the budget. */
+const MAX_GREP_LINE_CHARS = 500;
+/** Wall-clock deadline for a grep scan — pathological trees stop, honestly noted. */
+const GREP_SCAN_DEADLINE_MS = 30_000;
+
+/**
+ * Depth-first file list under `base`. Symlinked entries are skipped entirely
+ * (escape + cycle risk — the same rule path confinement enforces), plus the
+ * noise directories above. Order is not guaranteed; callers sort.
+ */
+function walkWorkspaceFiles(base: string): string[] {
+  const files: string[] = [];
+  const stack: string[] = [base];
+  while (stack.length > 0 && files.length < MAX_SCAN_FILES) {
+    const dir = stack.pop();
+    if (dir === undefined) continue;
+    let entries: Dirent[];
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue; // unreadable directory — skip rather than fail the whole search
+    }
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (!SCAN_SKIP_DIRS.has(entry.name)) stack.push(full);
+      } else if (entry.isFile()) {
+        files.push(full);
+        if (files.length >= MAX_SCAN_FILES) break;
+      }
+    }
+  }
+  return files;
+}
+
+/**
+ * Read one file for grep: null means skipped — missing, oversized, unreadable,
+ * or binary (a NUL byte in the first 8KB, git's rule).
+ */
+function readScanFile(abs: string): string | null {
+  let st: Stats | undefined;
+  try {
+    st = statSync(abs, { throwIfNoEntry: false });
+  } catch {
+    return null;
+  }
+  if (st === undefined || !st.isFile() || st.size > MAX_SCAN_FILE_BYTES) return null;
+  let buf: Buffer;
+  try {
+    buf = readFileSync(abs);
+  } catch {
+    return null;
+  }
+  const head = buf.subarray(0, Math.min(buf.length, 8192));
+  if (head.includes(0)) return null;
+  return buf.toString("utf8");
 }
 
 // ── Tools ───────────────────────────────────────────────────────────────
@@ -388,14 +459,270 @@ function runCommandTool(root: string, sandbox: SandboxConfig): ToolExecutor {
   };
 }
 
+function globTool(root: string): ToolExecutor {
+  return {
+    name: "glob",
+    definition: {
+      name: "glob",
+      description:
+        "List workspace files matching a glob pattern (e.g. \"**/*.ts\", \"src/*.md\"). Patterns match paths relative to the search directory: * and ? do not cross /, ** crosses any number of directories. Prefer this over run_command for locating files. node_modules, .git, dist, build, coverage are never scanned; symlinks are never followed.",
+      strict: true,
+      input_schema: {
+        type: "object",
+        properties: {
+          pattern: { type: "string", description: "Glob pattern, matched against paths relative to the search directory" },
+          path: {
+            type: ["string", "null"],
+            description: "Directory or file to search in, workspace-relative, or null for the workspace root",
+          },
+        },
+        required: ["pattern", "path"],
+        additionalProperties: false,
+      },
+    },
+    async execute(input: unknown) {
+      const rec = input as Record<string, unknown>;
+      const pattern = rec["pattern"];
+      if (typeof pattern !== "string" || pattern.trim() === "") {
+        return { content: "pattern must be a non-empty string", isError: true };
+      }
+      // resolveWorkspacePath canonicalizes through realpath, so scan results live
+      // under the REAL root — display paths must be relative to it too (on macOS
+      // tmpdir, root is /var/... while realpath is /private/var/...).
+      let realRoot: string;
+      try {
+        realRoot = realpathSync(root);
+      } catch {
+        realRoot = root;
+      }
+      let base: string;
+      try {
+        base = rec["path"] === null ? realRoot : resolveWorkspacePath(root, rec["path"]);
+      } catch (err) {
+        return { content: err instanceof Error ? err.message : String(err), isError: true };
+      }
+      let st: Stats | undefined;
+      try {
+        st = statSync(base, { throwIfNoEntry: false });
+      } catch {
+        st = undefined;
+      }
+      if (st === undefined) {
+        return { content: `path not found: ${String(rec["path"])}`, isError: true };
+      }
+      let glob: Bun.Glob;
+      try {
+        glob = new Bun.Glob(pattern);
+      } catch (err) {
+        return { content: `invalid glob pattern: ${err instanceof Error ? err.message : String(err)}`, isError: true };
+      }
+
+      const matches: string[] = [];
+      let scanCapped = false;
+      if (st.isFile()) {
+        // A file target is matched directly — by its workspace-relative path or basename.
+        const relFromRoot = relative(realRoot, base);
+        if (glob.match(relFromRoot) || glob.match(basename(base))) matches.push(relFromRoot);
+      } else {
+        const scanned = walkWorkspaceFiles(base);
+        scanCapped = scanned.length >= MAX_SCAN_FILES;
+        for (const abs of scanned) {
+          if (glob.match(relative(base, abs))) matches.push(relative(realRoot, abs));
+        }
+      }
+      matches.sort();
+      if (matches.length === 0) {
+        return { content: `no files matched "${pattern}"` };
+      }
+      let text = matches.slice(0, MAX_GLOB_RESULTS).join("\n");
+      if (matches.length > MAX_GLOB_RESULTS) {
+        text += `\n[${matches.length - MAX_GLOB_RESULTS} more matches truncated — narrow the pattern or scope with path]`;
+      }
+      if (scanCapped) {
+        text += `\n[scan limited to ${MAX_SCAN_FILES} files — narrow with path]`;
+      }
+      return { content: text };
+    },
+  };
+}
+
+function grepTool(root: string): ToolExecutor {
+  return {
+    name: "grep",
+    definition: {
+      name: "grep",
+      description:
+        "Search workspace file contents for a regular expression (JS syntax). output_mode: content (default — path:line:match lines), files_with_matches (matching file list), count (matching lines per file). The glob filter limits which files are searched: \"*.ts\" matches basenames at any depth; a pattern containing / matches paths relative to the search directory. Prefer this over run_command for searching contents. Binary files, files over 1MB, node_modules, .git, dist, build, coverage are skipped; symlinks are never followed.",
+      strict: true,
+      input_schema: {
+        type: "object",
+        properties: {
+          pattern: { type: "string", description: "Regular expression to search for (JS syntax)" },
+          path: {
+            type: ["string", "null"],
+            description: "File or directory to search in, workspace-relative, or null for the workspace root",
+          },
+          glob: {
+            type: ["string", "null"],
+            description: "Only search files matching this glob (e.g. \"*.ts\"), or null for all files",
+          },
+          ignore_case: { type: ["boolean", "null"], description: "Case-insensitive search, or null for case-sensitive" },
+          output_mode: {
+            type: ["string", "null"],
+            description: "\"content\" (default) · \"files_with_matches\" · \"count\"",
+          },
+          max_results: {
+            type: ["integer", "null"],
+            description: `Maximum results to return (default ${DEFAULT_GREP_RESULTS}), or null for the default`,
+          },
+        },
+        required: ["pattern", "path", "glob", "ignore_case", "output_mode", "max_results"],
+        additionalProperties: false,
+      },
+    },
+    async execute(input: unknown) {
+      const rec = input as Record<string, unknown>;
+      const pattern = rec["pattern"];
+      if (typeof pattern !== "string" || pattern === "") {
+        return { content: "pattern must be a non-empty string", isError: true };
+      }
+      // Non-global regex: .test() stays stateless across lines — a /g regex
+      // would advance lastIndex and silently skip alternating lines.
+      let re: RegExp;
+      try {
+        re = new RegExp(pattern, rec["ignore_case"] === true ? "i" : undefined);
+      } catch (err) {
+        return { content: `invalid regex: ${err instanceof Error ? err.message : String(err)}`, isError: true };
+      }
+      const mode = rec["output_mode"] === null ? "content" : rec["output_mode"];
+      if (mode !== "content" && mode !== "files_with_matches" && mode !== "count") {
+        return { content: "output_mode must be \"content\", \"files_with_matches\", or \"count\"", isError: true };
+      }
+      const maxResults = intOrNull(rec, "max_results");
+      if (rec["max_results"] !== null && rec["max_results"] !== undefined && maxResults === null) {
+        return { content: "max_results must be an integer or null", isError: true };
+      }
+      if (maxResults !== null && maxResults < 1) {
+        return { content: "max_results must be >= 1", isError: true };
+      }
+      const limit = maxResults ?? DEFAULT_GREP_RESULTS;
+
+      // Same realpath rule as glob: scan results live under the real root,
+      // so display paths are computed relative to it.
+      let realRoot: string;
+      try {
+        realRoot = realpathSync(root);
+      } catch {
+        realRoot = root;
+      }
+      let target: string;
+      try {
+        target = rec["path"] === null ? realRoot : resolveWorkspacePath(root, rec["path"]);
+      } catch (err) {
+        return { content: err instanceof Error ? err.message : String(err), isError: true };
+      }
+      let st: Stats | undefined;
+      try {
+        st = statSync(target, { throwIfNoEntry: false });
+      } catch {
+        st = undefined;
+      }
+      if (st === undefined) {
+        return { content: `path not found: ${String(rec["path"])}`, isError: true };
+      }
+
+      // glob filter: basename match when the pattern has no / (so "*.ts" catches
+      // files at any depth), path-relative-to-target otherwise.
+      let filter: Bun.Glob | null = null;
+      if (typeof rec["glob"] === "string" && rec["glob"].trim() !== "") {
+        try {
+          filter = new Bun.Glob(rec["glob"]);
+        } catch (err) {
+          return { content: `invalid glob filter: ${err instanceof Error ? err.message : String(err)}`, isError: true };
+        }
+      }
+      const globPattern = typeof rec["glob"] === "string" ? rec["glob"] : "";
+      const keep = (abs: string): boolean => {
+        if (filter === null) return true;
+        return globPattern.includes("/") ? filter.match(relative(target, abs)) : filter.match(basename(abs));
+      };
+
+      const files = (st.isFile() ? [target] : walkWorkspaceFiles(target)).sort();
+      const scanCapped = !st.isFile() && files.length >= MAX_SCAN_FILES;
+      const hits: string[] = [];
+      let total = 0; // hits before capping — powers the truncation note
+      let timedOut = false;
+      const deadline = Date.now() + GREP_SCAN_DEADLINE_MS;
+      for (const abs of files) {
+        if (Date.now() >= deadline) {
+          timedOut = true;
+          break;
+        }
+        if (!keep(abs)) continue;
+        const text = readScanFile(abs);
+        if (text === null) continue; // binary / oversized / unreadable — skipped
+        const outRel = relative(realRoot, abs);
+        const lines = text.split("\n");
+        if (mode === "content") {
+          for (const [i, line] of lines.entries()) {
+            if (!re.test(line)) continue;
+            total++;
+            if (hits.length < limit) {
+              const shown = line.length > MAX_GREP_LINE_CHARS ? `${line.slice(0, MAX_GREP_LINE_CHARS)}…` : line;
+              hits.push(`${outRel}:${i + 1}:${shown}`);
+            }
+          }
+        } else if (mode === "files_with_matches") {
+          if (lines.some((line) => re.test(line))) {
+            total++;
+            if (hits.length < limit) hits.push(outRel);
+          }
+        } else {
+          let count = 0;
+          for (const line of lines) if (re.test(line)) count++;
+          if (count > 0) {
+            total++;
+            if (hits.length < limit) hits.push(`${outRel}:${count}`);
+          }
+        }
+      }
+      if (hits.length === 0) {
+        return { content: `no matches for "${pattern}"` };
+      }
+      let text = hits.join("\n");
+      if (total > hits.length) {
+        const noun = mode === "content" ? "matches" : "files";
+        text += `\n[${total - hits.length} more ${noun} truncated — narrow with path/glob, or raise max_results]`;
+      }
+      if (timedOut) {
+        text += "\n[scan stopped after the 30s deadline — narrow the search with path or glob]";
+      }
+      if (scanCapped) {
+        text += `\n[scan limited to ${MAX_SCAN_FILES} files — narrow with path or glob]`;
+      }
+      if (text.length > MAX_GREP_OUTPUT_CHARS) {
+        text = `${text.slice(0, MAX_GREP_OUTPUT_CHARS)}\n[truncated at ${MAX_GREP_OUTPUT_CHARS} chars]`;
+      }
+      return { content: text };
+    },
+  };
+}
+
 export interface WorkspaceToolsOptions {
   /** Absolute workspace root — every file path resolves against it. */
   root: string;
   sandbox: SandboxConfig;
 }
 
-/** The fix agent's toolset: workspace-confined file tools + sandboxed shell. */
+/** The fix agent's toolset: workspace-confined file tools + search + sandboxed shell. */
 export function workspaceTools(options: WorkspaceToolsOptions): ToolExecutor[] {
   const root = resolve(options.root);
-  return [readFileTool(root), writeFileTool(root), editFileTool(root), runCommandTool(root, options.sandbox)];
+  return [
+    readFileTool(root),
+    writeFileTool(root),
+    editFileTool(root),
+    globTool(root),
+    grepTool(root),
+    runCommandTool(root, options.sandbox),
+  ];
 }

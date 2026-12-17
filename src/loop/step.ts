@@ -298,10 +298,11 @@ function truncateSummary(resource: string): string {
   return oneLine.length > 160 ? `${oneLine.slice(0, 157)}...` : oneLine;
 }
 
-/** The resource a permission rule matches against: file path or command string. */
+/** The resource a permission rule matches against: file path, command string, or search pattern. */
 function toolResource(name: string, input: unknown): string {
   if (typeof input !== "object" || input === null) return "";
   const rec = input as Record<string, unknown>;
   if (name === "run_command") return typeof rec["command"] === "string" ? rec["command"] : "";
+  if (name === "glob" || name === "grep") return typeof rec["pattern"] === "string" ? rec["pattern"] : "";
   return typeof rec["path"] === "string" ? rec["path"] : "";
 }

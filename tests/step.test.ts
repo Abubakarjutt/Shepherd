@@ -359,7 +359,7 @@ test("unknown tool name is fed back, never dropped", async () => {
   const blocks = messages[2]?.content as Anthropic.Beta.BetaToolResultBlockParam[];
   expect(blocks[0]?.is_error).toBe(true);
   expect(String(blocks[0]?.content)).toBe(
-    "unknown tool 'frobnicate' — available tools: read_file, write_file, edit_file, run_command",
+    "unknown tool 'frobnicate' — available tools: read_file, write_file, edit_file, glob, grep, run_command",
   );
   expect(events.some((e) => e.type === "tool.call")).toBe(false);
   expect(events.some((e) => e.type === "tool.result" && e.ok === false)).toBe(true);
