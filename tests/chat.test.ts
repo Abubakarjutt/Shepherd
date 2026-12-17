@@ -627,7 +627,26 @@ test("chat: session exposes the task tool alongside the workspace tools", async 
   expect(names).toContain("task");
   expect(names).toContain("read_file");
   expect(names).toContain("run_command");
-  expect(names.length).toBe(7); // 6 workspace tools + task (no skills → no use_skill)
+  expect(names).toContain("todo");
+  expect(names).toContain("web_fetch");
+  expect(names.length).toBe(9); // 6 workspace + task + todo + web_fetch (no skills, no question seam)
+});
+
+test("chat: the question tool is offered only when a question seam is present", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(mockMessage());
+  const session = makeSession(provider); // no question seam — headless
+  await session.send("hi");
+  const names = (provider.stepCalls[0]?.tools ?? []).map((t) => t.name);
+  expect(names).not.toContain("question");
+
+  const provider2 = new MockProvider();
+  provider2.enqueue(mockMessage());
+  const session2 = makeSession(provider2, { question: async () => "an answer" });
+  await session2.send("hi");
+  const names2 = (provider2.stepCalls[0]?.tools ?? []).map((t) => t.name);
+  expect(names2).toContain("question");
+  expect(names2.length).toBe(10); // 9 + question
 });
 
 test("chat: delegation through send() — the child runs isolated and only its report returns", async () => {

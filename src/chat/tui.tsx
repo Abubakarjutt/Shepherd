@@ -38,7 +38,7 @@ import type { Instance } from "ink";
 import stringWidth from "string-width";
 import wrapAnsi from "wrap-ansi";
 import type Anthropic from "@anthropic-ai/sdk";
-import type { ApprovalRequest, HookEntry, PermissionMode, PermissionRule, SessionEvent } from "../types";
+import type { ApprovalRequest, HookEntry, PermissionMode, PermissionRule, QuestionRequest, SessionEvent } from "../types";
 import type { Provider } from "../providers";
 import type { ToolExecutor } from "../tools";
 import { ChatSession } from "./session";
@@ -49,10 +49,12 @@ import type { SessionSummary } from "./persistence";
 import { appendPermissionRule, loadPermissionRules, permissionsFilePath, ruleForApproval } from "../permissions/store";
 import { cyclePermissionMode } from "../permissions/policy";
 
-/** Mutable bridge: the TUI installs approval/event handlers on mount; ChatSession delegates to them. */
+/** Mutable bridge: the TUI installs approval/event/question handlers on mount; ChatSession delegates to them. */
 export interface ChatBridge {
   approval: ((request: ApprovalRequest) => Promise<boolean>) | null;
   onEvent: ((event: SessionEvent) => void) | null;
+  /** Interactive question seam — the TUI answers agent questions; null when unmounted. */
+  question: ((request: QuestionRequest) => Promise<string>) | null;
   /** Current permission mode — sessions built by makeSession inherit it. */
   mode: PermissionMode;
 }
@@ -135,6 +137,7 @@ const HELP_TEXT =
   "tab completes a command while typing. anything else is sent to the model.\n" +
   "approval prompts: 1/y = allow once · 2/a = always allow (rule saved to .shepherd/permissions.json) · 3/n = deny\n" +
   "  (esc also denies — enter never allows).\n" +
+  "question prompts: press a number to pick an option · type an answer + Enter · esc skips.\n" +
   "shift+tab cycles permission mode: default → auto-edits (file edits auto-approved) → bypass (all prompts auto-approved).\n" +
   "read-only commands and the repo's own test/typecheck commands are auto-approved; everything else asks.\n" +
   "hard rails never bend: banned interpreter/shell wrappers are denied, deny rules win, unattended runs ignore modes.";
@@ -281,9 +284,11 @@ export function ChatApp({
   const [status, setStatus] = useState<string | null>(null);
   const [streamText, setStreamText] = useState("");
   const [pending, setPending] = useState<ApprovalRequest | null>(null);
+  const [pendingQuestion, setPendingQuestion] = useState<QuestionRequest | null>(null);
   const [spin, setSpin] = useState(0);
   const [elapsed, setElapsed] = useState(0);
   const pendingResolve = useRef<((ok: boolean) => void) | null>(null);
+  const pendingQuestionResolve = useRef<((answer: string) => void) | null>(null);
   const turnEvents = useRef<SessionEvent[]>([]);
   const resumeList = useRef<SessionSummary[]>([]);
   const busyStart = useRef(0);
@@ -308,6 +313,11 @@ export function ChatApp({
         pendingResolve.current = resolve;
         setPending(request);
       });
+    bridge.question = (request) =>
+      new Promise<string>((resolve) => {
+        pendingQuestionResolve.current = resolve;
+        setPendingQuestion(request);
+      });
     bridge.onEvent = (event) => {
       turnEvents.current.push(event);
       if (event.type === "model.step") setStatus("thinking…");
@@ -319,6 +329,7 @@ export function ChatApp({
     return () => {
       bridge.approval = null;
       bridge.onEvent = null;
+      bridge.question = null;
     };
   }, [bridge]);
 
@@ -361,6 +372,24 @@ export function ChatApp({
       setPending(null);
     },
     [pending, cwd, session],
+  );
+
+  /** Resolve the pending question with the user's answer; the echo keeps the Q&A in the transcript. */
+  const resolveQuestion = useCallback(
+    (answer: string) => {
+      const q = pendingQuestion;
+      pendingQuestionResolve.current?.(answer);
+      pendingQuestionResolve.current = null;
+      setValue("");
+      setPendingQuestion(null);
+      if (q !== null) {
+        setItems((prev) => [
+          ...prev,
+          nextItem("system", `question: ${truncate(q.question, 100)} → answered: ${truncate(answer, 100)}`),
+        ]);
+      }
+    },
+    [pendingQuestion],
   );
 
   // Live context usage for the rail. Streaming deltas don't touch history, so
@@ -600,8 +629,9 @@ export function ChatApp({
   }, [value, busy, pending, session, currentKey, catalog, skills, cwd, permissions, makeSession, runTurn, exit, onProviderSwitch]);
 
   // Slash hints while typing a single-token command: built-ins + skills, prefix-matched.
+  // Never during a question — the input answers the question, not commands.
   const hints: Array<[string, string]> = [];
-  if (value.startsWith("/") && !value.includes(" ") && value.length >= 2) {
+  if (pendingQuestion === null && value.startsWith("/") && !value.includes(" ") && value.length >= 2) {
     const word = value.toLowerCase();
     for (const [cmd, desc] of BUILTIN_HINTS) if (cmd.startsWith(word)) hints.push([cmd, desc]);
     for (const s of skills) {
@@ -633,6 +663,45 @@ export function ChatApp({
       if (input === "y" || input === "Y" || input === "1") resolveApproval("allow");
       else if (input === "a" || input === "A" || input === "2") resolveApproval("always");
       else if (input === "n" || input === "N" || input === "3" || key.escape) resolveApproval("deny");
+      return;
+    }
+    // Question prompt swallows all input until answered: a number picks an
+    // option, typed text + Enter answers, esc skips. Enter on empty input does
+    // nothing — an accidental return must never answer on the user's behalf.
+    // Everything else is swallowed too: no tab completion, no submit mid-question.
+    if (pendingQuestion !== null) {
+      const opts = pendingQuestion.options;
+      if (/^[1-9]$/.test(input) && opts !== undefined) {
+        const picked = opts[Number(input) - 1];
+        if (picked !== undefined) {
+          resolveQuestion(picked);
+          return;
+        }
+      }
+      if (key.escape) {
+        resolveQuestion("(skipped by the user)");
+        return;
+      }
+      if (key.return) {
+        const typed = value.trim();
+        if (typed !== "") resolveQuestion(typed);
+        return;
+      }
+      if (key.backspace || key.delete) {
+        setValue((prev) => prev.slice(0, -1));
+        return;
+      }
+      if (input !== "" && !key.ctrl && !key.meta) {
+        // Coalesced chunks (fast typing, paste) can carry newlines — flatten to
+        // spaces so a pasted "option2\n" answers instead of leaking the newline.
+        if (/[\r\n]/.test(input)) {
+          const combined = `${value} ${input.replace(/[\r\n]+/g, " ")}`.trim();
+          if (combined !== "") resolveQuestion(combined);
+          return;
+        }
+        setValue((prev) => prev + input);
+        return;
+      }
       return;
     }
     if (busy) return; // the turn owns the screen; ignore input while it runs
@@ -709,8 +778,10 @@ export function ChatApp({
   // so the caret tracks every keystroke — a passive effect would lag one render
   // behind and the caret would trail the text by a character. While a turn runs
   // or an approval waits, the input is hidden: nothing to type into, hide the
-  // cursor (ink restores the shell cursor automatically on unmount).
-  if (!busy && pending === null) {
+  // cursor (ink restores the shell cursor automatically on unmount). A pending
+  // question is the exception — the turn is still busy but the user must type
+  // an answer, so the input and caret stay visible.
+  if ((!busy || pendingQuestion !== null) && pending === null) {
     setCursorPosition(caretPosition(value, cols, hints.length));
   } else {
     setCursorPosition(undefined);
@@ -773,6 +844,31 @@ export function ChatApp({
           </Box>
         </Box>
       )}
+      {pendingQuestion !== null && (
+        <Box flexDirection="column" borderStyle="round" borderColor="cyan" margin={1} paddingX={1}>
+          <Text bold color="cyan">
+            question
+          </Text>
+          <Text>{pendingQuestion.question}</Text>
+          {pendingQuestion.options !== undefined && pendingQuestion.options.length > 0 && (
+            <Box flexDirection="column" marginTop={1}>
+              {pendingQuestion.options.map((o, i) => (
+                <Text key={i}>
+                  <Text color="green" bold>
+                    {i + 1}
+                  </Text>
+                  {`. ${o}`}
+                </Text>
+              ))}
+            </Box>
+          )}
+          <Text dimColor>
+            {pendingQuestion.options !== undefined && pendingQuestion.options.length > 0
+              ? "press a number to choose · type your own answer and press Enter · esc skips"
+              : "type your answer and press Enter · esc skips"}
+          </Text>
+        </Box>
+      )}
       {busy && (
         <Box flexDirection="column" paddingX={1}>
           {streamText !== "" && <Text>{streamText}</Text>}
@@ -817,7 +913,8 @@ export function ChatApp({
           ))}
         </Box>
       )}
-      {!busy && pending === null && (
+      {/* The input stays visible during a question even though the turn is busy — the user types an answer. */}
+      {(!busy || pendingQuestion !== null) && pending === null && (
         <Box paddingX={1}>
           <Text color="cyan" bold>
             {PROMPT}
@@ -839,7 +936,7 @@ export function ChatApp({
  * `instance.waitUntilExit()` before tearing down side resources (MCP servers).
  */
 export function launchChat(options: ChatLaunchOptions): Instance {
-  const bridge: ChatBridge = { approval: null, onEvent: null, mode: "default" };
+  const bridge: ChatBridge = { approval: null, onEvent: null, question: null, mode: "default" };
   // Terminals disagree on the Shift+Tab bytes — patch stdin so every encoding
   // reaches ink's parser as the canonical tab+shift sequence (see
   // normalizeShiftTab). Idempotent across repeated launches in one process.
@@ -858,6 +955,8 @@ export function launchChat(options: ChatLaunchOptions): Instance {
       permissions: options.permissions,
       permissionMode: bridge.mode,
       approval: async (request) => (bridge.approval !== null ? bridge.approval(request) : false),
+      question: async (request) =>
+        bridge.question !== null ? bridge.question(request) : "(question skipped — no interactive handler)",
       onEvent: (event) => {
         bridge.onEvent?.(event);
       },

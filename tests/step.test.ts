@@ -19,6 +19,7 @@ import type { AgentTurnOptions } from "../src/loop/step";
 import { LoopGuards } from "../src/loop/guards";
 import { workspaceTools } from "../src/tools";
 import type { ToolExecutor } from "../src/tools";
+import { webFetchTool } from "../src/tools/webFetch";
 import { ProviderError } from "../src/providers";
 import type { Provider, ProviderStepOptions } from "../src/providers";
 import { MockProvider, mockMessage, toolUseBlock } from "./mockProvider";
@@ -182,6 +183,29 @@ test("permission denial blocks execution and feeds feedback", async () => {
   // The denial is still reported as a call + failed result (the model sees the attempt).
   expect(events.some((e) => e.type === "tool.call")).toBe(true);
   expect(events.some((e) => e.type === "tool.result" && e.ok === false)).toBe(true);
+});
+
+test("permission denial matches web_fetch by URL resource (prefix match)", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(
+    mockMessage({
+      stop_reason: "tool_use",
+      content: [toolUseBlock("tu_f", "web_fetch", { url: "https://blocked.example/page" })],
+    }),
+  );
+  provider.enqueue(mockMessage());
+  const messages = userMsg();
+  const result = await runAgentTurn(
+    makeOptions(provider, messages, {
+      tools: [...tools, webFetchTool()],
+      permissions: [{ action: "web_fetch", resource: "https://blocked.example", effect: "deny" }],
+    }),
+  );
+  expect(result.status).toBe("completed");
+  const blocks = messages[2]?.content as Anthropic.Beta.BetaToolResultBlockParam[];
+  expect(blocks[0]?.is_error).toBe(true);
+  expect(String(blocks[0]?.content)).toContain("denied by permission rule (action 'web_fetch', resource 'https://blocked.example')");
+  // Denial happens before execute — the tool never reaches the network.
 });
 
 test("refusal stops the turn without executing tools", async () => {

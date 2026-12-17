@@ -25,16 +25,20 @@
  */
 
 import type Anthropic from "@anthropic-ai/sdk";
-import type { ApprovalRequest, FixLoopConfig, HookEntry, PermissionMode, PermissionRule, SandboxConfig, SessionEvent } from "../types";
+import type { ApprovalRequest, FixLoopConfig, HookEntry, PermissionMode, PermissionRule, QuestionRequest, SandboxConfig, SessionEvent } from "../types";
 import { ConfigError, parsePermissionRules } from "../config";
 import type { Provider } from "../providers";
 import type { ToolExecutor } from "../tools";
 import { workspaceTools } from "../tools";
+import { webFetchTool } from "../tools/webFetch";
 import { LoopGuards } from "../loop/guards";
 import { runAgentTurn } from "../loop/step";
 import type { AgentTurnResult } from "../loop/step";
 import { createTaskTool } from "../loop/task";
 import type { ToolHookConfig } from "../hooks/tools";
+import { createQuestionTool } from "./question";
+import { createTodoTool } from "./todo";
+import type { TodoItem } from "./todo";
 import { CHAT_SYSTEM_PROMPT } from "./prompt";
 import { loadProjectContext } from "../context/agents";
 import { appendSessionEvent } from "./persistence";
@@ -80,6 +84,12 @@ export interface ChatSessionOptions {
    * agent tools — they never get the network).
    */
   toolHooks?: { pre?: HookEntry[]; post?: HookEntry[] };
+  /**
+   * Interactive question seam. When absent, the question tool is not offered —
+   * print/headless mode has no one to ask, and an unanswerable question would
+   * stall the agent turn.
+   */
+  question?: (request: QuestionRequest) => Promise<string>;
 }
 
 /** Per-send guard defaults: one user task = one bounded budget. */
@@ -165,9 +175,16 @@ export class ChatSession {
   private readonly contextWindow: number;
   /** Full hook config (cwd + sandbox baked in) — governs session turns, subagent turns, and delegates. */
   private readonly toolHooks: ToolHookConfig | undefined;
+  /** Host-side view of the agent's todo list (set when the todo tool is added). */
+  private todoGet: () => TodoItem[] = () => [];
 
   get sessionId(): string {
     return this._sessionId;
+  }
+
+  /** The agent's current todo list — a copy; the model only ever sees the rendered lines. */
+  getTodos(): TodoItem[] {
+    return this.todoGet();
   }
 
   /** Current provider identity — for the TUI header and /model display. */
@@ -250,6 +267,20 @@ export class ChatSession {
         }),
       );
     }
+    // question: only when a host seam is present — headless sessions have no one to ask.
+    if (options.question !== undefined && !seen.has("question")) {
+      extra.push(createQuestionTool({ ask: options.question }));
+    }
+    // todo: the agent's working checklist; the host can read it via getTodos().
+    if (!seen.has("todo")) {
+      const todoTool = createTodoTool();
+      this.todoGet = todoTool.getTodos;
+      extra.push(todoTool.tool);
+    }
+    // web_fetch: harness-side HTTP fetch — the single auditable egress point.
+    // CHAT_SANDBOX stays network:none: it governs sandboxed commands, and this
+    // is a harness service, not a command. Private/local addresses are blocked.
+    if (!seen.has("web_fetch")) extra.push(webFetchTool());
     this.tools = [...workspace, ...extra];
 
     if (this.persist) {

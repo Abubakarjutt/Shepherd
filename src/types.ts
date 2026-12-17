@@ -102,6 +102,12 @@ export interface ApprovalRequest {
   reason: string; // why approval is required (configured ask rule vs. safe-command-list fallback)
 }
 
+/** Interactive question (the question tool) — presented to the user; the host seam returns the answer. */
+export interface QuestionRequest {
+  question: string; // the question, stated plainly
+  options?: string[]; // 2-5 concise answer choices, or undefined for a free-form question
+}
+
 // ── Hooks (Claude Code-compatible substrate) ─────────────────────────────
 
 export type HookDecision = "allow" | "deny" | "ask";
