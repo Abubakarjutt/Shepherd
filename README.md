@@ -106,9 +106,18 @@ history and says so.
 working directory and injected into the system prompt, so repo conventions apply to every
 session.
 
-**Skills:** markdown files under `.shepherd/skills/<name>.md` (YAML frontmatter with
-`description`) become invocable: `/skills` lists them, `/<skill> [args]` injects the skill's
-content with your request.
+**Skills:** reusable workflow guides, discovered from four sources — six built-in defaults
+(`review`, `test`, `refactor`, `debug`, `document`, `plan`, always present), your Claude Code
+skills (`~/.claude/skills/<name>/SKILL.md` and `<cwd>/.claude/skills/<name>/SKILL.md`, loaded
+as-is — no conversion needed), and Shepherd-native markdown under `.shepherd/skills/<name>.md`
+(YAML frontmatter with `description`). Same name across sources? The more specific source wins
+(workspace > project > user > builtin). `/skills` lists everything with its source;
+`/<skill> [args]` invokes one manually.
+
+Skills are **loaded on demand, not preloaded**: the system prompt carries only a compact catalog
+(name + one-line description), and the agent pulls full content in with the `use_skill` tool when
+a skill actually helps with the task — so 100+ installed skills cost a few lines of metadata, not
+100+ skill bodies in every context.
 
 **MCP servers:** `mcpServers` in `.shepherd.yaml` start stdio servers at launch and merge
 their tools into the session (named `mcp_<server>_<tool>`):

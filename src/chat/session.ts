@@ -33,6 +33,8 @@ import type { AgentTurnResult } from "../loop/step";
 import { CHAT_SYSTEM_PROMPT } from "./prompt";
 import { loadProjectContext } from "../context/agents";
 import { appendSessionEvent } from "./persistence";
+import type { Skill } from "./skills";
+import { buildSkillCatalog, createUseSkillTool } from "./skills";
 
 export interface ChatSessionOptions {
   provider: Provider;
@@ -54,6 +56,12 @@ export interface ChatSessionOptions {
   contextWindow?: number;
   /** M6: extra tool executors (e.g. MCP tools) merged with the workspace tools. */
   extraTools?: ToolExecutor[];
+  /**
+   * Discovered skills (builtin + workspace + Claude Code). A compact catalog is
+   * injected into the system prompt and the use_skill tool loads full content on
+   * demand — so only skills relevant to a task enter the context.
+   */
+  skills?: Skill[];
 }
 
 /** Per-send guard defaults: one user task = one bounded budget. */
@@ -154,13 +162,17 @@ export class ChatSession {
     this.messages.push(...(options.resumeFrom?.messages ?? []));
 
     // AGENTS.md / CLAUDE.md discovery (M6): project context is injected under
-    // the chat system prompt, root-first, capped.
+    // the chat system prompt, root-first, capped. The skill catalog (name + short
+    // description only) is appended so the agent can decide what to load via
+    // use_skill — full skill content is never preloaded (progressive disclosure).
     const base = options.systemPrompt ?? CHAT_SYSTEM_PROMPT;
     const context = loadProjectContext(options.cwd);
-    this.system =
-      context.text !== ""
-        ? `${base}\n\n# Project context (AGENTS.md / CLAUDE.md)\n${context.text}`
-        : base;
+    const skills = options.skills ?? [];
+    const catalog = buildSkillCatalog(skills);
+    const sections = [base];
+    if (context.text !== "") sections.push(`# Project context (AGENTS.md / CLAUDE.md)\n${context.text}`);
+    if (catalog !== "") sections.push(catalog);
+    this.system = sections.join("\n\n");
 
     // MCP tools (M6) merge with workspace tools; workspace names win on collision.
     const workspace = workspaceTools({ root: options.cwd, sandbox: { mode: "local", network: "none" } });
@@ -170,6 +182,10 @@ export class ChatSession {
       if (seen.has(t.name)) continue;
       seen.add(t.name);
       extra.push(t);
+    }
+    // use_skill: the agent's on-demand skill loader — only added when skills exist.
+    if (skills.length > 0 && !seen.has("use_skill")) {
+      extra.push(createUseSkillTool(skills));
     }
     this.tools = [...workspace, ...extra];
 

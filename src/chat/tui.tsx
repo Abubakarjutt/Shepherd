@@ -17,7 +17,8 @@
  *
  * M6 commands: /model (list + hot-swap via resolveProviderEntry catalog),
  * /resume (list saved sessions + resume by number or id), /skills and /<name>
- * invocation (.shepherd/skills/*.md), plus MCP server notes shown at startup.
+ * invocation (skills from every source — builtin, workspace, Claude Code),
+ * plus MCP server notes shown at startup.
  *
  * The ChatSession is built BEFORE render by a factory the TUI can call again
  * for /resume; both the approval and event seams delegate into a mutable
@@ -87,12 +88,12 @@ const nextItem = (kind: ViewItem["kind"], text: string): ViewItem => ({ id: ++it
 /** Braille spinner frames — the only ambient motion, and only while busy. */
 const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
-/** Built-in slash commands for the typing hints (workspace skills are appended live). */
+/** Built-in slash commands for the typing hints (discovered skills are appended live). */
 const BUILTIN_HINTS: ReadonlyArray<[string, string]> = [
   ["/help", "show commands"],
   ["/model", "list or switch providers"],
   ["/resume", "list saved sessions"],
-  ["/skills", "list workspace skills"],
+  ["/skills", "list available skills"],
   ["/clear", "start a new conversation"],
   ["/exit", "leave shepherd"],
 ];
@@ -104,7 +105,7 @@ const HELP_TEXT =
   "  /model <name>    switch provider mid-conversation\n" +
   "  /resume          list saved sessions\n" +
   "  /resume <n|id>   resume a saved session (number from /resume, or session id)\n" +
-  "  /skills          list workspace skills (.shepherd/skills/*.md)\n" +
+  "  /skills          list skills (builtin, workspace, Claude Code ~/.claude/skills)\n" +
   "  /<skill> [args]  invoke a skill with your request\n" +
   "  /clear           start a new conversation\n" +
   "  /exit            leave shepherd (also: ctrl+c)\n" +
@@ -393,16 +394,24 @@ export function ChatApp({
       return;
     }
 
-    // /skills — list workspace skills
+    // /skills — list skills from every source (builtin, workspace, Claude Code)
     if (text === "/skills") {
       if (skills.length === 0) {
         setItems((prev) => [
           ...prev,
-          nextItem("system", "no skills — add markdown files to .shepherd/skills/ (optional name/description frontmatter)"),
+          nextItem("system", "no skills found — add markdown to .shepherd/skills/ or install Claude Code skills"),
         ]);
       } else {
-        const lines = skills.map((s) => `  ${`/${s.name}`.padEnd(17)}${truncate(s.description, 60)}`);
-        setItems((prev) => [...prev, nextItem("system", `workspace skills:\n${lines.join("\n")}`)]);
+        const lines = skills.map(
+          (s) => `  ${`/${s.name}`.padEnd(16)}[${s.source}] ${truncate(s.description, 52)}`,
+        );
+        setItems((prev) => [
+          ...prev,
+          nextItem(
+            "system",
+            `${skills.length} skills — invoke with /<name> args, or the agent loads relevant ones via use_skill:\n${lines.join("\n")}`,
+          ),
+        ]);
       }
       return;
     }
@@ -641,6 +650,9 @@ export function launchChat(options: ChatLaunchOptions): Instance {
   const bridge: ChatBridge = { approval: null, onEvent: null };
   // /model hot-swaps update this, so resumed sessions inherit the chosen provider.
   let currentProvider = options.provider;
+  // Skills are discovered once at launch (builtin + workspace + Claude Code dirs)
+  // and shared by the session (catalog + use_skill tool) and the /skills listing.
+  const skills = loadSkills(options.cwd);
   const makeSession = (
     resumeFrom?: { sessionId: string; messages: Anthropic.Beta.BetaMessageParam[] },
   ): ChatSession =>
@@ -653,6 +665,7 @@ export function launchChat(options: ChatLaunchOptions): Instance {
         bridge.onEvent?.(event);
       },
       persist: options.persist === true,
+      skills,
       ...(resumeFrom !== undefined ? { resumeFrom } : {}),
       ...(options.contextWindow !== undefined ? { contextWindow: options.contextWindow } : {}),
       ...(options.extraTools !== undefined ? { extraTools: options.extraTools } : {}),
@@ -666,7 +679,7 @@ export function launchChat(options: ChatLaunchOptions): Instance {
       persisted={options.persist === true}
       providerName={options.providerName}
       catalog={options.catalog ?? [{ name: options.providerName, provider: options.provider }]}
-      skills={loadSkills(options.cwd)}
+      skills={skills}
       mcpNotes={options.mcpNotes ?? []}
       onProviderSwitch={(entry) => {
         if (entry.provider !== undefined) currentProvider = entry.provider;
