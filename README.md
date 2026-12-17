@@ -65,9 +65,13 @@ shepherd gate                   # runs the gates, prints the verdict
 
 `shepherd chat` — or bare `shepherd` on a TTY — opens an ink-based coding session:
 
-- **Tools:** the same four workspace tools as the fix loop — `read_file`, `write_file`,
-  `edit_file`, `run_command` — rooted at your working directory — plus any tools your
-  configured MCP servers expose (see below).
+- **Tools:** the workspace tools — `read_file`, `write_file`, `edit_file`, `run_command`,
+  `glob`, `grep` — rooted at your working directory — plus session tools: `task`
+  (delegate a self-contained subtask to a subagent with its own conversation), `todo`
+  (keep a working checklist for multi-step tasks), `web_fetch` (read public web content —
+  private/local hosts are blocked, HTML is stripped to text), and `question` (ask you a
+  decision when the agent genuinely needs one; offered only when the host can present it,
+  never in `--print` mode). Also any tools your configured MCP servers expose (see below).
 - **Streaming:** the reply renders live as the model produces it.
 - **Permissions:** safe commands (`ls`, `cat`, `grep`, `git status`, `bun test`, …) run
   without asking. Anything else a config rule marks `ask` — or any command not in the safe
@@ -283,6 +287,16 @@ timeout) error**. Aggregation is `halt > deny > error > allow`. Pre-gate hooks g
 deny fails the run, halt skips the pipeline entirely (`needs-human`), error routes to a human —
 a hook that could not run is never a silent pass. Post-gate hooks run after the verdict is
 recorded and **cannot change it** — annotation only, recorded in the rollout.
+
+**Per-tool hooks (chat).** `hooks.preToolUse` gates every agent tool call — fail-closed:
+error, timeout, or unexpected exit is a deny, and exit 49 blocks the call. Exit 0 reads a
+stdout JSON (`hookSpecificOutput`) that can allow/deny/ask the call, patch the tool input
+(`updatedInput` — shallow-merged across hooks in order), or attach context
+(`additionalContext`); exit 2 denies with its stderr fed back to the model. Aggregation
+across hooks is `deny > ask > allow` — a rewrite never survives a deny. `hooks.postToolUse`
+is advisory: it runs after execution, exit-2 stderr is fed back to the model as a
+self-correction channel, and the outcome cannot change. Same `{command, timeoutMs}` entries
+and exit-code protocol as the gate hooks.
 
 **Advanced testing.** `gates.advanced` runs any fuzz/property/mutation command as an evidence
 stage (`advanced-tests`), same fail-closed semantics as the other command gates.

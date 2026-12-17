@@ -78,6 +78,14 @@ hooks:                    # M4 — run-level hooks (Claude Code-compatible proto
   postGate:               # annotation only — runs after the verdict is recorded
     - command: "bun run notify:gate"    # cannot change the verdict; recorded in rollout
       timeoutMs: 15000
+  # Per-tool hooks (chat) — same entries + exit-code protocol:
+  # preToolUse:           # gates every agent tool call — fail-closed (error/timeout
+  #   - command: "bun run check:tool"   # /unexpected exit = deny; exit 49 blocks;
+  #     timeoutMs: 15000               # exit 0 JSON can allow/deny/ask, patch input
+                          # (updatedInput), attach context; exit 2 denies w/ stderr
+  # postToolUse:          # advisory — runs after execution; exit 2 stderr is fed
+  #   - command: "bun run log:tool"    # back to the model; cannot change the outcome
+  #     timeoutMs: 15000
 
 approvers: []             # M4 — override approvers (required for `shepherd override`)
 
