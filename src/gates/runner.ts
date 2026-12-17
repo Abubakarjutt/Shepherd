@@ -31,6 +31,13 @@ export interface RunResult {
   durationMs: number;
   /** stdout+stderr merged, truncated to the last EXCERPT_LIMIT chars. */
   output: string;
+  /**
+   * Raw, unmerged stdout — tool hooks parse this for structured JSON
+   * (`hookSpecificOutput`); kept whole so the JSON stays parseable.
+   */
+  stdout: string;
+  /** Raw, unmerged stderr — exit-2 deny reasons and post-hook feedback live here. */
+  stderr: string;
   /** Present when the runner itself failed (spawn error, docker missing...). */
   error?: string;
 }
@@ -104,6 +111,8 @@ async function spawnTracked(argv: string[], cwd: string, timeoutMs: number, stdi
       timedOut: false,
       durationMs: Date.now() - start,
       output: "",
+      stdout: "",
+      stderr: "",
       error: `failed to spawn: ${err instanceof Error ? err.message : String(err)}`,
     };
   }
@@ -146,9 +155,9 @@ async function spawnTracked(argv: string[], cwd: string, timeoutMs: number, stdi
   const durationMs = Date.now() - start;
 
   if (timedOut) {
-    return { ok: true, exitCode: null, timedOut: true, durationMs, output };
+    return { ok: true, exitCode: null, timedOut: true, durationMs, output, stdout, stderr };
   }
-  return { ok: true, exitCode: exitCode ?? null, timedOut: false, durationMs, output };
+  return { ok: true, exitCode: exitCode ?? null, timedOut: false, durationMs, output, stdout, stderr };
 }
 
 // ── Public entry ─────────────────────────────────────────────────────────
@@ -175,6 +184,8 @@ export async function runCommand(command: string, opts: RunOptions): Promise<Run
       timedOut: false,
       durationMs: 0,
       output: "",
+      stdout: "",
+      stderr: "",
       error:
         'sandbox.mode is "docker" but no image is configured — set sandbox.image ' +
         "(e.g. bun:1.3, node:22, python:3.12) or use --sandbox local",
@@ -187,6 +198,8 @@ export async function runCommand(command: string, opts: RunOptions): Promise<Run
       timedOut: false,
       durationMs: 0,
       output: "",
+      stdout: "",
+      stderr: "",
       error: "docker is not available on this runner — install docker or use --sandbox local",
     };
   }

@@ -50,7 +50,7 @@ const COMMAND_GATE_KEYS = new Set(["command", "timeoutMs"]);
 const SECURITY_KEYS = new Set(["enabled", "sast", "allowlist"]);
 const COVERAGE_KEYS = new Set(["enabled", "command", "timeoutMs", "minOverall", "minDiff"]);
 const AIREVIEW_KEYS = new Set(["enabled", "criteria"]);
-const HOOKS_KEYS = new Set(["preGate", "postGate"]);
+const HOOKS_KEYS = new Set(["preGate", "postGate", "preToolUse", "postToolUse"]);
 const HOOK_ENTRY_KEYS = new Set(["command", "timeoutMs"]);
 const SANDBOX_KEYS = new Set(["mode", "image", "network", "timeoutMs"]);
 const FIXLOOP_KEYS = new Set(["enabled", "maxIterations", "loopWindow", "loopMaxRepeats", "tokenBudget", "wallClockTimeoutMs"]);
@@ -295,12 +295,17 @@ export function validateConfig(raw: Record<string, unknown>, path = "<config>"):
     }
   }
 
-  // hooks (M4 — run-level, Claude Code-compatible exit-code protocol)
+  // hooks (M4 run-level + tool-level PreToolUse/PostToolUse — Claude Code-compatible exit-code protocol)
   if (raw.hooks !== undefined) {
     const rec = asMapping(raw.hooks, `${path}:hooks`);
     assertKeys(rec, HOOKS_KEYS, `${path}:hooks`);
-    const hooks: { preGate?: HookEntry[]; postGate?: HookEntry[] } = {};
-    for (const key of ["preGate", "postGate"] as const) {
+    const hooks: {
+      preGate?: HookEntry[];
+      postGate?: HookEntry[];
+      preToolUse?: HookEntry[];
+      postToolUse?: HookEntry[];
+    } = {};
+    for (const key of ["preGate", "postGate", "preToolUse", "postToolUse"] as const) {
       const v = rec[key];
       if (v === undefined) continue;
       if (!Array.isArray(v)) {
@@ -513,12 +518,16 @@ gates:
   #     - "maintainability"
   #     - "security"
 
-# hooks:               # run-level hooks (M4) — Claude Code-compatible protocol:
+# hooks:               # run-level + tool-level hooks — Claude Code-compatible protocol:
 #   preGate:             # JSON context on stdin; exit 0 allow · 2 deny (blocks) · 49 halt · other = error
 #     - command: "bun run checks:policy"
 #       timeoutMs: 60000   # optional; hooks default to 60s
 #   postGate:            # annotation only — runs after the verdict, never changes it
 #     - command: "bun run checks:annotate"
+#   preToolUse:          # gates EVERY agent tool call — fail-closed (error/timeout/unexpected exit = deny);
+#     - command: "bun run checks:guard-tool"   # stdout JSON may allow/deny/ask, rewrite input, add context
+#   postToolUse:         # advisory — runs after execution; exit 2 stderr is fed back to the model
+#     - command: "bun run checks:annotate-tool"
 
 fixLoop:               # bounded auto-fix loop on fail verdicts (M2)
   enabled: true

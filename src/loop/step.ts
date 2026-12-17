@@ -12,6 +12,9 @@
  *  - permission policy gates every execution; denials are fed back as
  *    CorrectedError-style feedback; interactive runs (M5 chat) route `ask`
  *    decisions to the user through the approval seam
+ *  - per-tool hooks (PreToolUse/PostToolUse) gate every call BEFORE the
+ *    permission gate — fail-closed — and may rewrite input, demand approval,
+ *    or annotate the result the model sees
  *  - connection drops re-issue the turn (cap 2 consecutive); typed API errors
  *    are not retried here — the SDK's maxRetries already handles transients
  */
@@ -22,6 +25,8 @@ import type { Provider } from "../providers";
 import { ProviderError } from "../providers";
 import type { ToolExecutor } from "../tools";
 import { validateToolInput } from "../tools";
+import type { ToolHookConfig, ToolHookResult } from "../hooks/tools";
+import { runPreToolHooks, runPostToolHooks } from "../hooks/tools";
 import { decisionFeedback, evaluatePermission } from "../permissions/policy";
 import { LoopGuards, toolCallFingerprint } from "./guards";
 import * as history from "./history";
@@ -54,6 +59,8 @@ export interface AgentTurnOptions {
   approval?: (request: ApprovalRequest) => Promise<boolean>;
   /** M6 live display: provider streams assistant TEXT deltas through here as they arrive. */
   onDelta?: (text: string) => void;
+  /** Per-tool hooks (PreToolUse/PostToolUse) — Claude Code-compatible; pre-tool-use is fail-closed. */
+  toolHooks?: ToolHookConfig;
 }
 
 export interface AgentTurnResult {
@@ -68,7 +75,7 @@ const now = (): string => new Date().toISOString();
 export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurnResult> {
   const {
     provider, system, messages, tools, permissions, guards, runId, sessionId, onEvent,
-    interactive, permissionMode, approval, onDelta,
+    interactive, permissionMode, approval, onDelta, toolHooks,
   } = options;
   const maxRetries = options.maxConsecutiveRetries ?? 2;
   const toolDefs: Anthropic.Beta.BetaTool[] = tools.map((t) => t.definition);
@@ -175,6 +182,8 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
               interactive: interactive === true,
               mode: permissionMode,
               approval,
+              ...(toolHooks !== undefined ? { toolHooks } : {}),
+              sessionId,
             }),
           );
         }
@@ -210,7 +219,15 @@ async function executeToolCall(
   permissions: readonly PermissionRule[],
   runId: string,
   onEvent?: (event: SessionEvent) => void,
-  execCtx?: { interactive: boolean; mode?: PermissionMode; approval?: (request: ApprovalRequest) => Promise<boolean> },
+  execCtx?: {
+    interactive: boolean;
+    mode?: PermissionMode;
+    approval?: (request: ApprovalRequest) => Promise<boolean>;
+    /** Per-tool hook config (cwd + sandbox come from the caller's execution context). */
+    toolHooks?: ToolHookConfig;
+    /** Session id handed to hooks via stdin. */
+    sessionId: string;
+  },
 ): Promise<Anthropic.Beta.BetaToolResultBlockParam> {
   const tool = tools.find((t) => t.name === block.name);
   if (tool === undefined) {
@@ -234,7 +251,7 @@ async function executeToolCall(
     return errorResult(block.id, validationError);
   }
 
-  const resource = toolResource(block.name, block.input);
+  let resource = toolResource(block.name, block.input);
   // Emit the call with a display summary (command/path) BEFORE the gate — the
   // TUI renders what the agent is attempting, including denied attempts.
   onEvent?.({
@@ -244,6 +261,69 @@ async function executeToolCall(
     ...(resource !== "" ? { inputSummary: truncateSummary(resource) } : {}),
     at: now(),
   });
+
+  // ── PreToolUse hooks (fail-closed, Claude Code-compatible) ─────────────
+  // They run BEFORE the permission gate: a hook deny short-circuits the call,
+  // and rewrites merge into the input that executes AND that the gate matches.
+  let input = block.input;
+  let preContext: string | undefined;
+  const toolHooks = execCtx?.toolHooks;
+  if (toolHooks !== undefined && (toolHooks.pre ?? []).length > 0) {
+    const pre = await runPreToolHooks(
+      {
+        toolName: block.name,
+        toolInput: block.input,
+        cwd: toolHooks.cwd,
+        ...(execCtx?.sessionId !== undefined ? { sessionId: execCtx.sessionId } : {}),
+      },
+      toolHooks,
+    );
+    emitHookEvents(onEvent, runId, "pre-tool-use", pre.results);
+    if (pre.shouldBlock) {
+      onEvent?.({ type: "tool.result", runId, tool: block.name, ok: false, at: now() });
+      return errorResult(block.id, `blocked by PreToolUse hook: ${pre.reason ?? "denied"}`);
+    }
+    // Rewrites: shallow-merge over the model's input, re-validate against the
+    // tool schema, and recompute the permission resource — the gate must match
+    // what ACTUALLY executes, not what the model asked for.
+    if (pre.updatedInput !== undefined) {
+      const merged = {
+        ...(block.input as Record<string, unknown>),
+        ...(pre.updatedInput as Record<string, unknown>),
+      };
+      const rewriteError = validateToolInput(tool.definition.input_schema, merged);
+      if (rewriteError !== null) {
+        onEvent?.({ type: "tool.result", runId, tool: block.name, ok: false, at: now() });
+        return errorResult(block.id, `blocked by PreToolUse hook: updatedInput failed validation — ${rewriteError}`);
+      }
+      input = merged;
+      resource = toolResource(block.name, input);
+    }
+    if (pre.decision === "ask") {
+      if (execCtx?.approval !== undefined) {
+        const granted = await execCtx.approval({
+          tool: block.name,
+          resource,
+          reason: pre.reason ?? "a PreToolUse hook requires user approval for this action",
+        });
+        if (!granted) {
+          onEvent?.({ type: "tool.result", runId, tool: block.name, ok: false, at: now() });
+          return errorResult(
+            block.id,
+            "the user declined this action (a PreToolUse hook required approval). Do not retry it; find another way within policy, or stop and explain why the task cannot proceed.",
+          );
+        }
+      } else {
+        // Unattended run: ask degrades to deny — fail-closed, never a silent pass.
+        onEvent?.({ type: "tool.result", runId, tool: block.name, ok: false, at: now() });
+        return errorResult(
+          block.id,
+          `blocked by PreToolUse hook: ${pre.reason ?? "hook requires user approval, but this run has no approval seam"}`,
+        );
+      }
+    }
+    if (pre.additionalContext !== undefined) preContext = pre.additionalContext;
+  }
 
   // Permission gate before execution (policy-as-config; unattended ask→deny,
   // interactive ask→user via the approval seam).
@@ -276,15 +356,91 @@ async function executeToolCall(
   }
 
   try {
-    const result = await tool.execute(block.input);
+    const result = await tool.execute(input);
     onEvent?.({ type: "tool.result", runId, tool: block.name, ok: !result.isError, at: now() });
-    const base = { tool_use_id: block.id, type: "tool_result" as const, content: result.content };
-    return result.isError === true ? { ...base, is_error: true } : base;
+    return await withPostHooks(block, input, result.content, result.isError === true, preContext, execCtx, runId, onEvent);
   } catch (err) {
     // Unexpected tool failures come back as is_error results too — the model
-    // gets a chance to correct; failed tools are never dropped.
+    // gets a chance to correct; failed tools are never dropped. Post hooks run
+    // on BOTH paths (advisory: they annotate, never undo).
     onEvent?.({ type: "tool.result", runId, tool: block.name, ok: false, at: now() });
-    return errorResult(block.id, err instanceof Error ? err.message : String(err));
+    return await withPostHooks(
+      block,
+      input,
+      err instanceof Error ? err.message : String(err),
+      true,
+      preContext,
+      execCtx,
+      runId,
+      onEvent,
+    );
+  }
+}
+
+/**
+ * Shape the final tool_result, annotating it with hook context:
+ *  - pre-tool-use `additionalContext` (what the hook wanted the model to know)
+ *  - post-tool-use `additionalContexts` + `feedbackMessage` (advisory)
+ * Hooks see the RAW tool output; annotations are appended for the model.
+ */
+async function withPostHooks(
+  block: Anthropic.Beta.BetaToolUseBlock,
+  input: unknown,
+  content: string,
+  isError: boolean,
+  preContext: string | undefined,
+  execCtx: { sessionId: string; toolHooks?: ToolHookConfig } | undefined,
+  runId: string,
+  onEvent?: (event: SessionEvent) => void,
+): Promise<Anthropic.Beta.BetaToolResultBlockParam> {
+  let annotated =
+    preContext !== undefined ? `${content}\n\n[pre-tool-use context]\n${preContext}` : content;
+  const toolHooks = execCtx?.toolHooks;
+  if (toolHooks !== undefined && (toolHooks.post ?? []).length > 0) {
+    const post = await runPostToolHooks(
+      {
+        toolName: block.name,
+        toolInput: input,
+        // Context field names are camelCase; runPostToolHooks maps them to
+        // the tool_response / tool_error stdin fields itself.
+        ...(isError ? { toolError: content } : { toolResponse: content }),
+        cwd: toolHooks.cwd,
+        ...(execCtx?.sessionId !== undefined ? { sessionId: execCtx.sessionId } : {}),
+      },
+      toolHooks,
+    );
+    emitHookEvents(onEvent, runId, "post-tool-use", post.results);
+    for (const ctx of post.additionalContexts ?? []) {
+      annotated += `\n\n[post-tool-use context]\n${ctx}`;
+    }
+    if (post.feedbackMessage !== undefined) {
+      annotated += `\n\n[post-tool-use feedback]\n${post.feedbackMessage}`;
+    }
+  }
+  const base = { tool_use_id: block.id, type: "tool_result" as const, content: annotated };
+  return isError ? { ...base, is_error: true } : base;
+}
+
+/** Record each tool-hook outcome as a hook SessionEvent (audit trail). */
+function emitHookEvents(
+  onEvent: ((event: SessionEvent) => void) | undefined,
+  runId: string,
+  event: "pre-tool-use" | "post-tool-use",
+  results: ToolHookResult[],
+): void {
+  for (const r of results) {
+    const excerpt = r.outputExcerpt !== undefined ? r.outputExcerpt : r.error;
+    onEvent?.({
+      type: "hook",
+      runId,
+      event,
+      command: r.command,
+      decision: r.decision,
+      exitCode: r.exitCode,
+      durationMs: r.durationMs,
+      ...(excerpt !== undefined ? { outputExcerpt: excerpt } : {}),
+      at: now(),
+    });
   }
 }
 

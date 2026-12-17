@@ -112,6 +112,8 @@ export interface PreToolUseOutcome {
   /** hooks may rewrite tool input (shallow-merge JSON patch) */
   updatedInput?: unknown;
   reason?: string;
+  /** Claude Code `additionalContext` — injected into the tool result the model sees. */
+  additionalContext?: string;
 }
 
 export interface PostToolUseOutcome {
@@ -134,6 +136,15 @@ export interface StopOutcome {
 
 /** Hook events around a gate run: pre-gate can block, post-gate annotates. */
 export type HookEventId = "pre-gate" | "post-gate";
+
+/**
+ * Tool-level hook events (Claude Code-compatible): PreToolUse runs before a
+ * tool call and can allow / deny / ask / rewrite the input; PostToolUse runs
+ * after execution and annotates (feedback + additional context). Fail-closed:
+ * a pre-tool-use hook that errored, timed out, or exited unexpectedly denies
+ * the call — a policy check that could not run is never a silent pass.
+ */
+export type ToolHookEventId = "pre-tool-use" | "post-tool-use";
 
 /**
  * Per-command hook decision — Claude Code exit-code protocol:
@@ -167,13 +178,14 @@ export type SessionEvent =
       at: string;
     }
   | { type: "fix.iteration"; runId: string; n: number; at: string }
-  /** One hook command's outcome (design §1 — Claude Code-compatible protocol). */
+  /** One hook command's outcome (design §1 — Claude Code-compatible protocol).
+   *  Tool-level hooks additionally record an "ask" decision (JSON permissionDecision). */
   | {
       type: "hook";
       runId: string;
-      event: HookEventId;
+      event: HookEventId | ToolHookEventId;
       command: string;
-      decision: HookDecisionResult;
+      decision: HookDecisionResult | "ask";
       exitCode: number | null;
       durationMs: number;
       outputExcerpt?: string;
@@ -269,8 +281,15 @@ export interface ShepherdConfig {
     };
     aiReview?: { enabled: boolean; criteria?: string[] };
   };
-  /** Run-level hooks (M4): pre-gate can block the run, post-gate annotates. */
-  hooks?: { preGate?: HookEntry[]; postGate?: HookEntry[] };
+  /** Run-level hooks (M4): pre-gate can block the run, post-gate annotates.
+   *  Tool-level hooks (Claude Code-compatible): preToolUse gates every agent
+   *  tool call (fail-closed), postToolUse feeds back after execution. */
+  hooks?: {
+    preGate?: HookEntry[];
+    postGate?: HookEntry[];
+    preToolUse?: HookEntry[];
+    postToolUse?: HookEntry[];
+  };
   sandbox?: SandboxConfig;
   enforcement?: EnforcementMode;
   permissions: PermissionRule[];

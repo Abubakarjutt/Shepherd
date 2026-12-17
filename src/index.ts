@@ -34,6 +34,7 @@ import type { Spec } from "./specs/parser";
 import type {
   Evidence,
   GateVerdict,
+  HookEntry,
   OverrideRecord,
   PermissionRule,
   SandboxConfig,
@@ -970,6 +971,14 @@ async function stopMcpServers(clients: McpServerClient[]): Promise<void> {
   }
 }
 
+/** Per-tool hooks for chat (PreToolUse/PostToolUse) — undefined when neither list is configured. */
+function chatToolHooks(config: ShepherdConfig): { pre?: HookEntry[]; post?: HookEntry[] } | undefined {
+  const pre = config.hooks?.preToolUse ?? [];
+  const post = config.hooks?.postToolUse ?? [];
+  if (pre.length === 0 && post.length === 0) return undefined;
+  return { ...(pre.length > 0 ? { pre } : {}), ...(post.length > 0 ? { post } : {}) };
+}
+
 /** M6 /model catalog: every configured provider, resolution failures carried as notes. */
 function buildProviderCatalog(config: ShepherdConfig): { name: string; provider?: Provider; note?: string }[] {
   const catalog: { name: string; provider?: Provider; note?: string }[] = [];
@@ -1014,6 +1023,7 @@ async function cmdChat(opts: CliOptions): Promise<void> {
   const mcp = await startMcpServers(config);
   const resumeFrom = await loadResume(opts, cwd, mcp.clients);
   const { launchChat } = await import("./chat/tui");
+  const toolHooks = chatToolHooks(config);
   const instance = launchChat({
     provider: resolved.provider,
     providerName: resolved.name,
@@ -1026,6 +1036,7 @@ async function cmdChat(opts: CliOptions): Promise<void> {
     extraTools: mcp.extraTools,
     catalog: buildProviderCatalog(config),
     mcpNotes: mcp.notes,
+    ...(toolHooks !== undefined ? { toolHooks } : {}),
   });
   await instance.waitUntilExit();
   await stopMcpServers(mcp.clients);
@@ -1044,6 +1055,7 @@ async function cmdChatPrint(opts: CliOptions): Promise<void> {
   const mcp = await startMcpServers(config);
   const resumeFrom = await loadResume(opts, cwd, mcp.clients);
   const { ChatSession } = await import("./chat/session");
+  const toolHooks = chatToolHooks(config);
   const session = new ChatSession({
     provider: resolved.provider,
     cwd,
@@ -1052,6 +1064,7 @@ async function cmdChatPrint(opts: CliOptions): Promise<void> {
     ...(resumeFrom !== undefined ? { resumeFrom } : {}),
     ...(resolved.contextWindow !== undefined ? { contextWindow: resolved.contextWindow } : {}),
     extraTools: mcp.extraTools,
+    ...(toolHooks !== undefined ? { toolHooks } : {}),
   });
   log(`session: ${session.sessionId} (saved under .shepherd/sessions/ — resume with --resume ${session.sessionId})`);
   const mark = session.messages.length;

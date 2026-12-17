@@ -19,6 +19,7 @@
 
 import type { Evidence, SessionEvent, ShepherdConfig } from "../types";
 import type { Provider } from "../providers";
+import type { ToolHookConfig } from "../hooks/tools";
 import { workspaceTools } from "../tools";
 import { LoopGuards } from "./guards";
 import { runAgentTurn } from "./step";
@@ -91,6 +92,15 @@ export async function runFixLoop(options: FixLoopOptions): Promise<FixLoopResult
   const sandbox = config.sandbox ?? { mode: "local" as const, network: "none" as const };
   const guards = new LoopGuards(fixConfig);
   const tools = workspaceTools({ root: cwd, sandbox });
+  // Per-tool hooks (config): preToolUse gates every call (fail-closed),
+  // postToolUse annotates results. Hook SessionEvents flow through onEvent,
+  // so cmdGate gets the audit log for free.
+  const preToolUse = config.hooks?.preToolUse ?? [];
+  const postToolUse = config.hooks?.postToolUse ?? [];
+  const toolHooks: ToolHookConfig | undefined =
+    preToolUse.length + postToolUse.length > 0
+      ? { pre: preToolUse, post: postToolUse, cwd, sandbox }
+      : undefined;
   const sessionId = crypto.randomUUID();
   const messages = history.buildInitialMessages(buildFixPrompt(failedEvidence));
   let iterations = 0;
@@ -110,6 +120,7 @@ export async function runFixLoop(options: FixLoopOptions): Promise<FixLoopResult
       runId,
       sessionId,
       onEvent,
+      ...(toolHooks !== undefined ? { toolHooks } : {}),
     });
 
     if (turn.status !== "completed") {

@@ -288,6 +288,25 @@ test("hooks.preGate must be an array", () => {
   expect(() => validateConfig({ hooks: { preGate: "exit 2" } })).toThrow(/expected an array/);
 });
 
+test("hooks.preToolUse/postToolUse accepted and parsed (per-tool hook substrate)", async () => {
+  const p = await writeConfig(
+    "hooks-tool.yaml",
+    `hooks:
+  preToolUse:
+    - command: "check-policy"
+      timeoutMs: 5000
+  postToolUse:
+    - command: "annotate"
+`,
+  );
+  const c = loadConfig(p);
+  expect(c.hooks?.preToolUse).toEqual([{ command: "check-policy", timeoutMs: 5000 }]);
+  expect(c.hooks?.postToolUse).toEqual([{ command: "annotate" }]);
+  // Same entry validation as gate hooks: command required, strict keys, array shape.
+  expect(() => validateConfig({ hooks: { preToolUse: [{ command: "x", timeout: 5 }] } })).toThrow(ConfigError);
+  expect(() => validateConfig({ hooks: { postToolUse: "exit 2" } })).toThrow(/expected an array/);
+});
+
 test("approvers parsed as a string array, defaulting to empty", async () => {
   const p = await writeConfig("approvers.yaml", "approvers:\n  - alice\n  - bob\n");
   expect(loadConfig(p).approvers).toEqual(["alice", "bob"]);

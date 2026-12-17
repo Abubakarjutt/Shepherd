@@ -25,7 +25,7 @@
  */
 
 import type Anthropic from "@anthropic-ai/sdk";
-import type { ApprovalRequest, FixLoopConfig, PermissionMode, PermissionRule, SessionEvent } from "../types";
+import type { ApprovalRequest, FixLoopConfig, HookEntry, PermissionMode, PermissionRule, SessionEvent } from "../types";
 import { ConfigError, parsePermissionRules } from "../config";
 import type { Provider } from "../providers";
 import type { ToolExecutor } from "../tools";
@@ -72,6 +72,12 @@ export interface ChatSessionOptions {
    * demand — so only skills relevant to a task enter the context.
    */
   skills?: Skill[];
+  /**
+   * Per-tool hooks (PreToolUse/PostToolUse) from config. The session runs them
+   * under its own local/no-network sandbox (hooks are harness-side policy, not
+   * agent tools — they never get the network).
+   */
+  toolHooks?: { pre?: HookEntry[]; post?: HookEntry[] };
 }
 
 /** Per-send guard defaults: one user task = one bounded budget. */
@@ -148,6 +154,7 @@ export class ChatSession {
   private readonly cwd: string;
   private readonly persist: boolean;
   private readonly contextWindow: number;
+  private readonly toolHooks: { pre?: HookEntry[]; post?: HookEntry[] } | undefined;
 
   get sessionId(): string {
     return this._sessionId;
@@ -177,6 +184,7 @@ export class ChatSession {
     this.cwd = options.cwd;
     this.persist = options.persist === true;
     this.contextWindow = options.contextWindow ?? DEFAULT_CONTEXT_WINDOW;
+    this.toolHooks = options.toolHooks;
     this.messages.push(...(options.resumeFrom?.messages ?? []));
 
     // AGENTS.md / CLAUDE.md discovery (M6): project context is injected under
@@ -278,6 +286,17 @@ export class ChatSession {
         permissionMode: this.currentMode,
         ...(this.approval !== undefined ? { approval: this.approval } : {}),
         ...(onDelta !== undefined ? { onDelta } : {}),
+        // Tool hooks run under the session's sandbox — local, no network —
+        // regardless of what the workspace tools were configured with.
+        ...(this.toolHooks !== undefined
+          ? {
+              toolHooks: {
+                ...this.toolHooks,
+                sandbox: { mode: "local" as const, network: "none" as const },
+                cwd: this.cwd,
+              },
+            }
+          : {}),
       });
     } finally {
       // Portability: thinking blocks never survive into stored/resumable history.

@@ -38,7 +38,7 @@ import type { Instance } from "ink";
 import stringWidth from "string-width";
 import wrapAnsi from "wrap-ansi";
 import type Anthropic from "@anthropic-ai/sdk";
-import type { ApprovalRequest, PermissionMode, PermissionRule, SessionEvent } from "../types";
+import type { ApprovalRequest, HookEntry, PermissionMode, PermissionRule, SessionEvent } from "../types";
 import type { Provider } from "../providers";
 import type { ToolExecutor } from "../tools";
 import { ChatSession } from "./session";
@@ -87,6 +87,8 @@ export interface ChatLaunchOptions {
   catalog?: ProviderCatalogEntry[];
   /** M6: startup notes (MCP servers that failed, tool counts…). */
   mcpNotes?: string[];
+  /** Per-tool hooks (PreToolUse/PostToolUse) from config — every session runs them. */
+  toolHooks?: { pre?: HookEntry[]; post?: HookEntry[] };
 }
 
 type ViewItem = {
@@ -864,6 +866,7 @@ export function launchChat(options: ChatLaunchOptions): Instance {
       ...(resumeFrom !== undefined ? { resumeFrom } : {}),
       ...(options.contextWindow !== undefined ? { contextWindow: options.contextWindow } : {}),
       ...(options.extraTools !== undefined ? { extraTools: options.extraTools } : {}),
+      ...(options.toolHooks !== undefined ? { toolHooks: options.toolHooks } : {}),
     });
   const instance = render(
     <ChatApp
