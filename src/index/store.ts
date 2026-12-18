@@ -6,9 +6,15 @@
  * files, a content hash confirms the rest, and only genuinely changed files are
  * re-parsed. `ensureFresh()` mutates + saves; `check()` only reports (the CI
  * gate); `build()` forces a full re-parse.
+ *
+ * Candidate enumeration is git-aware: in a git repo the index covers exactly
+ * the files git shows (tracked + untracked-but-not-ignored), so vendored
+ * clones, build output, and other gitignored material never pollute retrieval.
+ * Non-git workspaces fall back to a bounded filesystem walk.
  */
 
-import { readdir, readFile, stat, mkdir, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { readdir, readFile, stat, lstat, mkdir, writeFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { createHash } from "node:crypto";
 import { parseFile, languageForPath } from "./parser";
@@ -36,6 +42,60 @@ interface Candidate {
 
 function hashContent(content: string): string {
   return createHash("sha1").update(content, "utf8").digest("hex");
+}
+
+/**
+ * Files git would show for this workspace: tracked (cached) + untracked but not
+ * ignored, NUL-separated for exact paths. Returns null when the workspace is
+ * not a git repo (no .git at the root) or git fails — the caller then falls
+ * back to the filesystem walk.
+ */
+async function gitListedFiles(root: string): Promise<string[] | null> {
+  if (!existsSync(join(root, ".git"))) return null;
+  try {
+    const proc = Bun.spawn({
+      cmd: ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+      cwd: root,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const out = await new Response(proc.stdout).text();
+    const code = await proc.exited;
+    if (code !== 0) return null;
+    return out.split("\0").filter((p) => p.length > 0);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Index candidates: git-visible files when the workspace is a git repo
+ * (respecting .gitignore), otherwise the bounded walk. Both paths apply the
+ * same grammar/size/skip-dir filters, so the indexed set is consistent.
+ */
+async function* candidates(root: string): AsyncGenerator<Candidate> {
+  const listed = await gitListedFiles(root);
+  if (listed === null) {
+    yield* walkCandidates(root);
+    return;
+  }
+  let seen = 0;
+  for (const relPath of listed) {
+    if (seen >= MAX_SCAN_FILES) return;
+    if (languageForPath(relPath) === null) continue; // no grammar
+    if (relPath.split("/").some((seg) => SKIP_DIRS.has(seg))) continue; // same noise dirs as the walk
+    const abs = join(root, relPath);
+    let s;
+    try {
+      s = await lstat(abs); // lstat: symlinks are never indexed (walk parity)
+    } catch {
+      continue; // listed but missing on disk
+    }
+    if (!s.isFile()) continue;
+    if (s.size > MAX_SCAN_FILE_BYTES) continue; // too large to index
+    seen++;
+    yield { relPath, absPath: abs, sizeBytes: s.size, mtimeMs: s.mtimeMs };
+  }
 }
 
 /** Walk the workspace, yielding metadata for grammar-supported, reasonably-sized files. */
@@ -126,7 +186,7 @@ export class CodeIndex {
     const stale: string[] = [];
     let fresh = 0;
 
-    for await (const cand of walkCandidates(this.root)) {
+    for await (const cand of candidates(this.root)) {
       onDisk.add(cand.relPath);
       const existing = this.doc?.files[cand.relPath];
 
@@ -153,7 +213,7 @@ export class CodeIndex {
       }
 
       const result = await parseFile(cand.relPath, content);
-      if (result === null) continue; // no grammar (shouldn't happen; walk filters)
+      if (result === null) continue; // no grammar (shouldn't happen; candidates filters)
       stale.push(cand.relPath);
       files[cand.relPath] = {
         path: cand.relPath,
@@ -192,14 +252,14 @@ export class CodeIndex {
     if (this.doc === null) {
       // Nothing indexed yet — everything on disk would be stale.
       let onDisk = 0;
-      for await (const _ of walkCandidates(this.root)) onDisk++;
+      for await (const _ of candidates(this.root)) onDisk++;
       return { ok: false, stale: [], removed: [], fresh: 0, indexedFiles: 0 };
     }
     const stale: string[] = [];
     const onDisk = new Set<string>();
     let fresh = 0;
 
-    for await (const cand of walkCandidates(this.root)) {
+    for await (const cand of candidates(this.root)) {
       onDisk.add(cand.relPath);
       const existing = this.doc.files[cand.relPath];
       if (existing === undefined) {

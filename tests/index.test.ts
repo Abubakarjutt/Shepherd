@@ -206,6 +206,28 @@ test("CodeIndex.check reports not-built when no index exists", async () => {
   expect(check.indexedFiles).toBe(0);
 });
 
+test("CodeIndex indexes git-visible files and skips gitignored dirs", async () => {
+  const ws = makeWorkspace();
+  // Simulate the research/repos/ pollution case: a cloned reference repo dir,
+  // gitignored, that the raw walk would happily index.
+  writeFileSync(join(ws, ".gitignore"), "research/\n");
+  mkdirSync(join(ws, "research/repos"), { recursive: true });
+  writeFileSync(join(ws, "research/repos/cloned.ts"), "export function cloned(): void {}\n");
+  const init = Bun.spawn({ cmd: ["git", "init", "-q"], cwd: ws, stdout: "pipe", stderr: "pipe" });
+  await init.exited;
+
+  const index = new CodeIndex(ws);
+  await index.build();
+  const doc = index.getDoc();
+  // Untracked-but-not-ignored files are indexed (--others --exclude-standard).
+  expect(doc?.files["src/util.ts"]).toBeDefined();
+  expect(doc?.files["src/app.py"]).toBeDefined();
+  // Ignored material never enters the index — and check() agrees it is fresh.
+  expect(doc?.files["research/repos/cloned.ts"]).toBeUndefined();
+  expect(Object.keys(doc?.files ?? {}).every((p) => !p.startsWith("research/"))).toBe(true);
+  expect((await index.check()).ok).toBe(true);
+});
+
 // ── query ───────────────────────────────────────────────────────────────
 
 test("findCode ranks symbol matches and accounts source tokens", async () => {
