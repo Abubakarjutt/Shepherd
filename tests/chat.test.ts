@@ -647,7 +647,7 @@ test("chat: session exposes the task tool alongside the workspace tools", async 
   expect(names).toContain("run_command");
   expect(names).toContain("todo");
   expect(names).toContain("web_fetch");
-  expect(names.length).toBe(9); // 6 workspace + task + todo + web_fetch (no skills, no question seam)
+  expect(names.length).toBe(13); // 10 workspace (incl. 4 index) + task + todo + web_fetch (no skills, no question seam)
 });
 
 test("chat: the question tool is offered only when a question seam is present", async () => {
@@ -664,7 +664,7 @@ test("chat: the question tool is offered only when a question seam is present", 
   await session2.send("hi");
   const names2 = (provider2.stepCalls[0]?.tools ?? []).map((t) => t.name);
   expect(names2).toContain("question");
-  expect(names2.length).toBe(10); // 9 + question
+  expect(names2.length).toBe(14); // 13 + question
 });
 
 test("chat: delegation through send() — the child runs isolated and only its report returns", async () => {

@@ -96,7 +96,8 @@ test("child conversation is isolated: own system prompt, prompt-only history, NO
   expect(names).not.toContain("task");
   expect(names).toContain("read_file");
   expect(names).toContain("run_command");
-  expect(names.length).toBe(6);
+  expect(names).toContain("find_code");
+  expect(names.length).toBe(10); // 10 workspace tools (incl. 4 index), no task/todo/web_fetch
 });
 
 test("non-completed statuses come back as is_error results", async () => {

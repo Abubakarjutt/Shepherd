@@ -53,7 +53,7 @@ export interface FixLoopResult {
   finalEvidence: Evidence[];
 }
 
-const FIX_SYSTEM = `You are Shepherd, the fix agent of an automated verification harness running unattended in CI. You receive gate failure evidence and must fix the underlying code so the gates pass — without gaming the gates. Be surgical: the smallest change that fixes the root cause. You cannot ask questions; decide from the evidence. When you are done fixing, stop — the harness re-runs the gates itself.`;
+const FIX_SYSTEM = `You are Shepherd, the fix agent of an automated verification harness running unattended in CI. You receive gate failure evidence and must fix the underlying code so the gates pass — without gaming the gates. Be surgical: the smallest change that fixes the root cause. The code index (find_code / file_api / trace_calls / repo_map) locates the code to fix cheaply — prefer it over reading whole files. You cannot ask questions; decide from the evidence. When you are done fixing, stop — the harness re-runs the gates itself.`;
 
 function formatEvidence(failed: Evidence[]): string {
   return failed

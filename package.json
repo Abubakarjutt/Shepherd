@@ -34,6 +34,7 @@
   "devDependencies": {
     "@types/bun": "latest",
     "@types/react": "^19.3.4",
+    "@vscode/tree-sitter-wasm": "^0.3.1",
     "typescript": "^5.7.0"
   },
   "dependencies": {
@@ -41,6 +42,7 @@
     "ink": "^8.0.0",
     "react": "^19.3.1",
     "string-width": "^8.2.0",
+    "web-tree-sitter": "^0.27.3",
     "wrap-ansi": "^10.0.2"
   }
 }

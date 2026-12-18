@@ -22,6 +22,7 @@ import { countConfiguredGates, runConfiguredGates } from "./gates/pipeline";
 import type { PipelineResult } from "./gates/pipeline";
 import { assembleVerdict, EXIT_CODES, EXIT_CONFIG_ERROR } from "./gates/verdict";
 import { runHooks } from "./hooks/engine";
+import { CodeIndex } from "./index/store";
 import { runFixLoop } from "./loop/fixLoop";
 import { loadPermissionRules } from "./permissions/store";
 import { ProviderResolutionError, resolveProvider, resolveProviderEntry } from "./providers";
@@ -44,7 +45,7 @@ import type {
 } from "./types";
 
 interface CliOptions {
-  cmd: "gate" | "init" | "override" | "audit" | "chat" | "help";
+  cmd: "gate" | "init" | "override" | "audit" | "chat" | "index" | "help";
   config?: string;
   sandbox?: "docker" | "local";
   image?: string;
@@ -82,6 +83,11 @@ Usage:
   shepherd audit   [--run <runId> | --latest]
                              replay a run's durable rollout (.shepherd/runs/) and verify
                              the recorded verdict against the evidence it contains
+  shepherd index <build|check>
+                             build the code index (.shepherd/index/) — incremental, only
+                             changed files re-parse — or check its freshness for CI
+                             (exit 3 when stale/missing). The chat/fix tools query it
+                             via find_code / file_api / trace_calls / repo_map.
 
 config resolution (without --config): the project's .shepherd.yaml, falling back
 to the global ~/.shepherd.yaml — so \`shepherd chat\` works from any directory.
@@ -109,6 +115,9 @@ override flags:
 audit flags:
   --run <runId>       audit a specific run (UUID from the gate log)
   --latest            audit the most recent run
+  --cwd <path>        repository root (default: .)
+
+index flags:
   --cwd <path>        repository root (default: .)
 
 chat flags:
@@ -140,7 +149,7 @@ function log(msg: string): void {
 function parseArgs(argv: string[]): CliOptions {
   const first = argv[0];
   const cmd =
-    first === "gate" || first === "init" || first === "override" || first === "audit" || first === "chat"
+    first === "gate" || first === "init" || first === "override" || first === "audit" || first === "chat" || first === "index"
       ? first
       : "help";
   const opts: CliOptions = { cmd, positional: [] };
@@ -1008,6 +1017,57 @@ async function loadResume(
   return { sessionId: loaded.sessionId, messages: loaded.messages };
 }
 
+// ── Code index ───────────────────────────────────────────────────────────
+
+/**
+ * `shepherd index build|check` — build (or refresh) the deterministic code index
+ * under .shepherd/index/, or check its freshness for CI. Build is incremental:
+ * only files whose size/mtime/hash changed are re-parsed. Check mutates nothing
+ * and exits non-zero when the index is stale or missing files.
+ */
+async function cmdIndex(opts: CliOptions, positional: string[]): Promise<void> {
+  const sub = positional[0];
+  if (sub !== "build" && sub !== "check") {
+    log(`usage: shepherd index <build|check> [--cwd <path>]`);
+    process.exit(EXIT_CONFIG_ERROR);
+  }
+  const root = resolve(opts.cwd ?? process.cwd());
+  const index = new CodeIndex(root);
+
+  if (sub === "build") {
+    const report = await index.build();
+    log(
+      `index built: ${report.indexedFiles} files ` +
+        `(${report.stale.length} parsed, ${report.fresh} unchanged, ${report.removed.length} removed)`,
+    );
+    console.log(
+      JSON.stringify({
+        ok: report.ok,
+        indexedFiles: report.indexedFiles,
+        parsed: report.stale.length,
+        unchanged: report.fresh,
+        removed: report.removed.length,
+      }),
+    );
+    return;
+  }
+
+  // check — CI freshness gate; never writes.
+  const report = await index.check();
+  if (!report.ok) {
+    if (report.indexedFiles === 0) {
+      log("index not built yet — run `shepherd index build`");
+    } else {
+      log(`index stale: ${report.stale.length} changed, ${report.removed.length} removed — run \`shepherd index build\``);
+      for (const s of report.stale.slice(0, 20)) log(`  stale: ${s}`);
+      for (const r of report.removed.slice(0, 20)) log(`  removed: ${r}`);
+    }
+    process.exit(EXIT_CONFIG_ERROR);
+  }
+  log(`index fresh: ${report.fresh} files up to date (${report.indexedFiles} indexed)`);
+  console.log(JSON.stringify({ ok: true, fresh: report.fresh, indexedFiles: report.indexedFiles }));
+}
+
 /** Interactive TUI — requires a TTY. ink/react load via dynamic import so the gate path stays fast. */
 async function cmdChat(opts: CliOptions): Promise<void> {
   const cwd = resolve(opts.cwd ?? process.cwd());
@@ -1095,6 +1155,9 @@ async function main(): Promise<void> {
       break;
     case "audit":
       cmdAudit(opts);
+      break;
+    case "index":
+      await cmdIndex(opts, opts.positional ?? []);
       break;
     case "chat":
       if (opts.print !== undefined) await cmdChatPrint(opts);

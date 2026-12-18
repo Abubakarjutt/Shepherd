@@ -15,3 +15,7 @@ research/repos/
 # Shepherd machine-local permission rules (.shepherd/permissions.json) —
 # written by the TUI's "always allow" approval, never committed.
 .shepherd/permissions.json
+
+# Shepherd code index (.shepherd/index/index.json) — deterministic AST index,
+# regenerated per machine from source; never committed.
+.shepherd/index/

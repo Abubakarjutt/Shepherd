@@ -74,7 +74,7 @@ test("validateToolInput enforces the strict read_file schema", () => {
 const grepSchema = get("grep").definition.input_schema;
 
 test("validateToolInput enforces the strict grep schema", () => {
-  const valid = { pattern: "x", path: null, glob: null, ignore_case: null, output_mode: null, max_results: null };
+  const valid = { pattern: "x", path: null, glob: null, ignore_case: null, output_mode: null, max_results: null, group_by_symbol: null };
   expect(validateToolInput(grepSchema, valid)).toBeNull();
   // required fields — first missing in schema order
   expect(validateToolInput(grepSchema, { pattern: "x", path: null })).toBe('missing required field "glob"');
@@ -82,6 +82,7 @@ test("validateToolInput enforces the strict grep schema", () => {
   expect(validateToolInput(grepSchema, { ...valid, pattern: 5 })).toContain('field "pattern" expected type string');
   expect(validateToolInput(grepSchema, { ...valid, ignore_case: "yes" })).toContain('field "ignore_case" expected type boolean');
   expect(validateToolInput(grepSchema, { ...valid, max_results: "5" })).toContain('field "max_results" expected type integer');
+  expect(validateToolInput(grepSchema, { ...valid, group_by_symbol: "yes" })).toContain('field "group_by_symbol" expected type boolean');
   // strict: extra keys rejected
   expect(validateToolInput(grepSchema, { ...valid, extra: 1 })).toContain('unknown field "extra"');
 });

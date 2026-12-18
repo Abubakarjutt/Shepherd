@@ -18,6 +18,9 @@ import type { Dirent, Stats } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type Anthropic from "@anthropic-ai/sdk";
 import { runCommand } from "../gates/runner";
+import { indexTools } from "../index/tools";
+import { CodeIndex } from "../index/store";
+import { groupGrepHits, type GrepHit, type GrepSymbolGroup } from "../index/query";
 import type { SandboxConfig } from "../types";
 
 export const MAX_READ_CHARS = 50_000;
@@ -546,13 +549,31 @@ function globTool(root: string): ToolExecutor {
   };
 }
 
-function grepTool(root: string): ToolExecutor {
+function renderGrepGroups(groups: GrepSymbolGroup[]): string {
+  const lines: string[] = [];
+  let lastFile: string | null = null;
+  for (const g of groups) {
+    if (g.file !== lastFile) {
+      lines.push(`${g.file}:`);
+      lastFile = g.file;
+    }
+    if (g.symbol === null) {
+      lines.push("  (top-level)");
+    } else {
+      lines.push(`  [${g.kind}] ${g.symbol} (L${g.startLine}-${g.endLine})`);
+    }
+    for (const h of g.hits) lines.push(`    ${h.line}: ${h.text}`);
+  }
+  return lines.join("\n");
+}
+
+function grepTool(root: string, index: CodeIndex): ToolExecutor {
   return {
     name: "grep",
     definition: {
       name: "grep",
       description:
-        "Search workspace file contents for a regular expression (JS syntax). output_mode: content (default — path:line:match lines), files_with_matches (matching file list), count (matching lines per file). The glob filter limits which files are searched: \"*.ts\" matches basenames at any depth; a pattern containing / matches paths relative to the search directory. Prefer this over run_command for searching contents. Binary files, files over 1MB, node_modules, .git, dist, build, coverage are skipped; symlinks are never followed.",
+        "Search workspace file contents for a regular expression (JS syntax). output_mode: content (default — path:line:match lines), files_with_matches (matching file list), count (matching lines per file). group_by_symbol groups content matches under their enclosing symbol (function/class/method) from the code index — much cheaper to read than flat path:line output; the index builds lazily on first grouped search. The glob filter limits which files are searched: \"*.ts\" matches basenames at any depth; a pattern containing / matches paths relative to the search directory. Prefer this over run_command for searching contents. Binary files, files over 1MB, node_modules, .git, dist, build, coverage are skipped; symlinks are never followed.",
       strict: true,
       input_schema: {
         type: "object",
@@ -575,8 +596,13 @@ function grepTool(root: string): ToolExecutor {
             type: ["integer", "null"],
             description: `Maximum results to return (default ${DEFAULT_GREP_RESULTS}), or null for the default`,
           },
+          group_by_symbol: {
+            type: ["boolean", "null"],
+            description:
+              "Group content-mode matches by their enclosing symbol via the code index, or null for flat path:line output",
+          },
         },
-        required: ["pattern", "path", "glob", "ignore_case", "output_mode", "max_results"],
+        required: ["pattern", "path", "glob", "ignore_case", "output_mode", "max_results", "group_by_symbol"],
         additionalProperties: false,
       },
     },
@@ -597,6 +623,10 @@ function grepTool(root: string): ToolExecutor {
       const mode = rec["output_mode"] === null ? "content" : rec["output_mode"];
       if (mode !== "content" && mode !== "files_with_matches" && mode !== "count") {
         return { content: "output_mode must be \"content\", \"files_with_matches\", or \"count\"", isError: true };
+      }
+      const groupBySymbol = rec["group_by_symbol"] === true;
+      if (groupBySymbol && mode !== "content") {
+        return { content: "group_by_symbol applies only to content mode", isError: true };
       }
       const maxResults = intOrNull(rec, "max_results");
       if (rec["max_results"] !== null && rec["max_results"] !== undefined && maxResults === null) {
@@ -650,6 +680,7 @@ function grepTool(root: string): ToolExecutor {
       const files = (st.isFile() ? [target] : walkWorkspaceFiles(target)).sort();
       const scanCapped = !st.isFile() && files.length >= MAX_SCAN_FILES;
       const hits: string[] = [];
+      const groupedHits: GrepHit[] = []; // structured hits when grouping by symbol
       let total = 0; // hits before capping — powers the truncation note
       let timedOut = false;
       const deadline = Date.now() + GREP_SCAN_DEADLINE_MS;
@@ -667,9 +698,10 @@ function grepTool(root: string): ToolExecutor {
           for (const [i, line] of lines.entries()) {
             if (!re.test(line)) continue;
             total++;
-            if (hits.length < limit) {
+            if (groupBySymbol ? groupedHits.length < limit : hits.length < limit) {
               const shown = line.length > MAX_GREP_LINE_CHARS ? `${line.slice(0, MAX_GREP_LINE_CHARS)}…` : line;
-              hits.push(`${outRel}:${i + 1}:${shown}`);
+              if (groupBySymbol) groupedHits.push({ file: outRel, line: i + 1, text: shown });
+              else hits.push(`${outRel}:${i + 1}:${shown}`);
             }
           }
         } else if (mode === "files_with_matches") {
@@ -686,13 +718,33 @@ function grepTool(root: string): ToolExecutor {
           }
         }
       }
-      if (hits.length === 0) {
+      const shownCount = groupBySymbol ? groupedHits.length : hits.length;
+      if (shownCount === 0) {
         return { content: `no matches for "${pattern}"` };
       }
-      let text = hits.join("\n");
-      if (total > hits.length) {
+      let text: string;
+      if (groupBySymbol) {
+        // Lazy-build the index once so grouping works even before any index
+        // tool ran; a failed build degrades to top-level groups with a note.
+        let doc = index.getDoc();
+        if (doc === null) {
+          try {
+            await index.ensureFresh();
+            doc = index.getDoc();
+          } catch {
+            doc = null;
+          }
+        }
+        text = renderGrepGroups(groupGrepHits(doc, groupedHits));
+        if (doc === null) {
+          text += "\n[code index unavailable — matches shown without symbol grouping]";
+        }
+      } else {
+        text = hits.join("\n");
+      }
+      if (total > shownCount) {
         const noun = mode === "content" ? "matches" : "files";
-        text += `\n[${total - hits.length} more ${noun} truncated — narrow with path/glob, or raise max_results]`;
+        text += `\n[${total - shownCount} more ${noun} truncated — narrow with path/glob, or raise max_results]`;
       }
       if (timedOut) {
         text += "\n[scan stopped after the 30s deadline — narrow the search with path or glob]";
@@ -714,15 +766,19 @@ export interface WorkspaceToolsOptions {
   sandbox: SandboxConfig;
 }
 
-/** The fix agent's toolset: workspace-confined file tools + search + sandboxed shell. */
+/** The fix agent's toolset: workspace-confined file tools + search + code index + sandboxed shell. */
 export function workspaceTools(options: WorkspaceToolsOptions): ToolExecutor[] {
   const root = resolve(options.root);
+  // One CodeIndex per workspace, shared by grep (group_by_symbol) and the four
+  // index tools — a single lazy refresh serves every index-backed tool.
+  const codeIndex = new CodeIndex(root);
   return [
     readFileTool(root),
     writeFileTool(root),
     editFileTool(root),
     globTool(root),
-    grepTool(root),
+    grepTool(root, codeIndex),
+    ...indexTools(root, codeIndex),
     runCommandTool(root, options.sandbox),
   ];
 }
