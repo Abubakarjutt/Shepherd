@@ -22,7 +22,7 @@ import type { ToolExecutor } from "../src/tools";
 import { webFetchTool } from "../src/tools/webFetch";
 import { ProviderError } from "../src/providers";
 import type { Provider, ProviderStepOptions } from "../src/providers";
-import { MockProvider, mockMessage, toolUseBlock } from "./mockProvider";
+import { MockProvider, mockMessage, mockUsage, toolUseBlock } from "./mockProvider";
 import type { SessionEvent } from "../src/types";
 
 const root = mkdtempSync(join(tmpdir(), "shepherd-step-"));
@@ -437,4 +437,68 @@ test("runAgentTurn is unchanged when onDelta is not provided", async () => {
   const result = await runAgentTurn(makeOptions(provider, userMsg()));
   expect(result.status).toBe("completed");
   expect(result.steps).toBe(1);
+});
+
+test("onUsage reports provider-measured usage after every step", async () => {
+  await writeFile(join(root, "usage-note.txt"), "alpha");
+  const provider = new MockProvider();
+  provider.enqueue(
+    mockMessage({
+      stop_reason: "tool_use",
+      content: [toolUseBlock("tu_1", "read_file", { path: "usage-note.txt", offset: null, limit: null })],
+      usage: mockUsage({ input_tokens: 400 }),
+    }),
+  );
+  provider.enqueue(mockMessage({ usage: mockUsage({ input_tokens: 700, cache_read_input_tokens: 200 }) }));
+  const usages: Anthropic.Beta.BetaUsage[] = [];
+  const result = await runAgentTurn(makeOptions(provider, userMsg(), { onUsage: (u) => usages.push(u) }));
+  expect(result.status).toBe("completed");
+  expect(usages.length).toBe(2); // one per provider step, before the assistant turn is appended
+  expect(usages[0]?.input_tokens).toBe(400);
+  expect(usages[1]?.input_tokens).toBe(700);
+  expect(usages[1]?.cache_read_input_tokens).toBe(200);
+});
+
+test("onContextPressure runs between iterations after tool results are appended", async () => {
+  await writeFile(join(root, "pressure-note.txt"), "alpha");
+  const provider = new MockProvider();
+  provider.enqueue(
+    mockMessage({
+      stop_reason: "tool_use",
+      content: [toolUseBlock("tu_1", "read_file", { path: "pressure-note.txt", offset: null, limit: null })],
+    }),
+  );
+  provider.enqueue(mockMessage());
+  const messages = userMsg();
+  let pressureCalls = 0;
+  let lengthAtPressure = -1;
+  const result = await runAgentTurn(
+    makeOptions(provider, messages, {
+      onContextPressure: async () => {
+        pressureCalls++;
+        lengthAtPressure = messages.length;
+      },
+    }),
+  );
+  expect(result.status).toBe("completed");
+  expect(pressureCalls).toBe(1); // only the tool-using iteration — the closing end_turn does not fire it
+  expect(lengthAtPressure).toBe(3); // user, assistant(tool_use), user(tool_results)
+});
+
+test("replyText accumulates assistant text across iterations, joined with blank lines", async () => {
+  await writeFile(join(root, "reply-note.txt"), "alpha");
+  const provider = new MockProvider();
+  provider.enqueue(
+    mockMessage({
+      stop_reason: "tool_use",
+      content: [
+        { type: "text", text: "working", citations: null },
+        toolUseBlock("tu_1", "read_file", { path: "reply-note.txt", offset: null, limit: null }),
+      ],
+    }),
+  );
+  provider.enqueue(mockMessage({ content: [{ type: "text", text: "finished", citations: null }] }));
+  const result = await runAgentTurn(makeOptions(provider, userMsg()));
+  expect(result.status).toBe("completed");
+  expect(result.replyText).toBe("working\n\nfinished");
 });

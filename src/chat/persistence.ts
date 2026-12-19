@@ -12,6 +12,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type Anthropic from "@anthropic-ai/sdk";
+import type { CompactionMode } from "../types";
 
 export type SessionLogEvent =
   | {
@@ -24,7 +25,7 @@ export type SessionLogEvent =
       at: string;
     }
   | { type: "message"; message: Anthropic.Beta.BetaMessageParam; at: string }
-  | { type: "session.compact"; messages: Anthropic.Beta.BetaMessageParam[]; at: string }
+  | { type: "session.compact"; messages: Anthropic.Beta.BetaMessageParam[]; mode?: CompactionMode; at: string }
   | { type: "session.reset"; at: string };
 
 export interface LoadedSession {

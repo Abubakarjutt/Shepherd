@@ -14,8 +14,13 @@
  *  - thinking blocks stripped from stored history so the conversation is
  *    portable across providers (/model switching — the OpenAI adapter rejects
  *    thinking blocks; the gate loop keeps them, this surface does not)
- *  - context compaction: history is summarized in place past 85% of the
- *    context window, with a session.compact event + persistence marker
+ *  - context compaction pipeline (see ./compaction.ts): stale tool outputs are
+ *    cleared past 60% of the window, history is summarized past 85% with a
+ *    verbatim tail, and a truncation backstop replaces the old
+ *    "continue with full history" failure mode. Checks run BEFORE the provider
+ *    call AND between loop iterations, so a long turn can't overflow mid-turn.
+ *  - measured context tokens: provider-reported usage (input + cache tokens)
+ *    drives the thresholds and the TUI meter; chars/4 fills the gaps
  *  - JSONL persistence under .shepherd/sessions/ for /resume
  *  - provider hot-swap (setProvider) for /model
  *  - permission modes (auto mode, Shift+Tab) + live "always allow" rules
@@ -24,8 +29,9 @@
  *  - extra tool executors (MCP server tools) merged with workspace tools
  */
 
+import path from "node:path";
 import type Anthropic from "@anthropic-ai/sdk";
-import type { ApprovalRequest, FixLoopConfig, HookEntry, PermissionMode, PermissionRule, QuestionRequest, SandboxConfig, SessionEvent } from "../types";
+import type { ApprovalRequest, CompactionMode, FixLoopConfig, HookEntry, PermissionMode, PermissionRule, QuestionRequest, SandboxConfig, SessionEvent } from "../types";
 import { ConfigError, parsePermissionRules } from "../config";
 import type { Provider } from "../providers";
 import type { ToolExecutor } from "../tools";
@@ -41,9 +47,26 @@ import { createTodoTool } from "./todo";
 import type { TodoItem } from "./todo";
 import { CHAT_SYSTEM_PROMPT } from "./prompt";
 import { loadProjectContext } from "../context/agents";
-import { appendSessionEvent } from "./persistence";
+import { appendSessionEvent, sessionsDir } from "./persistence";
 import type { Skill } from "./skills";
 import { buildSkillCatalog, createUseSkillTool } from "./skills";
+import {
+  buildReplacement,
+  buildTruncationNote,
+  clearStaleToolResults,
+  clipToolOutputs,
+  CLEAR_START_FRACTION,
+  estimateTokens,
+  groupStarts,
+  isThinkingBlock,
+  mergeTranscript,
+  removeToolOutputs,
+  selectTail,
+  stripThinkingBlocks,
+  SUMMARY_PROMPT,
+  SUMMARIZE_THRESHOLD_FRACTION,
+  textOnlyTranscript,
+} from "./compaction";
 
 export interface ChatSessionOptions {
   provider: Provider;
@@ -113,48 +136,7 @@ const CHAT_SANDBOX: SandboxConfig = { mode: "local", network: "none" };
 /** Default context window when the config doesn't say (tokens). */
 const DEFAULT_CONTEXT_WINDOW = 200_000;
 
-/** Compaction kicks in past this fraction of the context window. */
-const COMPACT_THRESHOLD_FRACTION = 0.85;
-
-const SUMMARIZER_PROMPT = [
-  "You are a conversation summarizer for a coding assistant.",
-  "Summarize the conversation so far into a dense, faithful summary that preserves:",
-  "- decisions made and why",
-  "- exact file paths, symbols, and code identifiers involved",
-  "- commands run and their outcomes (including errors)",
-  "- the user's requests and any constraints they stated",
-  "Keep names, paths, and values verbatim. Output only the summary — no preamble, no questions.",
-].join("\n");
-
 const now = (): string => new Date().toISOString();
-
-/** Rough token estimate: ~4 characters per token over the JSON-serialized history. */
-export function estimateTokens(messages: Anthropic.Beta.BetaMessageParam[]): number {
-  let chars = 0;
-  for (const m of messages) chars += JSON.stringify(m).length;
-  return Math.ceil(chars / 4);
-}
-
-/** Plain-text view of a message (string content, or joined text blocks). */
-function messageText(message: Anthropic.Beta.BetaMessageParam): string {
-  const content = message.content;
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  const parts: string[] = [];
-  for (const block of content) {
-    if (typeof block === "object" && block !== null) {
-      const b = block as { type?: string; text?: unknown };
-      if (b.type === "text" && typeof b.text === "string") parts.push(b.text);
-    }
-  }
-  return parts.length > 0 ? parts.join("\n") : JSON.stringify(content);
-}
-
-function isThinkingBlock(block: unknown): boolean {
-  if (typeof block !== "object" || block === null) return false;
-  const type = (block as { type?: unknown }).type;
-  return type === "thinking" || type === "redacted_thinking";
-}
 
 export class ChatSession {
   private _sessionId: string;
@@ -179,6 +161,19 @@ export class ChatSession {
   private todoGet: () => TodoItem[] = () => [];
   /** Clear hook for the todo list — reset() empties the checklist along with the messages. */
   private todoClear: (() => void) | undefined;
+  /**
+   * Measured-token baseline (OpenCode hybrid): the provider-reported prompt
+   * size (input + cache tokens) at the last step, paired with the chars/4
+   * estimate of the same history. contextTokens() = measured + estimate delta
+   * for whatever grew since — nulled whenever history contents change.
+   */
+  private measuredBase: { measured: number; estimated: number } | null = null;
+  /**
+   * Index from which send() persists: compaction commits set this to the
+   * replacement length, so the finally-block never re-persists messages the
+   * compaction marker already carries (or the verbatim tail it kept).
+   */
+  private persistFrom = 0;
 
   get sessionId(): string {
     return this._sessionId;
@@ -334,12 +329,13 @@ export class ChatSession {
     const startIdx = this.messages.length;
     this.messages.push({ role: "user", content: text });
 
-    // Compaction check BEFORE the provider call: past the threshold, summarize
-    // the prior history (the new request is folded into the replacement).
-    let compacted = false;
-    if (estimateTokens(this.messages) >= COMPACT_THRESHOLD_FRACTION * this.contextWindow) {
-      compacted = await this.compact();
-    }
+    // Compaction pipeline BEFORE the provider call: clear stale tool outputs,
+    // summarize past the threshold with a verbatim tail, truncate as backstop.
+    // A compaction REPLACES the history in place — startIdx then points into a
+    // stale array layout, so the finally-block persists from persistFrom
+    // (the marker carries everything before it) whenever this send compacted,
+    // before the turn OR between loop iterations.
+    let historyReplaced = await this.maybeCompact();
 
     const guards = new LoopGuards(CHAT_GUARD_CONFIG);
     try {
@@ -357,6 +353,15 @@ export class ChatSession {
         permissionMode: this.currentMode,
         ...(this.approval !== undefined ? { approval: this.approval } : {}),
         ...(onDelta !== undefined ? { onDelta } : {}),
+        // Measured usage: the provider-reported prompt size anchors the
+        // context meter and compaction thresholds (chars/4 fills the gaps).
+        onUsage: (usage) => this.recordUsage(usage),
+        // Mid-turn compaction: between loop iterations, after tool results are
+        // appended — a long turn can't overflow the window mid-flight.
+        // maybeCompact never throws, so the loop is never killed by compaction.
+        onContextPressure: async () => {
+          historyReplaced = (await this.maybeCompact()) || historyReplaced;
+        },
         // Tool hooks run under the session's sandbox — local, no network —
         // with cwd baked in at construction (the same config the task tool
         // forwards to subagent delegates).
@@ -366,11 +371,12 @@ export class ChatSession {
       // Portability: thinking blocks never survive into stored/resumable history.
       this.stripThinking();
       // Persistence: everything this send() added (user message + turn history).
-      // When compaction ran, its marker already carries the replacement state
-      // (messages[0]); persist only what the turn appended after it.
+      // When this send compacted, the replacement REPLACED the array in place —
+      // startIdx is then stale, and the compaction marker already carries the
+      // state up to persistFrom, so persist only what came after the replacement.
       if (this.persist) {
         try {
-          const from = compacted ? 1 : startIdx;
+          const from = historyReplaced ? this.persistFrom : startIdx;
           for (const m of this.messages.slice(from)) {
             appendSessionEvent(this.cwd, this._sessionId, { type: "message", message: m, at: now() });
           }
@@ -384,6 +390,8 @@ export class ChatSession {
   /** Start a new conversation (session/run identity is kept for event attribution). */
   reset(): void {
     this.messages.length = 0;
+    this.measuredBase = null;
+    this.persistFrom = 0;
     this.todoClear?.(); // the checklist belonged to the cleared conversation
     if (this.persist) {
       try {
@@ -415,11 +423,179 @@ export class ChatSession {
     return parts.join("\n\n");
   }
 
-  /** Live context usage for the TUI rail — estimated tokens vs the window. */
+  /** Live context usage for the TUI rail — measured tokens (hybrid) vs the window. */
   contextUsage(): { tokens: number; window: number; fraction: number } {
-    const tokens = estimateTokens(this.messages);
+    const tokens = this.contextTokens();
     const window = this.contextWindow;
     return { tokens, window, fraction: window > 0 ? Math.min(1, tokens / window) : 0 };
+  }
+
+  // ── Manual compaction (/compact) ─────────────────────────────────────
+
+  /**
+   * Preview a compaction summary WITHOUT touching history — the TUI shows it
+   * and asks before applying. Runs the same summarizer ladder as auto
+   * compaction. Null when there's nothing to compact or every level failed.
+   */
+  async previewCompact(): Promise<string | null> {
+    const sel = this.tailSelection();
+    if (sel === null) return null;
+    return await this.summarizeWithLadder(this.messages.slice(0, sel.cutIndex));
+  }
+
+  /**
+   * Apply a previewed summary (manual /compact confirmation): replace history
+   * with the summary + verbatim tail, emit the event, persist the marker.
+   * False when there's nothing to compact or the summary is empty.
+   */
+  applyCompact(summary: string): boolean {
+    if (summary.trim() === "") return false;
+    const sel = this.tailSelection();
+    if (sel === null) return false;
+    this.replaceHistory(buildReplacement(`[Compacted conversation summary]\n${summary}`, sel.tail), "summarize");
+    return true;
+  }
+
+  // ── Compaction pipeline internals ────────────────────────────────────
+
+  /**
+   * Current context size — provider-measured prompt tokens when available,
+   * plus the estimate delta for whatever grew since the last measurement.
+   */
+  private contextTokens(): number {
+    const estimated = estimateTokens(this.messages);
+    if (this.measuredBase === null) return estimated;
+    return this.measuredBase.measured + Math.max(0, estimated - this.measuredBase.estimated);
+  }
+
+  /** Anchor the measured baseline from provider-reported usage (input + cache tokens). */
+  private recordUsage(usage: Anthropic.Beta.BetaUsage): void {
+    const measured = usage.input_tokens + (usage.cache_read_input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0);
+    this.measuredBase = { measured, estimated: estimateTokens(this.messages) };
+  }
+
+  /**
+   * Context pressure pipeline — NEVER throws (compaction must not kill a
+   * turn). Stages: clear stale tool outputs (free, ≥60%) → summarization
+   * ladder (≥85%) → truncation backstop (no LLM). Runs before the provider
+   * call and between loop iterations (mid-turn), so a long turn can't
+   * overflow the window mid-flight.
+   */
+  private async maybeCompact(): Promise<boolean> {
+    if (this.messages.length < 2) return false;
+    if (this.contextTokens() < CLEAR_START_FRACTION * this.contextWindow) return false;
+
+    // Stage 1 — clearing: one batched pass (cache-stable), free of inference.
+    const beforeClear = this.contextTokens();
+    const cleared = clearStaleToolResults(this.messages);
+    if (cleared > 0) {
+      this.measuredBase = null; // history contents changed → measured prompt size is stale
+      this.commitCompaction("clear", beforeClear);
+      if (this.contextTokens() < SUMMARIZE_THRESHOLD_FRACTION * this.contextWindow) return true;
+    }
+    if (this.contextTokens() < SUMMARIZE_THRESHOLD_FRACTION * this.contextWindow) return false;
+
+    // Stage 2 — summarization with a verbatim tail; ladder on failure.
+    const sel = this.tailSelection();
+    if (sel === null) return false; // single group / too short — nothing summarizable
+    const summary = await this.summarizeWithLadder(this.messages.slice(0, sel.cutIndex));
+    if (summary !== null) {
+      this.replaceHistory(buildReplacement(`[Compacted conversation summary]\n${summary}`, sel.tail), "summarize");
+      return true;
+    }
+
+    // Stage 3 — truncation backstop: no LLM, drop the oldest groups at safe
+    // boundaries. Never "continue with the full history" — that was the
+    // failure storm (the next send re-triggered on the same oversized history).
+    const pointer = this.persist ? path.join(sessionsDir(this.cwd), `${this.sessionId}.jsonl`) : undefined;
+    this.replaceHistory(buildReplacement(buildTruncationNote(sel.cutIndex, pointer), sel.tail), "truncate");
+    return true;
+  }
+
+  /**
+   * Tail selection for summarization, with a guard so the summarizer always
+   * has prior history: when the budget would cover the whole transcript, only
+   * the last atomic group is kept verbatim. Null when nothing is summarizable.
+   */
+  private tailSelection(): { cutIndex: number; tail: Anthropic.Beta.BetaMessageParam[] } | null {
+    if (this.messages.length < 2) return null;
+    let sel = selectTail(this.messages);
+    if (sel.cutIndex === 0) {
+      const starts = groupStarts(this.messages);
+      const lastStart = starts[starts.length - 1];
+      if (lastStart === undefined || lastStart === 0) return null; // single group
+      sel = { cutIndex: lastStart, tail: this.messages.slice(lastStart), tailTokens: sel.tailTokens };
+    }
+    return { cutIndex: sel.cutIndex, tail: sel.tail };
+  }
+
+  /**
+   * Summarizer fallback ladder (Microsoft Agent Framework gentle→aggressive):
+   * full transcript → clipped tool outputs → removed outputs → text-only
+   * dialogue. An empty summary counts as a failed attempt. Null when every
+   * level fails — the caller truncates (backstop) instead of continuing with
+   * the full oversized history.
+   */
+  private async summarizeWithLadder(prior: Anthropic.Beta.BetaMessageParam[]): Promise<string | null> {
+    const levels: Anthropic.Beta.BetaMessageParam[][] = [
+      mergeTranscript(stripThinkingBlocks(prior)),
+      mergeTranscript(stripThinkingBlocks(clipToolOutputs(prior))),
+      mergeTranscript(stripThinkingBlocks(removeToolOutputs(prior))),
+      mergeTranscript(textOnlyTranscript(prior)),
+    ];
+    for (let i = 0; i < levels.length; i++) {
+      try {
+        const { message } = await this.provider.step({ system: SUMMARY_PROMPT, messages: levels[i] ?? [], tools: [] });
+        const summary = message.content
+          .map((b) => (b.type === "text" ? b.text : ""))
+          .join("")
+          .trim();
+        if (summary !== "") return summary;
+        console.error(`chat: compaction attempt ${i + 1} returned an empty summary — retrying with a shorter transcript`);
+      } catch (err) {
+        console.error(`chat: compaction attempt ${i + 1} failed (${err instanceof Error ? err.message : String(err)}) — retrying with a shorter transcript`);
+      }
+    }
+    return null;
+  }
+
+  /** Swap history in place for the replacement, then commit event + marker + persistFrom. */
+  private replaceHistory(replacement: Anthropic.Beta.BetaMessageParam[], mode: CompactionMode): void {
+    const before = this.contextTokens();
+    this.messages.length = 0;
+    this.messages.push(...replacement);
+    this.measuredBase = null; // replacement state is new — the measured baseline no longer describes it
+    this.persistFrom = this.messages.length;
+    this.commitCompaction(mode, before);
+  }
+
+  /** Emit the session.compact event and persist the marker carrying the current state. */
+  private commitCompaction(mode: CompactionMode, estimatedBefore: number): void {
+    const estimatedAfter = estimateTokens(this.messages);
+    this.onEvent?.({
+      type: "session.compact",
+      runId: this.runId,
+      sessionId: this.sessionId,
+      estimatedBefore,
+      estimatedAfter,
+      mode,
+      at: now(),
+    });
+    if (this.persist) {
+      try {
+        appendSessionEvent(this.cwd, this._sessionId, {
+          type: "session.compact",
+          messages: [...this.messages],
+          mode,
+          at: now(),
+        });
+      } catch (err) {
+        // The history change already happened — a failed marker write must not
+        // abort the turn (resume may lose the compaction state, but the live
+        // conversation continues correctly).
+        console.error(`chat: failed to persist compaction marker (${err instanceof Error ? err.message : String(err)})`);
+      }
+    }
   }
 
   // ── M6 internals ─────────────────────────────────────────────────────
@@ -434,54 +610,6 @@ export class ChatSession {
       const filtered = content.filter((b) => !isThinkingBlock(b));
       // An assistant message must keep non-empty content; text-only fallback.
       m.content = filtered.length > 0 ? filtered : "";
-    }
-  }
-
-  /**
-   * Summarize the prior history in place. The latest user message (folded in
-   * as the "current request") is preserved verbatim so the turn can proceed
-   * from the replacement. Failure is non-fatal: the turn continues on the
-   * full history (the provider may still accept it, or fail on its own terms).
-   */
-  private async compact(): Promise<boolean> {
-    if (this.messages.length < 2) return false; // nothing before the latest user message
-    const latest = this.messages[this.messages.length - 1];
-    if (latest === undefined) return false;
-    const latestText = messageText(latest);
-    const prior = this.messages.slice(0, -1);
-    const estimatedBefore = estimateTokens(this.messages);
-    try {
-      const { message } = await this.provider.step({ system: SUMMARIZER_PROMPT, messages: prior, tools: [] });
-      const summary = message.content
-        .map((b) => (b.type === "text" ? b.text : ""))
-        .join("")
-        .trim();
-      if (summary === "") return false;
-      this.messages.length = 0;
-      this.messages.push({
-        role: "user",
-        content: `[Compacted conversation summary]\n${summary}\n\n---\nCurrent request: ${latestText}`,
-      });
-      const estimatedAfter = estimateTokens(this.messages);
-      this.onEvent?.({
-        type: "session.compact",
-        runId: this.runId,
-        sessionId: this.sessionId,
-        estimatedBefore,
-        estimatedAfter,
-        at: now(),
-      });
-      if (this.persist) {
-        appendSessionEvent(this.cwd, this._sessionId, {
-          type: "session.compact",
-          messages: [...this.messages],
-          at: now(),
-        });
-      }
-      return true;
-    } catch (err) {
-      console.error(`chat: compaction failed (${err instanceof Error ? err.message : String(err)}) — continuing with full history`);
-      return false;
     }
   }
 }

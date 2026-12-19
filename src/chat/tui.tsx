@@ -16,9 +16,10 @@
  * elapsed seconds run while a turn is in flight, nothing ambient.
  *
  * M6 commands: /model (list + hot-swap via resolveProviderEntry catalog),
- * /resume (list saved sessions + resume by number or id), /skills and /<name>
- * invocation (skills from every source — builtin, workspace, Claude Code),
- * plus MCP server notes shown at startup.
+ * /resume (list saved sessions + resume by number or id), /compact (manual
+ * compaction — preview the summary, confirm before replacing history),
+ * /skills and /<name> invocation (skills from every source — builtin,
+ * workspace, Claude Code), plus MCP server notes shown at startup.
  *
  * Permission interface (Claude Code parity): three-option approval prompts
  * (allow once / always allow — the rule is persisted to .shepherd/permissions.json
@@ -48,6 +49,7 @@ import { listSessions, loadSession } from "./persistence";
 import type { SessionSummary } from "./persistence";
 import { appendPermissionRule, loadPermissionRules, permissionsFilePath, ruleForApproval } from "../permissions/store";
 import { cyclePermissionMode } from "../permissions/policy";
+import { CLEAR_START_FRACTION, SUMMARIZE_THRESHOLD_FRACTION } from "./compaction";
 
 /** Mutable bridge: the TUI installs approval/event/question handlers on mount; ChatSession delegates to them. */
 export interface ChatBridge {
@@ -115,6 +117,7 @@ const BUILTIN_HINTS: ReadonlyArray<[string, string]> = [
   ["/skills", "list available skills"],
   ["/permissions", "show mode + rules"],
   ["/mode", "cycle or set permission mode"],
+  ["/compact", "summarize + compact context"],
   ["/clear", "start a new conversation"],
   ["/exit", "leave shepherd"],
 ];
@@ -130,6 +133,7 @@ const HELP_TEXT =
   "  /permissions     show permission mode + active rules\n" +
   "  /mode            cycle permission mode (same as shift+tab)\n" +
   "  /mode <name>      set directly: default, edits, or bypass\n" +
+  "  /compact         preview a compaction summary, confirm to apply\n" +
   "  /<skill> [args]  invoke a skill with your request\n" +
   "  /clear           start a new conversation\n" +
   "  /exit            leave shepherd (also: ctrl+c)\n" +
@@ -194,10 +198,10 @@ function truncate(text: string, max: number): string {
   return oneLine.length > max ? `${oneLine.slice(0, max - 1)}…` : oneLine;
 }
 
-/** Meter hue by context pressure — red at the compaction threshold (session.ts COMPACT_THRESHOLD_FRACTION). */
+/** Meter hue by context pressure — yellow when stale tool-output clearing starts, red at the summarization threshold (compaction.ts). */
 function meterColor(fraction: number): "green" | "yellow" | "red" {
-  if (fraction >= 0.85) return "red";
-  if (fraction >= 0.6) return "yellow";
+  if (fraction >= SUMMARIZE_THRESHOLD_FRACTION) return "red";
+  if (fraction >= CLEAR_START_FRACTION) return "yellow";
   return "green";
 }
 
@@ -324,7 +328,15 @@ export function ChatApp({
       else if (event.type === "tool.call") {
         setStatus(`▸ ${event.tool}${event.inputSummary !== undefined ? `(${truncate(event.inputSummary, 60)})` : ""}`);
       } else if (event.type === "tool.result") setStatus(`▸ ${event.tool} ${event.ok ? "✓" : "✗"}`);
-      else if (event.type === "session.compact") setStatus("compacting context…");
+      else if (event.type === "session.compact") {
+        setStatus(
+          event.mode === "clear"
+            ? "clearing stale tool outputs…"
+            : event.mode === "truncate"
+              ? "truncating history…"
+              : "compacting context…",
+        );
+      }
     };
     return () => {
       bridge.approval = null;
@@ -403,8 +415,6 @@ export function ChatApp({
       setStatus("thinking…");
       setStreamText("");
       turnEvents.current = [];
-      // Mark includes the user message send() is about to append.
-      const mark = session.messages.length;
       setItems((prev) => [...prev, nextItem("user", displayText)]);
       try {
         const result = await session.send(sendText, (t) => setStreamText((prev) => prev + t));
@@ -424,7 +434,7 @@ export function ChatApp({
             openTool = null;
           }
         }
-        const reply = session.textSince(mark);
+        const reply = result.replyText; // compaction-immune — history indices may have shifted mid-turn
         if (reply !== "") additions.push(nextItem("assistant", reply));
         if (result.status !== "completed") {
           additions.push(
@@ -610,6 +620,50 @@ export function ChatApp({
       bridge.mode = target; // resumed sessions inherit the choice
       session.setMode(target);
       setItems((prev) => [...prev, nextItem("system", MODE_NOTES[target])]);
+      return;
+    }
+
+    // /compact — manual compaction: preview the summary, then confirm BEFORE
+    // replacing history (Claude Code SummarizePreview pattern). Anything other
+    // than an explicit "apply compaction" answer discards — the safe direction.
+    if (text === "/compact") {
+      setBusy(true);
+      setStatus("compacting context…");
+      try {
+        const before = session.contextUsage();
+        const summary = await session.previewCompact();
+        if (summary === null) {
+          setItems((prev) => [...prev, nextItem("system", "nothing to compact yet — send a message or two first")]);
+          return;
+        }
+        setItems((prev) => [...prev, nextItem("system", `compaction summary preview:\n${summary}`)]);
+        const question = bridge.question;
+        const answer =
+          question !== null
+            ? await question({
+                question: "apply compaction? history is replaced by the summary above + the recent turns",
+                options: ["apply compaction", "discard — keep history"],
+              })
+            : "(no question seam — discarding)";
+        const pctOf = (fraction: number): string => `${Math.round(fraction * 100)}%`;
+        if (answer === "apply compaction" && session.applyCompact(summary)) {
+          const after = session.contextUsage();
+          setItems((prev) => [
+            ...prev,
+            nextItem("system", `context compacted: ${pctOf(before.fraction)} → ${pctOf(after.fraction)}`),
+          ]);
+        } else {
+          setItems((prev) => [...prev, nextItem("system", "history unchanged")]);
+        }
+      } catch (err) {
+        setItems((prev) => [
+          ...prev,
+          nextItem("error", `compaction failed (${err instanceof Error ? err.message : String(err)}) — history unchanged`),
+        ]);
+      } finally {
+        setBusy(false);
+        setStatus(null);
+      }
       return;
     }
 

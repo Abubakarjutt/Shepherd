@@ -1127,9 +1127,9 @@ async function cmdChatPrint(opts: CliOptions): Promise<void> {
     ...(toolHooks !== undefined ? { toolHooks } : {}),
   });
   log(`session: ${session.sessionId} (saved under .shepherd/sessions/ — resume with --resume ${session.sessionId})`);
-  const mark = session.messages.length;
   const result = await session.send(text);
-  const reply = session.textSince(mark);
+  // replyText is compaction-immune (history indices may have shifted mid-turn).
+  const reply = result.replyText;
   await stopMcpServers(mcp.clients);
   if (result.status === "completed") {
     if (reply !== "") console.log(reply);

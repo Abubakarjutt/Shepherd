@@ -17,6 +17,9 @@
  *    or annotate the result the model sees
  *  - connection drops re-issue the turn (cap 2 consecutive); typed API errors
  *    are not retried here — the SDK's maxRetries already handles transients
+ *  - context-pressure seams: onUsage records provider-reported prompt size
+ *    (measured tokens); onContextPressure runs between loop iterations after
+ *    tool results are appended, so compaction can fire mid-turn
  */
 
 import type Anthropic from "@anthropic-ai/sdk";
@@ -61,6 +64,10 @@ export interface AgentTurnOptions {
   onDelta?: (text: string) => void;
   /** Per-tool hooks (PreToolUse/PostToolUse) — Claude Code-compatible; pre-tool-use is fail-closed. */
   toolHooks?: ToolHookConfig;
+  /** Measured context tokens: provider-reported usage (input + cache tokens) after each step. */
+  onUsage?: (usage: Anthropic.Beta.BetaUsage) => void;
+  /** Mid-turn compaction seam: runs between loop iterations, after tool results are appended. */
+  onContextPressure?: () => Promise<void>;
 }
 
 export interface AgentTurnResult {
@@ -68,6 +75,12 @@ export interface AgentTurnResult {
   reason?: string;
   steps: number;
   toolCalls: number;
+  /**
+   * Assistant text blocks appended during this turn, joined with "\n\n" —
+   * identical to the pre-compaction textSince(mark) read, but immune to
+   * compaction shifting history indices (TUI/print render this instead).
+   */
+  replyText: string;
 }
 
 const now = (): string => new Date().toISOString();
@@ -75,17 +88,33 @@ const now = (): string => new Date().toISOString();
 export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurnResult> {
   const {
     provider, system, messages, tools, permissions, guards, runId, sessionId, onEvent,
-    interactive, permissionMode, approval, onDelta, toolHooks,
+    interactive, permissionMode, approval, onDelta, toolHooks, onUsage, onContextPressure,
   } = options;
   const maxRetries = options.maxConsecutiveRetries ?? 2;
   const toolDefs: Anthropic.Beta.BetaTool[] = tools.map((t) => t.definition);
   let steps = 0;
   let toolCalls = 0;
   let consecutiveRetries = 0;
+  const replyParts: string[] = [];
+  /** Append an assistant turn AND accumulate its text blocks for replyText. */
+  const appendAssistant = (message: Anthropic.Beta.BetaMessage): void => {
+    history.appendAssistantTurn(messages, message);
+    for (const b of message.content) {
+      if (b.type === "text") replyParts.push(b.text);
+    }
+  };
+  /** Terminal return: status/reason + counters + the turn's accumulated reply text. */
+  const settle = (status: TurnStatus, reason?: string): AgentTurnResult => ({
+    status,
+    ...(reason !== undefined ? { reason } : {}),
+    steps,
+    toolCalls,
+    replyText: replyParts.join("\n\n"),
+  });
 
   for (;;) {
     const wall = guards.checkWallClock();
-    if (!wall.ok) return { status: "guard-stop", reason: wall.reason, steps, toolCalls };
+    if (!wall.ok) return settle("guard-stop", wall.reason);
 
     steps++;
     onEvent?.({ type: "model.step", runId, sessionId, at: now() });
@@ -105,16 +134,12 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
         continue;
       }
       const kind = err instanceof ProviderError ? err.kind : "unknown";
-      return {
-        status: "provider-error",
-        reason: `provider error (${kind}): ${err instanceof Error ? err.message : String(err)}`,
-        steps,
-        toolCalls,
-      };
+      return settle("provider-error", `provider error (${kind}): ${err instanceof Error ? err.message : String(err)}`);
     }
 
     const usageCheck = guards.noteUsage(message.usage);
-    if (!usageCheck.ok) return { status: "guard-stop", reason: usageCheck.reason, steps, toolCalls };
+    if (!usageCheck.ok) return settle("guard-stop", usageCheck.reason);
+    onUsage?.(message.usage);
 
     const toolUses = message.content.filter(
       (b): b is Anthropic.Beta.BetaToolUseBlock => b.type === "tool_use",
@@ -123,26 +148,16 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
     switch (message.stop_reason) {
       case "refusal":
         // Never run tools from a refused turn.
-        return {
-          status: "refused",
-          reason: "model refused this turn (stop_reason: refusal) — tools were not executed",
-          steps,
-          toolCalls,
-        };
+        return settle("refused", "model refused this turn (stop_reason: refusal) — tools were not executed");
 
       case "max_tokens": {
         if (toolUses.length > 0) {
           // Tool inputs may be silently truncated — don't execute; re-issue the turn.
           if (consecutiveRetries >= maxRetries) {
-            return {
-              status: "retries-exhausted",
-              reason: `turn truncated by max_tokens ${maxRetries + 1} times in a row`,
-              steps,
-              toolCalls,
-            };
+            return settle("retries-exhausted", `turn truncated by max_tokens ${maxRetries + 1} times in a row`);
           }
           consecutiveRetries++;
-          history.appendAssistantTurn(messages, message);
+          appendAssistant(message);
           history.appendFeedback(
             messages,
             "Your previous response was truncated by the max_tokens limit before tool inputs completed. Continue, but break your work into smaller tool calls.",
@@ -150,22 +165,22 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
           continue;
         }
         // Text-only truncation: nothing was executed — accept the turn as-is.
-        history.appendAssistantTurn(messages, message);
-        return { status: "completed", reason: "final response truncated by max_tokens (no tools executed)", steps, toolCalls };
+        appendAssistant(message);
+        return settle("completed", "final response truncated by max_tokens (no tools executed)");
       }
 
       case "pause_turn": {
         // Server paused (e.g. long generation): append the assistant turn and re-send.
-        history.appendAssistantTurn(messages, message);
+        appendAssistant(message);
         if (consecutiveRetries >= maxRetries) {
-          return { status: "retries-exhausted", reason: `pause_turn re-issues hit the cap (${maxRetries})`, steps, toolCalls };
+          return settle("retries-exhausted", `pause_turn re-issues hit the cap (${maxRetries})`);
         }
         consecutiveRetries++;
         continue;
       }
 
       case "tool_use": {
-        history.appendAssistantTurn(messages, message);
+        appendAssistant(message);
         consecutiveRetries = 0; // a successful tool-executing turn resets the consecutive counter
         const results: Anthropic.Beta.BetaToolResultBlockParam[] = [];
         for (const block of toolUses) {
@@ -174,7 +189,7 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
             // Guard fired mid-turn: stop now. Collected results are dropped —
             // the assistant turn has no tool_results, but the loop ends here,
             // so the conversation is never re-sent in this state.
-            return { status: "guard-stop", reason: guard.reason, steps, toolCalls };
+            return settle("guard-stop", guard.reason);
           }
           toolCalls++;
           results.push(
@@ -189,23 +204,22 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
         }
         // ALL tool results for this turn go in a SINGLE user message.
         history.appendToolResults(messages, results);
+        // Mid-turn compaction seam (M6): runs between loop iterations, after
+        // the tool results are appended — a long turn can't overflow the
+        // window mid-flight.
+        if (onContextPressure !== undefined) await onContextPressure();
         continue;
       }
 
       case "end_turn":
       case "stop_sequence": {
-        history.appendAssistantTurn(messages, message);
-        return { status: "completed", steps, toolCalls };
+        appendAssistant(message);
+        return settle("completed");
       }
 
       default: {
         // compaction / model_context_window_exceeded / anything unexpected.
-        return {
-          status: "provider-error",
-          reason: `model stopped unexpectedly (stop_reason: ${String(message.stop_reason)})`,
-          steps,
-          toolCalls,
-        };
+        return settle("provider-error", `model stopped unexpectedly (stop_reason: ${String(message.stop_reason)})`);
       }
     }
   }

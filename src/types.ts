@@ -167,6 +167,9 @@ export interface HookEntry {
 
 // ── Durable session/event store ──────────────────────────────────────────
 
+/** Compaction stage (M6 pipeline): cleared stale tool outputs, summarized history, or truncated oldest history. */
+export type CompactionMode = "clear" | "summarize" | "truncate";
+
 export type SessionEvent =
   | { type: "gate.started"; runId: string; prNumber?: number; headSha: string; at: string }
   | { type: "gate.stage"; runId: string; stage: GateStageId; at: string }
@@ -174,13 +177,15 @@ export type SessionEvent =
   | { type: "model.step"; runId: string; sessionId: string; at: string }
   | { type: "tool.call"; runId: string; tool: string; inputSummary?: string; at: string }
   | { type: "tool.result"; runId: string; tool: string; ok: boolean; at: string }
-  /** Interactive-harness context compaction (M6): history was summarized in place. */
+  /** Interactive-harness context compaction (M6): history was compressed in place (see CompactionMode). */
   | {
       type: "session.compact";
       runId: string;
       sessionId: string;
       estimatedBefore: number;
       estimatedAfter: number;
+      /** Which stage compressed the history — optional for backward compatibility with older logs. */
+      mode?: CompactionMode;
       at: string;
     }
   | { type: "fix.iteration"; runId: string; n: number; at: string }

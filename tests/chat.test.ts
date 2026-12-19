@@ -11,14 +11,16 @@ import { test, expect, afterAll } from "bun:test";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type Anthropic from "@anthropic-ai/sdk";
 import { ChatSession } from "../src/chat/session";
 import type { ChatSessionOptions } from "../src/chat/session";
 import { loadSession } from "../src/chat/persistence";
+import { CLEAR_PLACEHOLDER, estimateTokens, SUMMARY_PROMPT } from "../src/chat/compaction";
 import { ConfigError } from "../src/config";
 import { evaluatePermission } from "../src/permissions/policy";
 import type { Provider } from "../src/providers";
 import type { ToolExecutor } from "../src/tools";
-import { MockProvider, mockMessage, toolUseBlock } from "./mockProvider";
+import { MockProvider, mockMessage, mockUsage, toolUseBlock } from "./mockProvider";
 import { TASK_SYSTEM_PROMPT } from "../src/loop/task";
 import type { ApprovalRequest, PermissionRule, SessionEvent } from "../src/types";
 
@@ -40,6 +42,30 @@ function toolResults(session: ChatSession): Array<{ is_error?: boolean; content:
     ) as Array<{ is_error?: boolean; content: unknown }>;
   }
   return [];
+}
+
+type Msg = Anthropic.Beta.BetaMessageParam;
+
+/** Assistant tool_use message — history shape for the compaction tests. */
+const histToolUse = (id: string, name = "read_file"): Msg => ({
+  role: "assistant",
+  content: [{ type: "tool_use", id, name, input: { path: `${id}.txt`, offset: null, limit: null } }],
+});
+
+/** User tool_result message — history shape for the compaction tests. */
+const histToolResult = (id: string, body: string): Msg => ({
+  role: "user",
+  content: [{ type: "tool_result", tool_use_id: id, content: body }],
+});
+
+/** The tool_result blocks at a specific message index (clearing-pass assertions). */
+function resultBlocksAt(session: ChatSession, index: number): Array<{ content?: unknown; is_error?: boolean }> {
+  const m = session.messages[index];
+  if (m === undefined || m.role !== "user" || typeof m.content === "string") return [];
+  const blocks = m.content as unknown[];
+  return blocks.filter(
+    (b) => typeof b === "object" && b !== null && (b as { type?: string }).type === "tool_result",
+  ) as Array<{ content?: unknown; is_error?: boolean }>;
 }
 
 test("text-only send appends user + assistant messages and returns the reply", async () => {
@@ -314,7 +340,9 @@ test("compaction: past the threshold the history is replaced by one summary mess
   expect(typeof content).toBe("string");
   expect(String(content)).toContain("[Compacted conversation summary]");
   expect(String(content)).toContain("SUMMARY-TEXT");
-  expect(String(content)).toContain("Current request: follow-up");
+  // The verbatim tail merges into the summary message (roles keep alternating).
+  expect(String(content)).toContain("follow-up");
+  expect(session.messages[1]?.role).toBe("assistant");
   expect(session.textSince(0)).toBe("post-compaction reply");
 });
 
@@ -334,18 +362,28 @@ test("compaction persists a marker carrying the replacement state (resume sees t
   expect(loaded?.messages[1]?.role).toBe("assistant");
 });
 
-test("compaction failure is non-fatal — the turn continues on the full history", async () => {
+test("summarizer failure falls back to truncation — never continues on the full history", async () => {
   const events: SessionEvent[] = [];
   const provider = new MockProvider();
   provider.enqueue(mockMessage()); // reply to the first send
-  provider.enqueueError(new Error("summarizer down")); // the compaction step fails
-  provider.enqueue(mockMessage()); // the turn still completes
+  // Every ladder level fails (full → clipped → removed → text-only transcript).
+  for (let i = 0; i < 4; i++) provider.enqueueError(new Error("summarizer down"));
+  provider.enqueue(mockMessage()); // the turn still completes on the truncated history
   const session = makeSession(provider, { contextWindow: 100, onEvent: (e) => events.push(e) });
   await session.send(`task: ${"x".repeat(500)}`);
   const result = await session.send("follow-up");
   expect(result.status).toBe("completed");
-  expect(events.some((e) => e.type === "session.compact")).toBe(false);
-  expect(session.messages.length).toBe(4); // full history kept
+  const compact = events.find((e) => e.type === "session.compact") as
+    | Extract<SessionEvent, { type: "session.compact" }>
+    | undefined;
+  expect(compact?.mode).toBe("truncate");
+  expect(session.messages.length).toBe(2); // truncation note + tail merged, then the reply
+  const content = session.messages[0]?.content;
+  expect(String(content)).toContain("[Oldest history dropped");
+  expect(String(content)).toContain("follow-up");
+  expect(session.textSince(0)).toBe("done");
+  // The ladder retried all four levels before truncating (1 send-1 turn + 4 + 1 turn reply).
+  expect(provider.stepCalls.length).toBe(6);
 });
 
 test("contextUsage reports estimated tokens, window, and fraction for the TUI meter", async () => {
@@ -360,6 +398,200 @@ test("contextUsage reports estimated tokens, window, and fraction for the TUI me
   const after = session.contextUsage();
   expect(after.tokens).toBeGreaterThan(0);
   expect(after.fraction).toBe(after.tokens / 1000);
+});
+
+test("compaction: stage 1 clears stale tool outputs in place when past the clear threshold", async () => {
+  const events: SessionEvent[] = [];
+  const provider = new MockProvider();
+  provider.enqueue(mockMessage()); // the turn's reply — clearing is free, no summarizer step
+  const history: Msg[] = [{ role: "user", content: "start the task" }];
+  const letters = ["A", "B", "C", "D", "E"];
+  for (let i = 1; i <= 5; i++) {
+    history.push(histToolUse(`tu_${i}`), histToolResult(`tu_${i}`, (letters[i - 1] ?? "A").repeat(1500)));
+  }
+  const session = makeSession(provider, {
+    contextWindow: 3000,
+    resumeFrom: { sessionId: "sess-clear", messages: history },
+    onEvent: (e) => events.push(e),
+  });
+  const result = await session.send("continue the task");
+  expect(result.status).toBe("completed");
+  expect(provider.stepCalls.length).toBe(1); // clearing costs no inference
+  const compact = events.find((e) => e.type === "session.compact") as
+    | Extract<SessionEvent, { type: "session.compact" }>
+    | undefined;
+  expect(compact?.mode).toBe("clear");
+  expect(compact?.estimatedBefore).toBeGreaterThan(compact?.estimatedAfter ?? 0);
+  expect(session.messages.length).toBe(13); // 11 history + the new user turn + the reply
+  // The two oldest results were cleared; the newest three stay verbatim.
+  expect(String(resultBlocksAt(session, 2)[0]?.content)).toBe(CLEAR_PLACEHOLDER);
+  expect(String(resultBlocksAt(session, 4)[0]?.content)).toBe(CLEAR_PLACEHOLDER);
+  expect(String(resultBlocksAt(session, 6)[0]?.content)).toBe("C".repeat(1500));
+  expect(String(resultBlocksAt(session, 8)[0]?.content)).toBe("D".repeat(1500));
+  expect(String(resultBlocksAt(session, 10)[0]?.content)).toBe("E".repeat(1500));
+});
+
+test("compaction: a mid-turn overflow is caught between agent-loop iterations", async () => {
+  writeFileSync(join(root, "big.txt"), "x".repeat(12000));
+  const events: SessionEvent[] = [];
+  const provider = new MockProvider();
+  provider.enqueue(
+    mockMessage({
+      stop_reason: "tool_use",
+      content: [toolUseBlock("tu_2", "read_file", { path: "big.txt", offset: null, limit: null })],
+    }),
+  );
+  provider.enqueue(mockMessage({ content: [{ type: "text", text: "MID-TURN-SUMMARY", citations: null }] }));
+  provider.enqueue(mockMessage({ content: [{ type: "text", text: "done", citations: null }] }));
+  const history: Msg[] = [
+    { role: "user", content: "read the big file" },
+    histToolUse("tu_1"),
+    histToolResult("tu_1", "R".repeat(600)),
+    { role: "assistant", content: "earlier answer" },
+  ];
+  const session = makeSession(provider, {
+    contextWindow: 3000,
+    resumeFrom: { sessionId: "sess-midturn", messages: history },
+    onEvent: (e) => events.push(e),
+  });
+  const result = await session.send("go");
+  expect(result.status).toBe("completed");
+  expect(provider.stepCalls.length).toBe(3); // turn step + summarizer step + closing step
+  expect(provider.stepCalls[0]?.messages.length).toBe(5); // history + the new user turn
+  const summaryStep = provider.stepCalls[1];
+  expect(summaryStep?.system).toBe(SUMMARY_PROMPT);
+  expect(summaryStep?.messages.length).toBe(5); // everything before the verbatim tail
+  expect(summaryStep?.tools).toEqual([]);
+  expect(session.messages.length).toBe(4); // summary head + verbatim tail (assistant + tool_result) + reply
+  expect(String(session.messages[0]?.content)).toContain("[Compacted conversation summary]");
+  expect(String(session.messages[0]?.content)).toContain("MID-TURN-SUMMARY");
+  expect(session.messages[1]?.role).toBe("assistant");
+  expect(session.messages[2]?.role).toBe("user");
+  const compact = events.find((e) => e.type === "session.compact") as
+    | Extract<SessionEvent, { type: "session.compact" }>
+    | undefined;
+  expect(compact?.mode).toBe("summarize");
+  expect(result.replyText).toBe("done");
+  expect(session.textSince(0)).toBe("done");
+});
+
+test("compaction: provider-measured usage (input + cache tokens) anchors the context meter", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(
+    mockMessage({
+      usage: mockUsage({ input_tokens: 400, cache_read_input_tokens: 300, cache_creation_input_tokens: 50 }),
+    }),
+  );
+  const session = makeSession(provider, { contextWindow: 1000 });
+  await session.send("hello");
+  const after = session.contextUsage();
+  expect(after.tokens).toBeGreaterThanOrEqual(750); // measured 400 + 300 + 50
+  expect(after.tokens).toBeLessThan(900);
+  expect(after.fraction).toBe(after.tokens / 1000);
+  expect(estimateTokens(session.messages)).toBeLessThan(100); // the estimate alone would miss this badly
+});
+
+test("/compact: preview is non-mutating; apply replaces history with the summary", async () => {
+  const events: SessionEvent[] = [];
+  const provider = new MockProvider();
+  provider.enqueue(mockMessage({ content: [{ type: "text", text: "PREVIEW-SUMMARY", citations: null }] }));
+  const history: Msg[] = [
+    { role: "user", content: "first question" },
+    { role: "assistant", content: "first answer" },
+    { role: "user", content: "second question" },
+    { role: "assistant", content: "second answer" },
+  ];
+  const session = makeSession(provider, {
+    resumeFrom: { sessionId: "sess-manual", messages: history },
+    onEvent: (e) => events.push(e),
+  });
+  const preview = await session.previewCompact();
+  expect(preview).toBe("PREVIEW-SUMMARY");
+  expect(provider.stepCalls[0]?.system).toBe(SUMMARY_PROMPT);
+  expect(provider.stepCalls[0]?.messages.length).toBe(3); // everything before the last atomic group
+  // Preview never touches the live history.
+  expect(session.messages.length).toBe(4);
+  expect(session.messages[0]?.content).toBe("first question");
+  // Empty previews are rejected.
+  expect(await session.applyCompact("")).toBe(false);
+  expect(await session.applyCompact("   ")).toBe(false);
+  expect(session.messages.length).toBe(4);
+  // Apply swaps in the summary head + the verbatim tail.
+  expect(await session.applyCompact(preview ?? "")).toBe(true);
+  expect(session.messages.length).toBe(2);
+  expect(String(session.messages[0]?.content)).toContain("[Compacted conversation summary]");
+  expect(String(session.messages[0]?.content)).toContain("PREVIEW-SUMMARY");
+  expect(session.messages[1]?.role).toBe("assistant");
+  const compact = events.find((e) => e.type === "session.compact") as
+    | Extract<SessionEvent, { type: "session.compact" }>
+    | undefined;
+  expect(compact?.mode).toBe("summarize");
+  // A fresh session has nothing to compact.
+  const fresh = makeSession(new MockProvider());
+  expect(await fresh.previewCompact()).toBeNull();
+});
+
+test("compaction: the summarizer ladder retries with shorter transcripts on failure", async () => {
+  const provider = new MockProvider();
+  provider.enqueueError(new Error("summarizer down")); // level 1 (full transcript) fails
+  provider.enqueue(mockMessage({ content: [{ type: "text", text: "LEVEL-2-SUMMARY", citations: null }] }));
+  const history: Msg[] = [
+    { role: "user", content: "task" },
+    histToolUse("tu_1"),
+    histToolResult("tu_1", "x".repeat(8000)),
+    { role: "assistant", content: "answer" },
+    { role: "user", content: "follow-up" },
+  ];
+  const session = makeSession(provider, { resumeFrom: { sessionId: "sess-ladder", messages: history } });
+  const preview = await session.previewCompact();
+  expect(preview).toBe("LEVEL-2-SUMMARY");
+  expect(provider.stepCalls.length).toBe(2); // both ladder attempts ran
+  expect(provider.stepCalls[0]?.system).toBe(SUMMARY_PROMPT);
+  expect(provider.stepCalls[1]?.system).toBe(SUMMARY_PROMPT);
+  const level1 = JSON.stringify(provider.stepCalls[0]?.messages ?? []);
+  const level2 = JSON.stringify(provider.stepCalls[1]?.messages ?? []);
+  expect(level2.length).toBeLessThan(level1.length);
+  expect(level2).toContain("…[clipped"); // the oversized tool output was clipped, not dropped
+  // Preview never touches the live history.
+  expect(session.messages.length).toBe(5);
+});
+
+test("compaction: an empty summary counts as a failed attempt and retries", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(mockMessage({ content: [{ type: "text", text: "", citations: null }] })); // empty → retry
+  provider.enqueue(mockMessage({ content: [{ type: "text", text: "REAL-SUMMARY", citations: null }] }));
+  const history: Msg[] = [
+    { role: "user", content: "question one" },
+    { role: "assistant", content: "answer one" },
+    { role: "user", content: "question two" },
+    { role: "assistant", content: "answer two" },
+  ];
+  const session = makeSession(provider, { resumeFrom: { sessionId: "sess-empty-summary", messages: history } });
+  const preview = await session.previewCompact();
+  expect(preview).toBe("REAL-SUMMARY");
+  expect(provider.stepCalls.length).toBe(2);
+  expect(provider.stepCalls[0]?.system).toBe(SUMMARY_PROMPT);
+  expect(provider.stepCalls[1]?.system).toBe(SUMMARY_PROMPT);
+});
+
+test("replyText matches textSince across a tool-using turn (compaction-proof render path)", async () => {
+  writeFileSync(join(root, "note.txt"), "alpha");
+  const provider = new MockProvider();
+  provider.enqueue(
+    mockMessage({
+      stop_reason: "tool_use",
+      content: [
+        { type: "text", text: "working", citations: null },
+        toolUseBlock("tu_1", "read_file", { path: "note.txt", offset: null, limit: null }),
+      ],
+    }),
+  );
+  provider.enqueue(mockMessage({ content: [{ type: "text", text: "finished", citations: null }] }));
+  const session = makeSession(provider);
+  const result = await session.send("read the note");
+  expect(result.status).toBe("completed");
+  expect(result.replyText).toBe("working\n\nfinished");
+  expect(session.textSince(0)).toBe(result.replyText);
 });
 
 test("thinking blocks are stripped from stored history (portable across providers)", async () => {
