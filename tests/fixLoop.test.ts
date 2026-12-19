@@ -5,7 +5,11 @@
  * Covers: fixed/exhausted statuses, feedback injection between iterations,
  * non-completed turn mapping (provider-error / refused / guard-stop /
  * retries-exhausted) with gates NOT re-run, evidence identity when the turn
- * can't complete, the anti-gaming prompt, and fix.iteration events.
+ * can't complete, the anti-gaming prompt, fix.iteration events, and
+ * prove-the-test attribution (thesis P5: a pass with an unchanged workspace
+ * is unproven → fail closed; committed/edited workspaces are credited;
+ * non-git workspaces degrade to "unknown"). ALL git access is injected —
+ * no real git or API is touched by the attribution tests.
  */
 
 import { test, expect, afterAll } from "bun:test";
@@ -18,6 +22,26 @@ import { defaultConfig } from "../src/config";
 import { ProviderError } from "../src/providers";
 import { MockProvider, mockMessage, toolUseBlock } from "./mockProvider";
 import type { Evidence, SessionEvent, ShepherdConfig } from "../src/types";
+import type { GitRunner } from "../src/gates/proveTest";
+
+/**
+ * Fake git runner for prove-the-test: captureSnapshot runs rev-parse → status
+ * → diff per snapshot, so calls 1–3 are the start snapshot and calls 4–6 the
+ * end snapshot. Steps beyond the script fail like a missing git repo.
+ */
+function scriptedGit(steps: { head: string; status?: string; diff?: string }[]): GitRunner {
+  let n = 0;
+  return async (args) => {
+    const i = n++;
+    if (i >= steps.length) return { code: 128, stdout: "" };
+    const step = steps[i]!;
+    if (args[0] === "rev-parse") return { code: 0, stdout: `${step.head}\n` };
+    if (args[0] === "status") return { code: 0, stdout: step.status ?? "" };
+    return { code: 0, stdout: step.diff ?? "" };
+  };
+}
+
+const cleanSnapshot = { head: "aaaa1111", status: "", diff: "" };
 
 const cwd = mkdtempSync(join(tmpdir(), "shepherd-fixloop-"));
 afterAll(() => rmSync(cwd, { recursive: true, force: true }));
@@ -199,4 +223,72 @@ test("fix.iteration events carry iteration numbers", async () => {
     (e): e is Extract<SessionEvent, { type: "fix.iteration" }> => e.type === "fix.iteration",
   );
   expect(fixEvents.map((e) => e.n)).toEqual([1, 2]);
+});
+// ── prove-the-test (thesis P5) ─────────────────────────────────────────
+
+test("prove-the-test: gates pass with an unchanged workspace → unproven, fail closed", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(mockMessage()); // end_turn
+  const git = scriptedGit([cleanSnapshot, cleanSnapshot, cleanSnapshot, cleanSnapshot, cleanSnapshot, cleanSnapshot]);
+  const result = await runFixLoop({
+    config, provider, cwd, runId: "run_fix", failedEvidence,
+    runGates: async () => passEvidence,
+    git,
+  });
+  expect(result.status).toBe("unproven");
+  expect(result.attribution).toBe("unchanged");
+  expect(result.iterations).toBe(1);
+  expect(result.reason).toContain("not attributable");
+  // Evidence stays the passing re-run — the routing decision lives in the status.
+  expect(result.finalEvidence[0]?.status).toBe("pass");
+});
+
+test("prove-the-test: agent committed the fix → fixed, attribution changed", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(mockMessage());
+  const git = scriptedGit([
+    cleanSnapshot, cleanSnapshot, cleanSnapshot, // start
+    { head: "bbbb2222" }, { head: "bbbb2222" }, { head: "bbbb2222" }, // end — HEAD moved
+  ]);
+  const result = await runFixLoop({
+    config, provider, cwd, runId: "run_fix", failedEvidence,
+    runGates: async () => passEvidence,
+    git,
+  });
+  expect(result.status).toBe("fixed");
+  expect(result.attribution).toBe("changed");
+});
+
+test("prove-the-test: agent edited the tree → fixed, attribution changed", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(mockMessage());
+  const edited = { head: "aaaa1111", status: " M a.txt\n", diff: "diff --git a/a.txt b/a.txt" };
+  const git = scriptedGit([cleanSnapshot, cleanSnapshot, cleanSnapshot, edited, edited, edited]);
+  const result = await runFixLoop({
+    config, provider, cwd, runId: "run_fix", failedEvidence,
+    runGates: async () => passEvidence,
+    git,
+  });
+  expect(result.status).toBe("fixed");
+  expect(result.attribution).toBe("changed");
+});
+
+test("prove-the-test: non-git workspace → attribution unknown, verdict stays evidence-driven", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(mockMessage());
+  const git: GitRunner = async () => ({ code: 128, stdout: "" }); // not a git repo / git missing
+  const result = await runFixLoop({
+    config, provider, cwd, runId: "run_fix", failedEvidence,
+    runGates: async () => passEvidence,
+    git,
+  });
+  expect(result.status).toBe("fixed");
+  expect(result.attribution).toBe("unknown");
+});
+
+test("fix prompt carries the prove-the-test rule", () => {
+  const prompt = buildFixPrompt(failedEvidence);
+  expect(prompt).toContain("Prove-the-test");
+  expect(prompt).toContain("unproven");
+  expect(prompt).toContain("a pass you did not cause does not count");
 });

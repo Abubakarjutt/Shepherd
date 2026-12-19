@@ -9,7 +9,10 @@
  * the agent can never declare victory itself.
  *
  * Status → verdict mapping (done in cmdGate):
- *  - fixed          → evidence-driven verdict (gates passed)
+ *  - fixed          → evidence-driven verdict (gates passed, workspace changed)
+ *  - unproven       → needs-human (prove-the-test, thesis P5: gates passed but
+ *                     the workspace never changed — the pass is not attributable
+ *                     to a fix; a flaky gate going away is not a fix)
  *  - exhausted /
  *    guard-stop /
  *    refused /
@@ -18,6 +21,14 @@
  */
 
 import type { Evidence, SessionEvent, ShepherdConfig } from "../types";
+import {
+  captureSnapshot,
+  checkFixAttribution,
+  gitRunner,
+  type AttributionSnapshot,
+  type FixAttribution,
+  type GitRunner,
+} from "../gates/proveTest";
 import type { Provider } from "../providers";
 import type { ToolHookConfig } from "../hooks/tools";
 import { workspaceTools } from "../tools";
@@ -26,7 +37,8 @@ import { runAgentTurn } from "./step";
 import * as history from "./history";
 
 export type FixLoopStatus =
-  | "fixed" // gates re-passed after agent fixes
+  | "fixed" // gates re-passed after agent fixes AND the workspace demonstrably changed
+  | "unproven" // gates passed but the workspace is unchanged — pass not attributable (prove-the-test)
   | "exhausted" // maxIterations reached, gates still failing
   | "guard-stop" // a guard fired before gates could re-pass
   | "provider-error" // provider failed → route to needs-human
@@ -42,6 +54,8 @@ export interface FixLoopOptions {
   failedEvidence: Evidence[];
   /** Re-run the configured gates (injected so tests can mock; cmdGate passes the real pipeline). */
   runGates: () => Promise<Evidence[]>;
+  /** Workspace-attribution runner for prove-the-test (injected so tests never shell out; defaults to real git in cwd). */
+  git?: GitRunner;
   onEvent?: (event: SessionEvent) => void;
 }
 
@@ -51,6 +65,8 @@ export interface FixLoopResult {
   reason?: string;
   /** Latest gate evidence after the fix loop — replaces initial evidence for verdict assembly. */
   finalEvidence: Evidence[];
+  /** prove-the-test attribution of the passing re-run (thesis P5); absent when gates never passed. */
+  attribution?: FixAttribution;
 }
 
 const FIX_SYSTEM = `You are Shepherd, the fix agent of an automated verification harness running unattended in CI. You receive gate failure evidence and must fix the underlying code so the gates pass — without gaming the gates. Be surgical: the smallest change that fixes the root cause. The code index (find_code / file_api / trace_calls / repo_map) locates the code to fix cheaply — prefer it over reading whole files. You cannot ask questions; decide from the evidence. When you are done fixing, stop — the harness re-runs the gates itself.`;
@@ -75,6 +91,7 @@ Rules:
 - Work only inside the workspace. Use read_file / edit_file / write_file to inspect and fix; run_command for quick checks (test and typecheck commands are auto-approved by policy).
 - Fix root causes in source code. NEVER weaken, delete, skip, or rewrite tests, assertions, gate commands, or security scans to make a check pass — that defeats the purpose of verification.
 - Do not touch .shepherd.yaml, CI workflow files, or gate configuration.
+- Prove-the-test: a pass you did not cause does not count. If the gates pass again with no workspace change, the harness rejects the run as unproven — make the failing check pass because of your change, not because the failure went away.
 - After your fixes, stop. The harness re-runs the gates; do not run the full gate suite yourself.`;
 }
 
@@ -105,6 +122,12 @@ export async function runFixLoop(options: FixLoopOptions): Promise<FixLoopResult
   const messages = history.buildInitialMessages(buildFixPrompt(failedEvidence));
   let iterations = 0;
   let lastEvidence = failedEvidence;
+
+  // Prove-the-test (thesis P5): snapshot the workspace before the agent acts,
+  // so a passing re-run can be checked for attribution — did anything actually
+  // change? Non-git workspaces degrade to "unknown" (see gates/proveTest.ts).
+  const git = options.git ?? gitRunner(cwd);
+  const startSnapshot: AttributionSnapshot | null = await captureSnapshot(cwd, git);
 
   while (iterations < fixConfig.maxIterations) {
     iterations++;
@@ -145,7 +168,21 @@ export async function runFixLoop(options: FixLoopOptions): Promise<FixLoopResult
     lastEvidence = await runGates();
     const stillFailing = lastEvidence.filter((e) => e.status === "fail" || e.status === "error");
     if (stillFailing.length === 0) {
-      return { status: "fixed", iterations, finalEvidence: lastEvidence };
+      // Prove-the-test gate: credit the pass only when the workspace
+      // demonstrably changed. Identical snapshots mean the agent fixed nothing
+      // and a flaky gate merely went away — fail closed to "unproven" rather
+      // than report a pass nobody caused.
+      const attribution = await checkFixAttribution(cwd, startSnapshot, git);
+      if (attribution === "unchanged") {
+        return {
+          status: "unproven",
+          iterations,
+          attribution,
+          reason: "gates passed but the workspace is unchanged — the pass is not attributable to a fix",
+          finalEvidence: lastEvidence,
+        };
+      }
+      return { status: "fixed", iterations, attribution, finalEvidence: lastEvidence };
     }
 
     if (iterations < fixConfig.maxIterations) {

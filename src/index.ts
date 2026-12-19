@@ -599,12 +599,28 @@ async function attemptFix(args: {
     // The harness couldn't do its job — route to a reviewer.
     revised.verdict = "needs-human";
     revised.reason = appendReason(revised.reason, `fix loop aborted: ${result.reason ?? "provider error"}`);
+  } else if (result.status === "unproven") {
+    // Prove-the-test (thesis P5): gates passed on re-run, but the workspace
+    // never changed — the pass is not attributable to a fix (a flaky gate going
+    // away is not a fix). Fail closed: route to a reviewer instead of crediting
+    // a pass nobody caused.
+    revised.verdict = "needs-human";
+    revised.reason = appendReason(revised.reason, `prove-the-test failed: ${result.reason ?? "workspace unchanged"}`);
   } else if (result.status !== "fixed") {
     // exhausted / guard-stop / refused / retries-exhausted: gates unchanged or
     // still failing — the verdict stays fail. Never silently pass.
     revised.reason = appendReason(
       revised.reason,
       `fix loop ended (${result.status}): ${result.reason ?? "no reason recorded"}`,
+    );
+  }
+  if (result.status === "fixed" && result.attribution === "unknown") {
+    // Not a git workspace: attribution cannot run. The verdict stays
+    // evidence-driven, but record that proof is unavailable — transparent,
+    // not silent.
+    revised.reason = appendReason(
+      revised.reason,
+      "prove-the-test: attribution unavailable (workspace is not a git repository)",
     );
   }
   return revised;
