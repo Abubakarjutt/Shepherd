@@ -129,6 +129,7 @@ The run is complete only when you have observed: the launch command's output, th
 
 - Push constraints into deterministic structure (a command, a lint, a gate); prose is the last resort.
 - Build the skill from an OBSERVED failure: pressure-case the exact rationalization you saw, not a generic one.
+- Before editing a skill, read the newest retrospectives in \`.shepherd/retros/\` — a skill edit is built from an observed session failure, not a guess. \`shepherd retro\` writes them.
 - Write model-neutrally: no workaround tuned to one model's failures — skills validated against one model make stronger models worse. Write the procedure, not the workaround.
 - One skill, one job. A skill that does three things is three skills.
 

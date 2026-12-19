@@ -11,13 +11,14 @@
  * 3 config/internal/usage error.
  */
 
-import { existsSync, writeFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import type Anthropic from "@anthropic-ai/sdk";
 import { appendOverride, findOverride, isValidSha, loadOverrides } from "./ci/overrides";
 import { loadSession } from "./chat/persistence";
 import { loadSkills } from "./chat/skills";
 import { countIssues, lintSkills } from "./chat/skillLint";
+import { ABLATION_BAR, ablateFile } from "./chat/proseAblate";
 import { CONFIG_TEMPLATE, ConfigError, DEFAULT_CONFIG_PATH, GLOBAL_CONFIG_TEMPLATE, globalConfigPath, loadConfig } from "./config";
 import { detectBaseRef } from "./gates/diff";
 import { countConfiguredGates, runConfiguredGates } from "./gates/pipeline";
@@ -26,6 +27,7 @@ import { assembleVerdict, EXIT_CODES, EXIT_CONFIG_ERROR } from "./gates/verdict"
 import { runHooks } from "./hooks/engine";
 import { CodeIndex } from "./index/store";
 import { runFixLoop } from "./loop/fixLoop";
+import { runRetro } from "./loop/retro";
 import { loadPermissionRules } from "./permissions/store";
 import { ProviderResolutionError, resolveProvider, resolveProviderEntry } from "./providers";
 import type { Provider, ResolvedProvider } from "./providers";
@@ -47,7 +49,7 @@ import type {
 } from "./types";
 
 interface CliOptions {
-  cmd: "gate" | "init" | "override" | "audit" | "chat" | "index" | "lint-skills" | "help";
+  cmd: "gate" | "init" | "override" | "audit" | "chat" | "index" | "lint-skills" | "retro" | "ablate" | "help";
   config?: string;
   sandbox?: "docker" | "local";
   image?: string;
@@ -64,6 +66,10 @@ interface CliOptions {
   print?: string;
   /** chat: --resume <sessionId> — continue a saved session (.shepherd/sessions/). */
   resume?: string;
+  /** retro: --session <id> — which session to retro (default: newest). */
+  session?: string;
+  /** ablate: --apply — delete candidate sections in place. */
+  apply?: boolean;
   /** init: --global — write ~/.shepherd.yaml (the global fallback config). */
   global?: boolean;
   /** Positional args (override: <sha> <reason...>). */
@@ -96,6 +102,19 @@ Usage:
                              trigger-style descriptions, STOP conditions, model
                              neutrality, prose density. Exit 1 when any skill has an
                              error-level issue.
+  shepherd retro    [--session <id>]
+                             write a session retrospective from .shepherd/sessions/
+                             into .shepherd/retros/ — the cross-session learning
+                             artifact: observed failures, root causes, skill
+                             proposals (each with its evidence), environment fixes.
+                             Fail-closed on structure: incomplete output is not
+                             written.
+  shepherd ablate   [path] [--apply]
+                             prose-ablation audit of agent-facing docs (default:
+                             .shepherd/skills): score each ## section by directive
+                             density; flag pure-narrative sections below the bar
+                             (commands and prohibitions are never flagged). Exit 1
+                             when debt is found; --apply deletes candidates in place.
 
 config resolution (without --config): the project's .shepherd.yaml, falling back
 to the global ~/.shepherd.yaml — so \`shepherd chat\` works from any directory.
@@ -131,6 +150,15 @@ index flags:
 lint-skills flags:
   --cwd <path>        repository root (default: .)
 
+retro flags:
+  --session <id>      session to retro (default: newest in .shepherd/sessions/)
+  --config <path>     config file (default: .shepherd.yaml)
+  --cwd <path>        workspace root (default: .)
+
+ablate flags:
+  --apply             delete candidate sections in place
+  --cwd <path>        workspace root (default target: .shepherd/skills)
+
 chat flags:
   --config <path>     config file (default: .shepherd.yaml)
   --cwd <path>        repository root (default: .)
@@ -160,7 +188,7 @@ function log(msg: string): void {
 function parseArgs(argv: string[]): CliOptions {
   const first = argv[0];
   const cmd =
-    first === "gate" || first === "init" || first === "override" || first === "audit" || first === "chat" || first === "index" || first === "lint-skills"
+    first === "gate" || first === "init" || first === "override" || first === "audit" || first === "chat" || first === "index" || first === "lint-skills" || first === "retro" || first === "ablate"
       ? first
       : "help";
   const opts: CliOptions = { cmd, positional: [] };
@@ -199,6 +227,8 @@ function parseArgs(argv: string[]): CliOptions {
   if (flags.has("latest")) opts.latest = true;
   if (flags.has("print")) opts.print = flags.get("print");
   if (flags.has("resume")) opts.resume = flags.get("resume");
+  if (flags.has("session")) opts.session = flags.get("session");
+  if (flags.has("apply")) opts.apply = true;
   if (flags.has("sandbox")) {
     const v = flags.get("sandbox");
     if (v !== "docker" && v !== "local") {
@@ -1193,6 +1223,88 @@ function cmdLintSkills(opts: CliOptions): void {
   process.exit(counts.error > 0 ? 1 : 0);
 }
 
+// ── retro ───────────────────────────────────────────────────────────────
+
+/**
+ * Session retrospective (thesis implication 6 — the learning loop): read the
+ * persisted session log, write a facts-only retrospective into
+ * .shepherd/retros/. Fail-closed on structure — an incomplete retro is not
+ * written (a retrospective claiming structure it doesn't have is worse than
+ * none). Skill proposals feed skill edits: author-a-skill points at the retro
+ * directory so skill changes are built from observed failures.
+ */
+async function cmdRetro(opts: CliOptions): Promise<void> {
+  const cwd = opts.cwd ?? process.cwd();
+  const { config, resolved } = await loadChatProvider(opts, cwd);
+  const result = await runRetro({
+    provider: resolved.provider,
+    cwd,
+    config,
+    ...(opts.session !== undefined ? { sessionId: opts.session } : {}),
+  });
+  if (result.status === "no-session") {
+    log(`retro: no session found under ${join(cwd, ".shepherd", "sessions")} — run \`shepherd chat\` first (sessions persist automatically)`);
+    process.exit(1);
+  }
+  if (result.status === "failed") {
+    log(`retro: ${result.reason ?? "turn failed"}`);
+    process.exit(1);
+  }
+  if (result.status === "incomplete") {
+    log(`retro: agent output is missing required sections: ${(result.missingSections ?? []).join(", ")}`);
+    log("retro: not written — fail closed on structure");
+    console.log(result.text ?? "");
+    process.exit(1);
+  }
+  console.log(`retro: ${result.filePath}`);
+  log(`session ${result.sessionId} · ${result.messageCount} messages · provider '${resolved.name}'`);
+}
+
+// ── ablate ──────────────────────────────────────────────────────────────
+
+/**
+ * Prose-ablation audit (thesis implication 7): score agent-facing markdown by
+ * directive density; flag pure-narrative sections below the bar. Report goes
+ * to stdout; exit 1 when debt is found (fail-closed, lint-skills style);
+ * --apply deletes candidates in place. Commands and prohibitions are never
+ * flagged — a deleted rule is worse than a verbose one.
+ */
+function cmdAblate(opts: CliOptions): void {
+  const cwd = opts.cwd ?? process.cwd();
+  const target =
+    opts.positional?.[0] !== undefined
+      ? resolve(cwd, opts.positional[0])
+      : resolve(cwd, ".shepherd", "skills");
+  if (!existsSync(target)) {
+    log(`ablate: nothing at ${target} — pass a file/directory, or run in a workspace with .shepherd/skills/`);
+    process.exit(EXIT_CONFIG_ERROR);
+  }
+  const files: string[] = [];
+  if (statSync(target).isDirectory()) {
+    for (const entry of readdirSync(target, { withFileTypes: true })) {
+      if (entry.isFile() && entry.name.endsWith(".md")) files.push(join(target, entry.name));
+    }
+  } else {
+    files.push(target);
+  }
+  let candidates = 0;
+  for (const file of files) {
+    const report = ablateFile(file, opts.apply === true);
+    for (const c of report.candidates) {
+      candidates++;
+      console.log(
+        `${report.file} → "${c.heading}" (score ${c.score.toFixed(2)} < ${String(ABLATION_BAR)}${opts.apply === true ? " — removed" : ""})`,
+      );
+    }
+  }
+  if (opts.apply === true) {
+    console.log(`ablate: ${files.length} files scanned — removed ${candidates} narrative sections`);
+    return;
+  }
+  console.log(`ablate: ${files.length} files — ${candidates} ablation candidates`);
+  process.exit(candidates > 0 ? 1 : 0);
+}
+
 // ── main ─────────────────────────────────────────────────────────────────
 
 async function main(): Promise<void> {
@@ -1215,6 +1327,12 @@ async function main(): Promise<void> {
       break;
     case "lint-skills":
       cmdLintSkills(opts);
+      break;
+    case "retro":
+      await cmdRetro(opts);
+      break;
+    case "ablate":
+      cmdAblate(opts);
       break;
     case "chat":
       if (opts.print !== undefined) await cmdChatPrint(opts);
