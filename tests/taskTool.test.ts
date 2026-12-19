@@ -16,7 +16,13 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type Anthropic from "@anthropic-ai/sdk";
-import { createTaskTool, TASK_SYSTEM_PROMPT, MAX_TASK_RESULT_CHARS } from "../src/loop/task";
+import {
+  createTaskTool,
+  TASK_SYSTEM_PROMPT,
+  VERIFY_SYSTEM_PROMPT,
+  MAX_TASK_RESULT_CHARS,
+  MAX_FANOUT_PER_TURN,
+} from "../src/loop/task";
 import type { TaskToolOptions } from "../src/loop/task";
 import { runAgentTurn } from "../src/loop/step";
 import type { AgentTurnOptions } from "../src/loop/step";
@@ -293,4 +299,72 @@ test("integration: bypass mode auto-approves task asks without consulting the se
   expect(approvalCalled).toBe(false); // the mode auto-approved — the seam was never consulted
   const blocks = messages[2]?.content as Anthropic.Beta.BetaToolResultBlockParam[];
   expect(String(blocks[0]?.content)).toContain("child done");
+});
+// ── Back-pressure fan-out cap + verify mode (P9/P14) ───────────────────
+
+test("fan-out cap: delegations past the cap are refused with a STOP message", async () => {
+  const provider = new MockProvider();
+  for (let i = 0; i < 3; i++) {
+    provider.enqueue(mockMessage({ content: [{ type: "text", text: `report ${i}`, citations: null }] }));
+  }
+  const tool = makeTaskTool(provider, { fanOutCap: 3 });
+  for (let i = 0; i < 3; i++) {
+    const res = await tool.execute({ description: `t${i}`, prompt: "do it" });
+    expect(res.isError).toBeUndefined();
+  }
+  const blocked = await tool.execute({ description: "t4", prompt: "do it" });
+  expect(blocked.isError).toBe(true);
+  expect(String(blocked.content)).toContain("Fan-out cap reached");
+  expect(String(blocked.content)).toContain("STOP delegating");
+  // The blocked call never reached the provider — back-pressure is structural.
+  expect(provider.stepCalls.length).toBe(3);
+});
+
+test("default fan-out cap is MAX_FANOUT_PER_TURN", async () => {
+  const provider = new MockProvider();
+  for (let i = 0; i <= MAX_FANOUT_PER_TURN; i++) {
+    provider.enqueue(mockMessage({ content: [{ type: "text", text: "ok", citations: null }] }));
+  }
+  const tool = makeTaskTool(provider);
+  for (let i = 0; i < MAX_FANOUT_PER_TURN; i++) {
+    expect((await tool.execute({ description: `t${i}`, prompt: "x" })).isError).toBeUndefined();
+  }
+  expect((await tool.execute({ description: "over", prompt: "x" })).isError).toBe(true);
+});
+
+test("beginTurn resets the fan-out counter — back-pressure is per turn, not per session", async () => {
+  const provider = new MockProvider();
+  for (let i = 0; i < 2; i++) {
+    provider.enqueue(mockMessage({ content: [{ type: "text", text: "ok", citations: null }] }));
+  }
+  const tool = makeTaskTool(provider, { fanOutCap: 1 });
+  expect((await tool.execute({ description: "a", prompt: "x" })).isError).toBeUndefined();
+  expect((await tool.execute({ description: "b", prompt: "x" })).isError).toBe(true);
+  tool.beginTurn();
+  expect((await tool.execute({ description: "c", prompt: "x" })).isError).toBeUndefined();
+});
+
+test("verify mode: the child runs under VERIFY_SYSTEM_PROMPT and the header tags verify", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(
+    mockMessage({ content: [{ type: "text", text: "VERDICT: PASS — ran bun test, all green", citations: null }] }),
+  );
+  const tool = makeTaskTool(provider);
+  const res = await tool.execute({ description: "verify", prompt: "check the fix", mode: "verify" });
+  expect(res.isError).toBeUndefined();
+  expect(String(res.content)).toContain("[subagent status: completed · verify");
+  expect(String(res.content)).toContain("VERDICT: PASS");
+  expect(provider.stepCalls[0]?.system).toBe(VERIFY_SYSTEM_PROMPT);
+  // The verifier's history is prompt-only — it never sees the parent narrative.
+  expect(provider.stepCalls[0]?.messages).toEqual([{ role: "user", content: "check the fix" }]);
+});
+
+test("work mode is the default — no mode field behaves as before", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(mockMessage({ content: [{ type: "text", text: "done", citations: null }] }));
+  const tool = makeTaskTool(provider);
+  const res = await tool.execute({ description: "work", prompt: "do it" });
+  expect(res.isError).toBeUndefined();
+  expect(String(res.content)).not.toContain("· verify");
+  expect(provider.stepCalls[0]?.system).toBe(TASK_SYSTEM_PROMPT);
 });

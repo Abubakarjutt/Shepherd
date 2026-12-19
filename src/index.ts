@@ -16,6 +16,8 @@ import { resolve } from "node:path";
 import type Anthropic from "@anthropic-ai/sdk";
 import { appendOverride, findOverride, isValidSha, loadOverrides } from "./ci/overrides";
 import { loadSession } from "./chat/persistence";
+import { loadSkills } from "./chat/skills";
+import { countIssues, lintSkills } from "./chat/skillLint";
 import { CONFIG_TEMPLATE, ConfigError, DEFAULT_CONFIG_PATH, GLOBAL_CONFIG_TEMPLATE, globalConfigPath, loadConfig } from "./config";
 import { detectBaseRef } from "./gates/diff";
 import { countConfiguredGates, runConfiguredGates } from "./gates/pipeline";
@@ -45,7 +47,7 @@ import type {
 } from "./types";
 
 interface CliOptions {
-  cmd: "gate" | "init" | "override" | "audit" | "chat" | "index" | "help";
+  cmd: "gate" | "init" | "override" | "audit" | "chat" | "index" | "lint-skills" | "help";
   config?: string;
   sandbox?: "docker" | "local";
   image?: string;
@@ -88,6 +90,12 @@ Usage:
                              changed files re-parse — or check its freshness for CI
                              (exit 3 when stale/missing). The chat/fix tools query it
                              via find_code / file_api / trace_calls / repo_map.
+  shepherd lint-skills
+                             lint every discovered skill (builtin + workspace + Claude
+                             Code): checkable completion criteria (never durations),
+                             trigger-style descriptions, STOP conditions, model
+                             neutrality, prose density. Exit 1 when any skill has an
+                             error-level issue.
 
 config resolution (without --config): the project's .shepherd.yaml, falling back
 to the global ~/.shepherd.yaml — so \`shepherd chat\` works from any directory.
@@ -120,6 +128,9 @@ audit flags:
 index flags:
   --cwd <path>        repository root (default: .)
 
+lint-skills flags:
+  --cwd <path>        repository root (default: .)
+
 chat flags:
   --config <path>     config file (default: .shepherd.yaml)
   --cwd <path>        repository root (default: .)
@@ -149,7 +160,7 @@ function log(msg: string): void {
 function parseArgs(argv: string[]): CliOptions {
   const first = argv[0];
   const cmd =
-    first === "gate" || first === "init" || first === "override" || first === "audit" || first === "chat" || first === "index"
+    first === "gate" || first === "init" || first === "override" || first === "audit" || first === "chat" || first === "index" || first === "lint-skills"
       ? first
       : "help";
   const opts: CliOptions = { cmd, positional: [] };
@@ -1139,6 +1150,33 @@ async function cmdChatPrint(opts: CliOptions): Promise<void> {
   process.exit(EXIT_CONFIG_ERROR);
 }
 
+// ── lint-skills ─────────────────────────────────────────────────────────
+
+/**
+ * Lint every discovered skill (builtin + workspace + Claude Code sources).
+ * The report goes to stdout (pipeable); exit 1 when any skill carries an
+ * error-level issue — the audit gate is "zero errors before commit".
+ */
+function cmdLintSkills(opts: CliOptions): void {
+  const cwd = opts.cwd ?? process.cwd();
+  const skills = loadSkills(cwd);
+  const issues = lintSkills(skills);
+  const counts = countIssues(issues);
+  let clean = 0;
+  for (const [name, list] of issues) {
+    if (list.length === 0) {
+      clean += 1;
+      continue;
+    }
+    console.log(`${name} (${list.length}):`);
+    for (const i of list) console.log(`  [${i.level}] ${i.rule}: ${i.message}`);
+  }
+  console.log(
+    `lint-skills: ${skills.length} skills — ${clean} clean, ${counts.error} errors, ${counts.warning} warnings, ${counts.info} info`,
+  );
+  process.exit(counts.error > 0 ? 1 : 0);
+}
+
 // ── main ─────────────────────────────────────────────────────────────────
 
 async function main(): Promise<void> {
@@ -1158,6 +1196,9 @@ async function main(): Promise<void> {
       break;
     case "index":
       await cmdIndex(opts, opts.positional ?? []);
+      break;
+    case "lint-skills":
+      cmdLintSkills(opts);
       break;
     case "chat":
       if (opts.print !== undefined) await cmdChatPrint(opts);

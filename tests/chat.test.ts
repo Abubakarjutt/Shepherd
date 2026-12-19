@@ -922,3 +922,31 @@ test("chat: delegation through send() — the child runs isolated and only its r
   expect(childCall?.messages).toEqual([{ role: "user", content: "find X" }]);
   expect((childCall?.tools ?? []).map((t) => t.name)).not.toContain("task");
 });
+test("chat: fan-out back-pressure resets each turn — two full-cap turns both delegate", async () => {
+  const provider = new MockProvider();
+  const taskBlocks = (ids: string[]) => ids.map((id) => toolUseBlock(id, "task", { description: "t", prompt: "p" }));
+  // Turn 1: three delegations in one parent message (the default cap), children answer, parent ends.
+  provider.enqueue(mockMessage({ stop_reason: "tool_use", content: taskBlocks(["t1", "t2", "t3"]) }));
+  for (let i = 0; i < 3; i++) {
+    provider.enqueue(mockMessage({ content: [{ type: "text", text: `child ${i}`, citations: null }] }));
+  }
+  provider.enqueue(mockMessage()); // parent end_turn
+  const session = makeSession(provider);
+  const r1 = await session.send("first");
+  expect(r1.status).toBe("completed");
+  const firstResults = toolResults(session);
+  expect(firstResults.length).toBe(3);
+  expect(firstResults.every((r) => String(r.content).includes("[subagent status: completed"))).toBe(true);
+  // Turn 2: the counter resets at send() — three more delegations succeed.
+  provider.enqueue(mockMessage({ stop_reason: "tool_use", content: taskBlocks(["t4", "t5", "t6"]) }));
+  for (let i = 0; i < 3; i++) {
+    provider.enqueue(mockMessage({ content: [{ type: "text", text: `child ${i}`, citations: null }] }));
+  }
+  provider.enqueue(mockMessage()); // parent end_turn
+  const r2 = await session.send("second");
+  expect(r2.status).toBe("completed");
+  const secondResults = toolResults(session);
+  expect(secondResults.length).toBe(3);
+  expect(secondResults.every((r) => String(r.content).includes("[subagent status: completed"))).toBe(true);
+  expect(secondResults.every((r) => !String(r.content).includes("Fan-out cap"))).toBe(true);
+});

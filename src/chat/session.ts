@@ -161,6 +161,8 @@ export class ChatSession {
   private todoGet: () => TodoItem[] = () => [];
   /** Clear hook for the todo list — reset() empties the checklist along with the messages. */
   private todoClear: (() => void) | undefined;
+  /** Task-tool back-pressure seam — resets the per-turn fan-out counter at each send(). */
+  private fanOutReset: (() => void) | undefined;
   /**
    * Measured-token baseline (OpenCode hybrid): the provider-reported prompt
    * size (input + cache tokens) at the last step, paired with the chars/4
@@ -249,20 +251,21 @@ export class ChatSession {
     // shared by reference; the approval seam, events, and hooks are forwarded
     // as-is. (An MCP server providing a "task" tool wins — extraTools first.)
     if (!seen.has("task")) {
-      extra.push(
-        createTaskTool({
-          getProvider: () => this.provider,
-          getMode: () => this.currentMode,
-          cwd: options.cwd,
-          sandbox: CHAT_SANDBOX,
-          permissions: this.permissions,
-          runId: this.runId,
-          sessionId: this.sessionId,
-          ...(this.onEvent !== undefined ? { onEvent: this.onEvent } : {}),
-          ...(this.approval !== undefined ? { approval: this.approval } : {}),
-          ...(this.toolHooks !== undefined ? { toolHooks: this.toolHooks } : {}),
-        }),
-      );
+      const taskTool = createTaskTool({
+        getProvider: () => this.provider,
+        getMode: () => this.currentMode,
+        cwd: options.cwd,
+        sandbox: CHAT_SANDBOX,
+        permissions: this.permissions,
+        runId: this.runId,
+        sessionId: this.sessionId,
+        ...(this.onEvent !== undefined ? { onEvent: this.onEvent } : {}),
+        ...(this.approval !== undefined ? { approval: this.approval } : {}),
+        ...(this.toolHooks !== undefined ? { toolHooks: this.toolHooks } : {}),
+      });
+      // Back-pressure seam: send() resets the per-turn delegation counter.
+      this.fanOutReset = taskTool.beginTurn;
+      extra.push(taskTool);
     }
     // question: only when a host seam is present — headless sessions have no one to ask.
     if (options.question !== undefined && !seen.has("question")) {
@@ -326,6 +329,9 @@ export class ChatSession {
    * `onDelta` (M6) receives assistant text deltas live as the provider streams.
    */
   async send(text: string, onDelta?: (text: string) => void): Promise<AgentTurnResult> {
+    // New turn: the task tool's per-turn fan-out counter resets (back-pressure
+    // is measured per turn, not per session).
+    this.fanOutReset?.();
     const startIdx = this.messages.length;
     this.messages.push({ role: "user", content: text });
 

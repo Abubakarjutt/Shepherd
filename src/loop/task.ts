@@ -37,6 +37,14 @@ import { runAgentTurn } from "./step";
 export const MAX_TASK_RESULT_CHARS = 30_000;
 
 /**
+ * Back-pressure cap (P14/P9): subagent delegations allowed per parent turn.
+ * The constraint on parallel work is not how many agents can run, it is how
+ * many decisions can be pending judgment at once — past the cap the tool
+ * refuses with a STOP message instead of fanning out further.
+ */
+export const MAX_FANOUT_PER_TURN = 3;
+
+/**
  * The subagent's own bounded budget: one agent turn, a tighter stuck-detection
  * window than the parent, and a token budget / wall clock below the parent's
  * (chat send: 400k tokens / 15 min) so a runaway delegate cannot burn the
@@ -55,8 +63,24 @@ export const SUBAGENT_GUARD_CONFIG: FixLoopConfig = {
 export const TASK_SYSTEM_PROMPT = [
   "You are Shepherd's task agent — a focused subagent delegated ONE self-contained task by the main agent.",
   "Complete the task in the user message, then report.",
+  "Claim and complete ONE task per run — exactly the one given. Do not batch extra work into the same run: a wide diff nobody can review is a failure, not productivity.",
   "You have the workspace tools (read/write/edit files, glob, grep, run commands) confined to the workspace, plus a code index (find_code, file_api, trace_calls, repo_map) for cheap symbol lookup — prefer it over reading whole files. You cannot delegate further — no subagent tool is available to you.",
   "Your report is the ONLY thing the main agent sees: include what you did and found, exact file paths and key identifiers, and any errors, test results, or open questions. Keep it dense and factual — no preamble, no questions back to the user.",
+].join("\n");
+
+/**
+ * Verify stance (P9 — the writer never grades its own work): a fresh-context
+ * judge that grades artifacts, not narratives. It is told to ignore any
+ * account of what was done, to observe proof directly, and to fail closed —
+ * the verdict line is the fail-closed seam the parent (and the user) read.
+ */
+export const VERIFY_SYSTEM_PROMPT = [
+  "You are Shepherd's verification agent — a fresh-context judge delegated to verify completed work.",
+  "You have NOT seen the work that was done, and you must not imagine it: ignore any narrative of what was attempted or claimed — it is not evidence. Judge only what you can observe yourself.",
+  "Observe the artifacts directly: read the changed files, run the tests/typecheck/build commands, and capture the actual output. A test that passes is evidence; a claim that it passes is not.",
+  "When you can, prove the test: check that a claimed fix is actually covered — the assertion would fail without the fix. If you cannot establish that, say so plainly in the report.",
+  "End your report with a verdict line, exactly one of: VERDICT: PASS or VERDICT: FAIL — followed by the observed evidence (commands run, key output lines). FAIL when proof is missing, partial, or uncertain; when unsure, FAIL.",
+  "You have the workspace tools confined to the workspace. You cannot delegate further. Keep the report dense and factual.",
 ].join("\n");
 
 export interface TaskToolOptions {
@@ -78,6 +102,22 @@ export interface TaskToolOptions {
   approval?: (request: ApprovalRequest) => Promise<boolean>;
   /** Forwarded as-is: subagent tool calls obey the same PreToolUse/PostToolUse policy. */
   toolHooks?: ToolHookConfig;
+  /**
+   * Back-pressure cap: task delegations allowed per parent turn before the
+   * tool refuses with a STOP message (default MAX_FANOUT_PER_TURN). The
+   * session resets the counter at each turn start via the handle's beginTurn().
+   */
+  fanOutCap?: number;
+}
+
+/**
+ * The task tool plus its turn seam: the session calls beginTurn() at the
+ * start of every send() so the fan-out counter measures ONE turn, not the
+ * whole session.
+ */
+export interface TaskToolHandle extends ToolExecutor {
+  /** Reset the per-turn fan-out counter (call at each parent turn start). */
+  beginTurn(): void;
 }
 
 /** Concatenated assistant text across the child's local history — the report. */
@@ -100,19 +140,28 @@ function extractReport(messages: Anthropic.Beta.BetaMessageParam[]): string {
   return parts.join("\n\n").trim();
 }
 
-export function createTaskTool(options: TaskToolOptions): ToolExecutor {
-  return {
+export function createTaskTool(options: TaskToolOptions): TaskToolHandle {
+  const cap = options.fanOutCap ?? MAX_FANOUT_PER_TURN;
+  /** Delegations used THIS turn — reset by beginTurn() at each send(). */
+  let fanOutUsed = 0;
+  const tool: ToolExecutor = {
     name: "task",
     definition: {
       name: "task",
       description:
-        "Delegate a well-scoped, self-contained task to a subagent. The subagent works in the same workspace under the same permission policy, with its own bounded budget and its own conversation — it has NOT seen this conversation, so the prompt must carry everything it needs. Only its final report returns here; its intermediate work stays out of your context. Use it for research, bulk edits, or verification runs you want kept separate; for quick single-step work, do it yourself.",
+        "Delegate a well-scoped, self-contained task to a subagent. The subagent works in the same workspace under the same permission policy, with its own bounded budget and its own conversation — it has NOT seen this conversation, so the prompt must carry everything it needs. Only its final report returns here; its intermediate work stays out of your context. Use it for research or bulk edits; for quick single-step work, do it yourself. mode:\"verify\" delegates an INDEPENDENT verification of completed work: the verifier sees only the artifacts (it ignores any narrative of what was done) and returns a fail-closed VERDICT: PASS/FAIL line — use it so the writer never grades its own work. Fan-out is capped per turn (back-pressure): past the cap the tool refuses and you must do the work yourself or surface it to the user.",
       strict: true,
       input_schema: {
         type: "object",
         properties: {
           description: { type: "string", description: "One-line label for the task (shown to the user)" },
           prompt: { type: "string", description: "Complete, self-contained instructions for the subagent" },
+          mode: {
+            type: "string",
+            enum: ["work", "verify"],
+            description:
+              "work (default): complete the task and report. verify: judge completed work from artifacts only — the verifier ignores any narrative of what was done, observes proof directly, and ends with VERDICT: PASS or VERDICT: FAIL (fail closed when proof is missing).",
+          },
         },
         required: ["description", "prompt"],
         additionalProperties: false,
@@ -128,11 +177,21 @@ export function createTaskTool(options: TaskToolOptions): ToolExecutor {
       if (typeof prompt !== "string" || prompt.trim() === "") {
         return { content: "prompt must be a non-empty string", isError: true };
       }
+      const mode = rec["mode"] === "verify" ? "verify" : "work";
+      // Back-pressure (P14): refuse fan-out past the cap — STOP and escalate
+      // to the user's judgment instead of spawning more parallel agents.
+      if (fanOutUsed >= cap) {
+        return {
+          content: `Fan-out cap reached: ${fanOutUsed} subagents have already run this turn (cap ${cap}). STOP delegating — the constraint on parallel work is not how many agents can run, it is how many decisions can be pending your judgment at once. Do the remaining work yourself, or surface it to the user and wait for direction.`,
+          isError: true,
+        };
+      }
+      fanOutUsed += 1;
       // The child's history is local — only the extracted report returns.
       const childMessages: Anthropic.Beta.BetaMessageParam[] = [{ role: "user", content: prompt }];
       const result = await runAgentTurn({
         provider: options.getProvider(),
-        system: TASK_SYSTEM_PROMPT,
+        system: mode === "verify" ? VERIFY_SYSTEM_PROMPT : TASK_SYSTEM_PROMPT,
         messages: childMessages,
         // Structural recursion guard: the subagent's toolset has no `task`.
         tools: workspaceTools({ root: options.cwd, sandbox: options.sandbox }),
@@ -152,9 +211,16 @@ export function createTaskTool(options: TaskToolOptions): ToolExecutor {
       } else if (report.length > MAX_TASK_RESULT_CHARS) {
         report = `[report truncated at ${MAX_TASK_RESULT_CHARS} chars]\n${report.slice(-MAX_TASK_RESULT_CHARS)}`;
       }
-      const header = `[subagent status: ${result.status}${result.reason !== undefined ? ` — ${result.reason}` : ""} · ${result.steps} steps · ${result.toolCalls} tool calls]`;
+      const modeTag = mode === "verify" ? " · verify" : "";
+      const header = `[subagent status: ${result.status}${modeTag}${result.reason !== undefined ? ` — ${result.reason}` : ""} · ${result.steps} steps · ${result.toolCalls} tool calls]`;
       const content = `${header}\n${report}`;
       return result.status === "completed" ? { content } : { content, isError: true };
+    },
+  };
+  return {
+    ...tool,
+    beginTurn() {
+      fanOutUsed = 0;
     },
   };
 }

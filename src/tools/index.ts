@@ -108,6 +108,9 @@ export function validateToolInput(schema: unknown, input: unknown): string | nul
   }
 
   for (const [key, prop] of Object.entries(props)) {
+    // Absent optional field: the property schema does not apply (JSON Schema
+    // semantics). Required fields are checked above, so skipping here is safe.
+    if (!(key in rec)) continue;
     const value = rec[key];
     const types = prop.type === undefined ? [] : Array.isArray(prop.type) ? prop.type : [prop.type];
     const nullable = types.includes("null");

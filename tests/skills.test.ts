@@ -68,7 +68,16 @@ test("sanitizeSkillName: lowercase, [a-z0-9-], trimmed", () => {
 
 test("builtins are always present — no workspace or Claude skills needed", () => {
   const skills = loadSkills(join(root, "bare-cwd"), home);
-  expect(skills.map((s) => s.name)).toEqual(["debug", "document", "plan", "refactor", "review", "test"]);
+  expect(skills.map((s) => s.name)).toEqual([
+    "author-a-skill",
+    "debug",
+    "document",
+    "plan",
+    "refactor",
+    "review",
+    "test",
+    "verify-app",
+  ]);
   expect(skills.every((s) => s.source === "builtin")).toBe(true);
   expect(skills.every((s) => s.path.startsWith("builtin:"))).toBe(true);
 });
