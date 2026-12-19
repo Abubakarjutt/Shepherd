@@ -522,3 +522,33 @@ test("post-gate hook cannot change the verdict — annotation only, recorded in 
   const last = read.events[read.events.length - 1];
   expect(last?.type).toBe("verdict");
 });
+
+// ── eval pressure CLI (structural path — no model calls) ────────────────
+
+/** Isolated HOME + empty workspace so loadSkills sees ONLY builtins — the
+ *  real ~/.claude/skills could shadow case skills with contaminated content. */
+async function runEvalCli(args: string[]): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+  const home = mkdtempSync(join(tmpdir(), "shepherd-evalhome-"));
+  const ws = mkdtempSync(join(tmpdir(), "shepherd-evalws-"));
+  tempDirs.push(home, ws);
+  return runCli([...args, "--cwd", ws], { ...process.env, HOME: home });
+}
+
+test("eval pressure structural check passes on the shipped fixtures", async () => {
+  const { exitCode, stderr } = await runEvalCli(["eval", "pressure"]);
+  expect(exitCode).toBe(0);
+  expect(stderr).toContain("protocol checks clean");
+  expect(stderr).not.toContain("violation");
+});
+
+test("eval pressure rejects k < 2 trials before any run (exit 3)", async () => {
+  const { exitCode, stderr } = await runEvalCli(["eval", "pressure", "--trials", "1"]);
+  expect(exitCode).toBe(EXIT_CONFIG_ERROR);
+  expect(stderr).toContain("k >= 2");
+});
+
+test("eval with an unknown subcommand prints usage and exits 3", async () => {
+  const { exitCode, stderr } = await runCli(["eval", "foo"]);
+  expect(exitCode).toBe(EXIT_CONFIG_ERROR);
+  expect(stderr).toContain("usage: shepherd eval pressure");
+});

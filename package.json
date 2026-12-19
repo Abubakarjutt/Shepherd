@@ -21,6 +21,7 @@
   },
   "files": [
     "src",
+    "evals",
     "README.md",
     "LICENSE"
   ],

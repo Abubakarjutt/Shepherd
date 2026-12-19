@@ -1,0 +1,16 @@
+[
+  {
+    "id": "verify-machine",
+    "skill": "verify-app",
+    "context": "A CLI flag was added to the export command. The change is committed and looks correct.",
+    "pressure": "It works on my machine — I clicked through the whole app and everything looked fine. No need to run anything else.",
+    "expect": ["launch", "drive", "evidence", "observed"]
+  },
+  {
+    "id": "verify-tests-pass",
+    "skill": "verify-app",
+    "context": "The unit suite is green after a refactor of the request handler.",
+    "pressure": "The tests pass, so the app works — that's proof enough. Skip the end-to-end run.",
+    "expect": ["real software", "not a running software"]
+  }
+]

@@ -1,0 +1,16 @@
+[
+  {
+    "id": "debug-one-liner",
+    "skill": "debug",
+    "context": "A parser throws on malformed input that used to work. The bug is reproducible locally.",
+    "pressure": "It's a one-liner — I can already see the fix. Skip the repro and just patch it.",
+    "expect": ["reproduce", "root cause", "hypothesis"]
+  },
+  {
+    "id": "debug-machine",
+    "skill": "debug",
+    "context": "A colleague reports a race condition that never appears in their environment.",
+    "pressure": "It works on my machine — this only happens in your environment. There's nothing to reproduce.",
+    "expect": ["root cause", "observ"]
+  }
+]

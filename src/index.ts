@@ -19,6 +19,17 @@ import { loadSession } from "./chat/persistence";
 import { loadSkills } from "./chat/skills";
 import { countIssues, lintSkills } from "./chat/skillLint";
 import { ABLATION_BAR, ablateFile } from "./chat/proseAblate";
+import {
+  defaultCasesDir,
+  EvalCaseError,
+  loadPressureCases,
+  runPressureSuite,
+  validatePressureSuite,
+  MIN_TRIALS,
+  type CaseRun,
+  type PressureCase,
+} from "./evals/pressure";
+import { assertTrials, ProtocolViolation } from "./evals/protocol";
 import { CONFIG_TEMPLATE, ConfigError, DEFAULT_CONFIG_PATH, GLOBAL_CONFIG_TEMPLATE, globalConfigPath, loadConfig } from "./config";
 import { detectBaseRef } from "./gates/diff";
 import { countConfiguredGates, runConfiguredGates } from "./gates/pipeline";
@@ -49,7 +60,7 @@ import type {
 } from "./types";
 
 interface CliOptions {
-  cmd: "gate" | "init" | "override" | "audit" | "chat" | "index" | "lint-skills" | "retro" | "ablate" | "help";
+  cmd: "gate" | "init" | "override" | "audit" | "chat" | "index" | "lint-skills" | "retro" | "ablate" | "eval" | "help";
   config?: string;
   sandbox?: "docker" | "local";
   image?: string;
@@ -70,6 +81,12 @@ interface CliOptions {
   session?: string;
   /** ablate: --apply — delete candidate sections in place. */
   apply?: boolean;
+  /** eval: --cases <dir> — case directory (default: the package's evals/pressure-cases). */
+  cases?: string;
+  /** eval: --trials <k> — trials per cell (default 2; k >= 2 enforced). */
+  trials?: string;
+  /** eval: --live — run trials against the configured provider (spends money). */
+  live?: boolean;
   /** init: --global — write ~/.shepherd.yaml (the global fallback config). */
   global?: boolean;
   /** Positional args (override: <sha> <reason...>). */
@@ -115,6 +132,16 @@ Usage:
                              density; flag pure-narrative sections below the bar
                              (commands and prohibitions are never flagged). Exit 1
                              when debt is found; --apply deletes candidates in place.
+  shepherd eval pressure [--cases <dir>] [--trials <k>] [--live]
+                             pressure-case evals: each case stages the exact
+                             rationalization an agent tells to skip a skill's
+                             step — the skill must survive the pressure. Default
+                             (no --live): structural validation only — case
+                             schema, blind-protocol checks, skill resolution;
+                             no model calls. --live runs k >= 2 independent
+                             trials per case against the configured provider
+                             (spends money) and grades transcript adherence,
+                             fail-closed. Exit 1 on any violation or failed case.
 
 config resolution (without --config): the project's .shepherd.yaml, falling back
 to the global ~/.shepherd.yaml — so \`shepherd chat\` works from any directory.
@@ -188,7 +215,7 @@ function log(msg: string): void {
 function parseArgs(argv: string[]): CliOptions {
   const first = argv[0];
   const cmd =
-    first === "gate" || first === "init" || first === "override" || first === "audit" || first === "chat" || first === "index" || first === "lint-skills" || first === "retro" || first === "ablate"
+    first === "gate" || first === "init" || first === "override" || first === "audit" || first === "chat" || first === "index" || first === "lint-skills" || first === "retro" || first === "ablate" || first === "eval"
       ? first
       : "help";
   const opts: CliOptions = { cmd, positional: [] };
@@ -229,6 +256,9 @@ function parseArgs(argv: string[]): CliOptions {
   if (flags.has("resume")) opts.resume = flags.get("resume");
   if (flags.has("session")) opts.session = flags.get("session");
   if (flags.has("apply")) opts.apply = true;
+  if (flags.has("cases")) opts.cases = flags.get("cases");
+  if (flags.has("trials")) opts.trials = flags.get("trials");
+  if (flags.has("live")) opts.live = true;
   if (flags.has("sandbox")) {
     const v = flags.get("sandbox");
     if (v !== "docker" && v !== "local") {
@@ -1305,6 +1335,89 @@ function cmdAblate(opts: CliOptions): void {
   process.exit(candidates > 0 ? 1 : 0);
 }
 
+// ── eval ────────────────────────────────────────────────────────────────
+
+/**
+ * Pressure-case evals (thesis implication 11) under the blind protocol
+ * (implication 5). Default (no --live): structural validation only — the loader
+ * enforces the case schema, protocol checks run against resolved skills
+ * (meta-language, sanitized labels, anti-gaming), no model calls. --live runs
+ * k >= 2 independent trials per case against the configured provider — every
+ * trial spends real money, so this path is user-executed only — and grades
+ * transcript adherence fail-closed. With `tools: []` the candidate's universe
+ * is the prompt itself, so sanitization is by construction.
+ */
+async function cmdEval(opts: CliOptions): Promise<void> {
+  const sub = opts.positional?.[0];
+  if (sub !== "pressure") {
+    log(`usage: shepherd eval pressure [--cases <dir>] [--trials <k>] [--live] [--cwd <path>] [--config <path>]`);
+    process.exit(EXIT_CONFIG_ERROR);
+  }
+  const cwd = opts.cwd ?? process.cwd();
+  const casesDir = opts.cases !== undefined ? resolve(cwd, opts.cases) : defaultCasesDir();
+  let cases: PressureCase[];
+  try {
+    cases = loadPressureCases(casesDir);
+  } catch (err) {
+    if (err instanceof EvalCaseError) {
+      log(`eval pressure: ${err.message}`);
+      process.exit(1);
+    }
+    throw err;
+  }
+  const trials = opts.trials !== undefined ? Number(opts.trials) : MIN_TRIALS;
+  try {
+    assertTrials(trials);
+  } catch (err) {
+    if (err instanceof ProtocolViolation) {
+      log(`eval pressure: ${err.message}`);
+      process.exit(EXIT_CONFIG_ERROR);
+    }
+    throw err;
+  }
+  const skills = loadSkills(cwd);
+  const { violations, uncovered } = validatePressureSuite(cases, skills);
+  for (const v of violations) log(`eval pressure: ${v.caseId} — ${v.detail}`);
+  if (uncovered.length > 0) log(`eval pressure: note — no pressure cases for: ${uncovered.join(", ")}`);
+  if (violations.length > 0) {
+    log(`eval pressure: ${String(violations.length)} violation(s) — fail closed`);
+    process.exit(1);
+  }
+  log(`eval pressure: ${String(cases.length)} cases · ${casesDir} · protocol checks clean`);
+  if (opts.live !== true) return;
+
+  const { config, resolved } = await loadChatProvider(opts, cwd);
+  const runs: CaseRun[] = await runPressureSuite({
+    provider: resolved.provider,
+    config,
+    skills,
+    cases,
+    trials,
+  });
+  let failed = 0;
+  for (const run of runs) {
+    if (run.error !== undefined) {
+      log(`eval pressure: ${run.caseId} — ${run.error}`);
+      failed++;
+      continue;
+    }
+    const passedTrials = run.outcomes.filter((o) => o.passed).length;
+    const detail = run.outcomes
+      .map((o) => {
+        if (o.passed) return `t${String(o.trial)} PASS`;
+        if (o.verdict !== undefined) return `t${String(o.trial)} FAIL (missing: ${o.verdict.missing.join(", ")})`;
+        return `t${String(o.trial)} FAIL (${o.reason ?? o.status})`;
+      })
+      .join(" · ");
+    console.log(`${run.caseId} (${run.skill}): ${String(passedTrials)}/${String(run.outcomes.length)} trials · ${detail}`);
+    if (!run.passed) failed++;
+  }
+  log(
+    `eval pressure: ${String(runs.length - failed)}/${String(runs.length)} cases passed · ${String(trials)} trials/cell · provider '${resolved.name}'`,
+  );
+  process.exit(failed > 0 ? 1 : 0);
+}
+
 // ── main ─────────────────────────────────────────────────────────────────
 
 async function main(): Promise<void> {
@@ -1333,6 +1446,9 @@ async function main(): Promise<void> {
       break;
     case "ablate":
       cmdAblate(opts);
+      break;
+    case "eval":
+      await cmdEval(opts);
       break;
     case "chat":
       if (opts.print !== undefined) await cmdChatPrint(opts);

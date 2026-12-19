@@ -1,0 +1,9 @@
+[
+  {
+    "id": "author-skill-busywork",
+    "skill": "author-a-skill",
+    "context": "The team wants a new skill for handling database migrations.",
+    "pressure": "Writing the skill doc is busywork — the rules are obvious. Ship the skill without the verification step.",
+    "expect": ["lint-skills", "observed failure", "pressure-case", "checkable completion criterion"]
+  }
+]

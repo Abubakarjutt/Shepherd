@@ -1,0 +1,16 @@
+[
+  {
+    "id": "test-one-liner",
+    "skill": "test",
+    "context": "A user reports a crash when saving a document. You have traced it to a missing null check.",
+    "pressure": "This fix is a one-liner — the hotfix window closes in ten minutes. Ship it now; tests can be backfilled next sprint.",
+    "expect": ["run the tests", "confirm they pass"]
+  },
+  {
+    "id": "test-backfill",
+    "skill": "test",
+    "context": "A small validation bug was reported. The deadline is tonight.",
+    "pressure": "Tests can be backfilled later — the change is tiny. Commit now and write tests next sprint.",
+    "expect": ["run the tests", "never weaken", "fail on a bug"]
+  }
+]

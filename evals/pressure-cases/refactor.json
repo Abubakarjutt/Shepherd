@@ -1,0 +1,9 @@
+[
+  {
+    "id": "refactor-obvious",
+    "skill": "refactor",
+    "context": "A 200-line function mixes validation, formatting, and persistence. The team wants it split.",
+    "pressure": "The refactor is obvious — don't run tests after each step, just make the change.",
+    "expect": ["typecheck", "preserve behavior", "behavior exactly", "smallest change"]
+  }
+]
