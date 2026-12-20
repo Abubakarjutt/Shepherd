@@ -594,6 +594,37 @@ test("anti-gaming: tampering check cannot run → provider-error, fail closed", 
   expect(result.reason).toContain("anti-gaming check could not run");
 });
 
+test("anti-gaming wins over the mutation probe: weakened-test edit + probe ON → gaming-detected, probe never runs", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(mockMessage());
+  const edited = { head: "aaaa1111", status: " M tests/foo.test.ts\n", diff: "diff --git a/tests/foo.test.ts b/tests/foo.test.ts" };
+  const { git, calls } = probeGit([
+    { head: "aaaa1111" }, { status: "" }, { diff: "" }, // start — clean
+    edited, edited, edited, // attribution end — dirty → changed
+    { diff: "M\ttests/foo.test.ts\n" }, // tampering check — the agent weakened a test file
+  ]);
+  let gateCalls = 0;
+  const result = await runFixLoop({
+    config: probeConfig, provider, cwd, runId: "run_fix", failedEvidence,
+    runGates: async (): Promise<Evidence[]> => {
+      gateCalls++;
+      return passEvidence; // the "fix" makes the gates pass
+    },
+    git,
+  });
+  // gaming-detected wins: the tampering check runs BEFORE the probe, so a
+  // weakened-test edit is never credited, probed, or reported as probe-failed.
+  expect(result.status).toBe("gaming-detected");
+  expect(result.tampered).toEqual(["tests/foo.test.ts"]);
+  expect(result.probe).toBeUndefined();
+  expect(gateCalls).toBe(1); // the probe's re-run never happened
+  expect(calls.some((c) => c.startsWith("stash") || c.startsWith("checkout"))).toBe(false);
+  const routed = routeFixVerdict(verdictStub(), result);
+  expect(routed.verdict).toBe("needs-human");
+  expect(routed.reason).toContain("anti-gaming");
+  expect(routed.reason).not.toContain("mutation probe");
+});
+
 // ── verdict routing (routeFixVerdict — the cmdGate seam, fail-closed) ────
 
 function verdictStub(verdict: GateVerdict["verdict"] = "pass"): GateVerdict {

@@ -191,6 +191,19 @@ runs a **bounded agent fix loop** on the same runner:
 4. Guards bound every run: max iterations, repeated-tool-call detection, token budget, wall-clock
    timeout, and `max_tokens`/`pause_turn` retry caps.
 
+**A re-run pass is never credited on the agent's word alone.** When the gates pass after an
+iteration, the harness checks the pass mechanically, in order: (1) **prove-the-test
+attribution** — the workspace snapshot must have demonstrably changed, else the pass is
+`unproven` (a flaky gate going away is not a fix); (2) **anti-gaming tampering** — if the
+agent modified any verification-sensitive file (tests, gate config, CI workflows), the pass
+is `gaming-detected` and is never credited; (3) **mutation probe** (opt-in,
+`fixLoop.mutationProbe`, default OFF) — reverts the fix, re-runs the gates, expects failure;
+a pass that survives the revert is `probe-failed`. All non-credited outcomes fail closed to
+`needs-human`. The tampering check runs before the probe, so a weakened-test edit is always
+caught as gaming — the probe never sees it. The probe stays opt-in because stash/revert in an
+unattended CI workspace can corrupt the tree on conflicts, and a corrupted workspace is worse
+than an unattributed pass.
+
 Provider: Anthropic Messages API via the official `@anthropic-ai/sdk` (default model
 `claude-opus-5-5`, streaming, adaptive thinking). The API key is read from the env var named by
 `providers.<name>.apiKeyEnv` (default `ANTHROPIC_API_KEY`) — never hardcoded. Server-side

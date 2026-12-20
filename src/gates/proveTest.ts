@@ -26,7 +26,9 @@
  * probe requires a clean workspace at loop start (the CI fresh-checkout case);
  * a dirty start cannot be reconstructed, so it refuses before any mutation.
  * Any probe failure routes the verdict to needs-human: a pass the probe could
- * not demonstrate is never credited (thesis P5).
+ * not demonstrate is never credited (thesis P5). The anti-gaming tampering
+ * check in the fix loop runs BEFORE the probe — a pass achieved by weakening
+ * tests is always gaming-detected, never probed or credited.
  *
  * "unknown" (workspace is not a git repo, or git is unavailable): the check
  * cannot run. The loop still reports the evidence-driven status, but carries
