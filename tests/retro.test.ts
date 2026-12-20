@@ -9,8 +9,9 @@
  * session, digest capping + thinking-block exclusion, the facts-only system
  * prompt reaching the model, provider-error mapping, rumination (prior retros
  * mined into the next prompt, own session excluded), the deterministic
- * meditate audit of recorded principles, and the promoted-principles loader
- * (the learning loop's other side — meditate's rules inverted).
+ * meditate audit of recorded principles, the promoted-principles loader
+ * (the learning loop's other side — meditate's rules inverted), and the
+ * deterministic skill-proposal applier (the proposal loop's closure).
  */
 
 import { test, expect, afterAll } from "bun:test";
@@ -18,7 +19,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type Anthropic from "@anthropic-ai/sdk";
-import { RETRO_SECTIONS, buildDigest, retrosDir, runRetro, meditateRetros, loadPromotedPrinciples } from "../src/loop/retro";
+import { RETRO_SECTIONS, buildDigest, retrosDir, runRetro, meditateRetros, loadPromotedPrinciples, applySkillProposals } from "../src/loop/retro";
 import { defaultConfig } from "../src/config";
 import { appendSessionEvent } from "../src/chat/persistence";
 import { ProviderError } from "../src/providers";
@@ -452,5 +453,204 @@ test("promoted principles: malformed retro state never throws — it yields noth
     expect(loadPromotedPrinciples(junk)).toBe("");
   } finally {
     rmSync(junk, { recursive: true, force: true });
+  }
+});
+
+// ── apply-proposals: closure of the skill-proposal loop (B2) ────────────
+
+const proposalRetro = (header: string, name: string, edit: string, evidence: string): string =>
+  [
+    `# Session retro — ${header}`,
+    "",
+    "## Skill proposals",
+    `### ${name}`,
+    `edit: ${edit}`,
+    `evidence: ${evidence}`,
+  ].join("\n");
+
+test("apply-proposals: a structured proposal is appended to the workspace skill store", () => {
+  const { cwd: fresh, cleanup } = meditateFixture({
+    "2026-12-20T00-00-00.000Z-sess_alpha.md": proposalRetro(
+      "sess_alpha",
+      "Review Checklist",
+      "Always run the pressure evals before declaring a builtin changed.",
+      "session sess_alpha hit the review-shadowing trap twice",
+    ),
+  });
+  try {
+    const result = applySkillProposals(fresh);
+    expect(result.rejected).toHaveLength(0);
+    expect(result.applied).toHaveLength(1);
+    const p = result.applied[0];
+    expect(p?.name).toBe("review-checklist"); // sanitized from "Review Checklist"
+    expect(p?.edit).toBe("Always run the pressure evals before declaring a builtin changed.");
+    const skillFile = join(fresh, ".shepherd", "skills", "review-checklist.md");
+    expect(existsSync(skillFile)).toBe(true);
+    const content = readFileSync(skillFile, "utf8");
+    // New file carries frontmatter so the catalog reads as guidance, not provenance.
+    expect(content).toContain("name: review-checklist");
+    expect(content).toContain("description: Always run the pressure evals before declaring a builtin changed.");
+    // Provenance: which retro, which evidence.
+    expect(content).toContain("from retro 2026-12-20T00-00-00.000Z-sess_alpha.md");
+    expect(content).toContain("evidence: session sess_alpha hit the review-shadowing trap twice");
+    expect(content).toContain("Always run the pressure evals before declaring a builtin changed.");
+  } finally {
+    cleanup();
+  }
+});
+
+test("apply-proposals: a multi-line edit keeps its continuation lines", () => {
+  const { cwd: fresh, cleanup } = meditateFixture({
+    "a-multiline.md": [
+      "# Session retro — sess_alpha",
+      "",
+      "## Skill proposals",
+      "### wrap-test",
+      "edit: First line of the edit.",
+      "Second line continues the edit.",
+      "evidence: sess_alpha failed twice.",
+    ].join("\n"),
+  });
+  try {
+    const result = applySkillProposals(fresh);
+    expect(result.applied).toHaveLength(1);
+    expect(result.applied[0]?.edit).toBe("First line of the edit.\nSecond line continues the edit.");
+  } finally {
+    cleanup();
+  }
+});
+
+test("apply-proposals: no-evidence, empty-edit, and invalid-name proposals are rejected; nothing is written", () => {
+  const { cwd: fresh, cleanup } = meditateFixture({
+    "a-bad.md": [
+      "# Session retro — sess_alpha",
+      "",
+      "## Skill proposals",
+      "### no-evidence",
+      "edit: Do the thing.",
+      "### empty-edit",
+      "edit:",
+      "evidence: sess_alpha failed.",
+      "### !!!",
+      "edit: Do the thing.",
+      "evidence: sess_alpha failed.",
+    ].join("\n"),
+  });
+  try {
+    const result = applySkillProposals(fresh);
+    expect(result.applied).toHaveLength(0);
+    expect(result.rejected).toHaveLength(3);
+    const reasons = result.rejected.map((r) => r.reason);
+    expect(reasons.some((r) => r.includes("no evidence"))).toBe(true);
+    expect(reasons.some((r) => r.includes("empty edit"))).toBe(true);
+    expect(reasons.some((r) => r.includes("invalid skill name"))).toBe(true);
+    // Fail closed: rejected proposals never reach the skill store.
+    expect(existsSync(join(fresh, ".shepherd", "skills"))).toBe(false);
+  } finally {
+    cleanup();
+  }
+});
+
+test("apply-proposals: the same edit in two retros applies once — the newest recording wins", () => {
+  const edit = "Always run the full suite before declaring done.";
+  const { cwd: fresh, cleanup } = meditateFixture({
+    "2026-12-19T00-00-00.000Z-sess_alpha.md": `# Session retro — sess_alpha\n\n## Skill proposals\n### suite-guard\nedit: ${edit}\nevidence: sess_alpha failed twice.\n`,
+    "2026-12-20T00-00-00.000Z-sess_beta.md": `# Session retro — sess_beta\n\n## Skill proposals\n### suite-guard\nedit: ${edit}\nevidence: sess_beta failed twice.\n`,
+  });
+  try {
+    const result = applySkillProposals(fresh);
+    expect(result.applied).toHaveLength(1);
+    // Newest-first iteration: the 2026-12-20 recording (and its evidence) is the one applied.
+    expect(result.applied[0]?.file).toBe("2026-12-20T00-00-00.000Z-sess_beta.md");
+    expect(readFileSync(join(fresh, ".shepherd", "skills", "suite-guard.md"), "utf8")).toContain("sess_beta failed twice");
+    expect(result.rejected).toHaveLength(1);
+    expect(result.rejected[0]?.reason).toContain("duplicate");
+    expect(result.rejected[0]?.reason).toContain("2026-12-20T00-00-00.000Z-sess_beta.md");
+  } finally {
+    cleanup();
+  }
+});
+
+test("apply-proposals: the same edit for two different skills applies twice — dedupe is per skill", () => {
+  const edit = "Record the exit code before any fix attempt.";
+  const { cwd: fresh, cleanup } = meditateFixture({
+    "a-two-skills.md": [
+      "# Session retro — sess_alpha",
+      "",
+      "## Skill proposals",
+      "### skill-one",
+      `edit: ${edit}`,
+      "evidence: sess_alpha failed.",
+      "### skill-two",
+      `edit: ${edit}`,
+      "evidence: sess_alpha failed.",
+    ].join("\n"),
+  });
+  try {
+    const result = applySkillProposals(fresh);
+    expect(result.applied.map((p) => p.name)).toEqual(["skill-one", "skill-two"]);
+    expect(result.rejected).toHaveLength(0);
+  } finally {
+    cleanup();
+  }
+});
+
+test("apply-proposals: an edit already recorded in the skill file is skipped across runs", () => {
+  const edit = "Always run the full suite before declaring done.";
+  const { cwd: fresh, cleanup } = meditateFixture({
+    "2026-12-20T00-00-00.000Z-sess_beta.md": `# Session retro — sess_beta\n\n## Skill proposals\n### suite-guard\nedit: ${edit}\nevidence: sess_beta failed twice.\n`,
+  });
+  try {
+    // A previous run already applied this edit to the skill file.
+    mkdirSync(join(fresh, ".shepherd", "skills"), { recursive: true });
+    writeFileSync(
+      join(fresh, ".shepherd", "skills", "suite-guard.md"),
+      `---\nname: suite-guard\ndescription: suite guard\n---\n\n## Proposed edit — applied 2026-12-19T00-00-00.000Z\n\nfrom retro old.md — evidence: sess_alpha failed twice.\n\n${edit}\n`,
+    );
+    const result = applySkillProposals(fresh);
+    expect(result.applied).toHaveLength(0);
+    expect(result.rejected).toHaveLength(1);
+    expect(result.rejected[0]?.reason).toContain("already recorded");
+    // The file is untouched — no duplicate block appended.
+    const content = readFileSync(join(fresh, ".shepherd", "skills", "suite-guard.md"), "utf8");
+    expect(content.match(/## Proposed edit/g)).toHaveLength(1);
+  } finally {
+    cleanup();
+  }
+});
+
+test("apply-proposals: freeform proposals are surfaced as debt, never guessed", () => {
+  const { cwd: fresh, cleanup } = meditateFixture({
+    "a-freeform.md": "# Session retro — sess_alpha\n\n## Skill proposals\nAdd a typecheck gate stage so config errors surface before tests run.\n",
+  });
+  try {
+    const result = applySkillProposals(fresh);
+    expect(result.applied).toHaveLength(0);
+    expect(result.rejected).toHaveLength(1);
+    expect(result.rejected[0]?.proposal.name).toBe("(freeform)");
+    expect(result.rejected[0]?.reason).toContain("freeform");
+  } finally {
+    cleanup();
+  }
+});
+
+test("apply-proposals: 'none' and a missing retros dir yield nothing", () => {
+  const { cwd: fresh, cleanup } = meditateFixture({
+    "a-none.md": "# Session retro — sess_alpha\n\n## Skill proposals\nnone\n",
+  });
+  try {
+    const result = applySkillProposals(fresh);
+    expect(result.applied).toHaveLength(0);
+    expect(result.rejected).toHaveLength(0);
+  } finally {
+    cleanup();
+  }
+  const empty = mkdtempSync(join(tmpdir(), "shepherd-apply-empty-"));
+  try {
+    const result = applySkillProposals(empty);
+    expect(result.applied).toHaveLength(0);
+    expect(result.rejected).toHaveLength(0);
+  } finally {
+    rmSync(empty, { recursive: true, force: true });
   }
 });

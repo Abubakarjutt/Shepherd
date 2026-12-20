@@ -55,7 +55,7 @@ import { appendReason, assembleVerdict, EXIT_CODES, EXIT_CONFIG_ERROR } from "./
 import { runHooks } from "./hooks/engine";
 import { CodeIndex } from "./index/store";
 import { routeFixVerdict, runFixLoop } from "./loop/fixLoop";
-import { runRetro, meditateRetros } from "./loop/retro";
+import { runRetro, meditateRetros, applySkillProposals } from "./loop/retro";
 import { loadPermissionRules } from "./permissions/store";
 import { ProviderResolutionError, resolveProvider, resolveProviderEntry } from "./providers";
 import type { Provider, ResolvedProvider } from "./providers";
@@ -105,6 +105,8 @@ interface CliOptions {
   session?: string;
   /** retro: --meditate — deterministic audit/prune of recorded retros (no model call). */
   meditate?: boolean;
+  /** retro: --apply-proposals — apply structured skill proposals from retros to .shepherd/skills/ (no model call). */
+  applyProposals?: boolean;
   /** ablate: --apply — delete candidate sections in place. */
   apply?: boolean;
   /** eval: --cases <dir> — case directory (default: the package's evals/pressure-cases). */
@@ -151,7 +153,7 @@ Usage:
                              trigger-style descriptions, STOP conditions, model
                              neutrality, prose density. Exit 1 when any skill has an
                              error-level issue.
-  shepherd retro    [--session <id>] [--meditate]
+  shepherd retro    [--session <id>] [--meditate] [--apply-proposals]
                              write a session retrospective from .shepherd/sessions/
                              into .shepherd/retros/ — the cross-session learning
                              artifact: observed failures, root causes, skill
@@ -162,7 +164,12 @@ Usage:
                              deterministic audit/prune of recorded principles
                              (evidenced by 2+ sessions, independent, actionable,
                              not encodable as a lint/script/check) — no model
-                             call; exit 1 on principle debt.
+                             call; exit 1 on principle debt. --apply-proposals:
+                             deterministic closure of the skill-proposal loop —
+                             structured '### <name>' blocks with edit:/evidence:
+                             are validated, deduped, and appended to
+                             .shepherd/skills/ with provenance; human invocation
+                             is the approval; exit 1 on rejected proposals.
   shepherd ablate   [path] [--apply]
                              prose-ablation audit of agent-facing docs (default:
                              .shepherd/skills): score each ## section by directive
@@ -251,6 +258,8 @@ lint-skills flags:
 
 retro flags:
   --session <id>      session to retro (default: newest in .shepherd/sessions/)
+  --meditate          deterministic audit/prune of recorded principles (no model call)
+  --apply-proposals   apply structured skill proposals from retros to .shepherd/skills/ (no model call)
   --config <path>     config file (default: .shepherd.yaml)
   --cwd <path>        workspace root (default: .)
 
@@ -307,7 +316,7 @@ const VALUE_FLAGS = {
   prereg: "prereg",
   "min-rank1": "minRank1",
 } as const;
-const BOOL_FLAGS = { "no-fix": "noFix", global: "global", latest: "latest", apply: "apply", live: "live", meditate: "meditate" } as const;
+const BOOL_FLAGS = { "no-fix": "noFix", global: "global", latest: "latest", apply: "apply", live: "live", meditate: "meditate", "apply-proposals": "applyProposals" } as const;
 
 function parseArgs(argv: string[]): CliOptions {
   const first = argv[0];
@@ -1373,10 +1382,27 @@ function cmdLintSkills(opts: CliOptions): void {
  * .shepherd/retros/. Fail-closed on structure — an incomplete retro is not
  * written (a retrospective claiming structure it doesn't have is worse than
  * none). Skill proposals feed skill edits: author-a-skill points at the retro
- * directory so skill changes are built from observed failures.
+ * directory so skill changes are built from observed failures, and
+ * --apply-proposals closes the loop mechanically — structured proposals are
+ * validated, deduped, and appended to .shepherd/skills/ with provenance.
  */
 async function cmdRetro(opts: CliOptions): Promise<void> {
   const cwd = opts.cwd ?? process.cwd();
+  if (opts.applyProposals === true) {
+    // Closure of the skill-proposal loop: deterministic, no provider, no model
+    // call — human invocation IS the approval. Rejected proposals are debt
+    // (fail-closed, lint-skills style: exit 1).
+    const result = applySkillProposals(cwd);
+    if (result.applied.length === 0 && result.rejected.length === 0) {
+      console.log("apply-proposals: no skill proposals in .shepherd/retros/ — retros record them under '## Skill proposals'");
+      return;
+    }
+    for (const p of result.applied) console.log(`applied: ${p.name} ← ${p.file}`);
+    for (const r of result.rejected) console.log(`rejected: ${r.proposal.name} ← ${r.proposal.file}: ${r.reason}`);
+    console.log(`apply-proposals: ${result.applied.length} applied, ${result.rejected.length} rejected — edits live in ${join(cwd, ".shepherd", "skills")}`);
+    if (result.rejected.length > 0) process.exit(1);
+    return;
+  }
   if (opts.meditate === true) {
     // Deterministic audit/prune of the retros themselves — no provider, no
     // model call. Findings are principle debt: prune or encode structurally.

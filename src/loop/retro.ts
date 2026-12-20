@@ -29,7 +29,10 @@
  * other side.
  *
  * Skill proposals feed skill edits: author-a-skill points at .shepherd/retros/
- * so skill changes are built from observed failures, not guesses.
+ * so skill changes are built from observed failures, not guesses. The loop
+ * closes mechanically too: `shepherd retro --apply-proposals` applies the
+ * structured proposals to .shepherd/skills/ — deterministic (no model call),
+ * validated, deduped, provenance-stamped; human invocation IS the approval.
  */
 
 import * as fs from "node:fs";
@@ -40,6 +43,7 @@ import type { Provider } from "../providers";
 import { loadSession, listSessions, type LoadedSession } from "../chat/persistence";
 import { clipHeadTail } from "../chat/compaction";
 import { ACTIONABLE_LINE } from "../chat/proseAblate";
+import { skillsDir, sanitizeSkillName } from "../chat/skills";
 import { LoopGuards } from "./guards";
 import { runAgentTurn } from "./step";
 import * as history from "./history";
@@ -95,7 +99,13 @@ Your reply must contain exactly these six section headings, in this order:
 ## What happened — the session's goal and what was done, one paragraph, factual.
 ## What failed — observed failures from the digest (errors, rejected gates, wrong turns). Write "none observed" if there were genuinely none.
 ## Root causes — why the failures happened, grounded in the digest. Write "none" if nothing failed.
-## Skill proposals — for each: the skill name, the proposed edit, and the observed evidence that motivates it. Skill edits must be built from observed failures, not guesses. Write "none" if no skill edit is warranted — a proposal without evidence is noise.
+## Skill proposals — each proposal is exactly one structured block, in this shape (the harness applies these mechanically via "shepherd retro --apply-proposals"; freeform text is never applied):
+
+### <skill-name>
+edit: <the proposed edit — imperative; what the skill should say or do differently>
+evidence: <the observed failure that motivates it — quote the error verbatim, or cite the session ids>
+
+Skill edits must be built from observed failures, not guesses. Write "none" if no skill edit is warranted — a proposal without evidence is noise.
 ## Environment fixes — deterministic checks that would have caught the failure earlier (hooks, lint rules, permissions, gate stages). A constraint with a command beats a constraint with a paragraph. Write "none" if nothing applies.
 ## Principles — durable lessons that outlive this session. Promotion rules, all three required: (1) independent — not a restatement of this session's single fix; (2) evidenced by 2+ prior retros — cite the session ids that motivate it; (3) actionable — each principle states what to do differently. Constraint ladder first: if a lesson can be encoded as a lint rule, script, metadata flag, or runtime check, put it in Environment fixes instead and skip the brain note. Write "none" if nothing meets the promotion rules — a principle without evidence is noise.`;
 
@@ -398,4 +408,190 @@ export function loadPromotedPrinciples(cwd: string, maxChars = PRINCIPLES_MAX_CH
   } catch {
     return ""; // retro state never breaks a session
   }
+}
+
+// ── apply-proposals: closure of the skill-proposal loop ─────────────────
+
+/** A structured proposal parsed from a retro's `## Skill proposals` section. */
+export interface SkillProposal {
+  /** The retro file the proposal came from. */
+  file: string;
+  /** Sanitized target skill name ([a-z0-9-]); "" when the name was invalid. */
+  name: string;
+  /** The proposed edit — what the skill should say or do. */
+  edit: string;
+  /** The observed evidence motivating it ("" when the block lacked one). */
+  evidence: string;
+}
+
+export interface ProposalApplyResult {
+  /** Proposals appended to .shepherd/skills/<name>.md, newest-retro first. */
+  applied: SkillProposal[];
+  /** Proposals NOT applied, each with the deterministic reason (debt). */
+  rejected: { proposal: SkillProposal; reason: string }[];
+}
+
+/** Cap for one applied edit — a proposal is an edit, not a rewrite. */
+const EDIT_MAX_CHARS = 4_000;
+
+/** Section lines under `## Skill proposals` (up to the next `##` heading). */
+function proposalSectionLines(text: string): string[] {
+  const lines = text.split("\n");
+  const out: string[] = [];
+  let inSection = false;
+  for (const line of lines) {
+    if (/^##\s/.test(line)) {
+      inSection = /^##\s+skill proposals\b/i.test(line);
+      continue;
+    }
+    if (inSection) out.push(line);
+  }
+  return out;
+}
+
+/**
+ * Parse the structured proposal blocks: `### <name>` headers carrying `edit:`
+ * and `evidence:` fields (continuation lines belong to the current field).
+ * This is the retro contract — prose outside a block is not a proposal, and
+ * freeform text is never machine-applied.
+ */
+function parseProposalBlocks(file: string, lines: string[]): { parsed: SkillProposal[]; hasBlocks: boolean } {
+  const parsed: SkillProposal[] = [];
+  let current: { name: string; edit: string[]; evidence: string[]; field: "edit" | "evidence" | undefined } | undefined;
+  const flush = (): void => {
+    if (current === undefined) return;
+    parsed.push({
+      file,
+      name: sanitizeSkillName(current.name),
+      edit: current.edit.join("\n").trim(),
+      evidence: current.evidence.join("\n").trim(),
+    });
+  };
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (line === "") continue;
+    const header = /^###\s+(.+)$/.exec(line);
+    if (header !== null) {
+      flush();
+      current = { name: header[1] ?? "", edit: [], evidence: [], field: undefined };
+      continue;
+    }
+    if (current === undefined) continue; // prose outside any block — not a proposal
+    const edit = /^edit:\s*(.*)$/i.exec(line);
+    if (edit !== null) {
+      current.field = "edit";
+      current.edit.push(edit[1] ?? "");
+      continue;
+    }
+    const evidence = /^evidence:\s*(.*)$/i.exec(line);
+    if (evidence !== null) {
+      current.field = "evidence";
+      current.evidence.push(evidence[1] ?? "");
+      continue;
+    }
+    // Continuation of the current field.
+    if (current.field === "edit") current.edit.push(line);
+    else if (current.field === "evidence") current.evidence.push(line);
+  }
+  flush();
+  return { parsed, hasBlocks: parsed.length > 0 };
+}
+
+/** Append one applied proposal to the workspace skill store, provenance-stamped. */
+function appendProposal(target: string, p: SkillProposal): void {
+  const stamp = new Date().toISOString();
+  const block = `## Proposed edit — applied ${stamp}\n\nfrom retro ${p.file} — evidence: ${p.evidence}\n\n${p.edit}\n`;
+  if (fs.existsSync(target)) {
+    fs.appendFileSync(target, `\n${block}`, "utf8");
+    return;
+  }
+  // New skill file: frontmatter so the catalog description reads as guidance
+  // (the edit's first line), not as the provenance header.
+  const description = (p.edit.split("\n").find((l) => l.trim() !== "") ?? p.edit).trim().replace(/\s+/g, " ");
+  const short = description.length > 90 ? `${description.slice(0, 89)}…` : description;
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, `---\nname: ${p.name}\ndescription: ${short}\n---\n\n${block}`, "utf8");
+}
+
+/**
+ * Apply the skill proposals recorded in .shepherd/retros/ to the workspace
+ * skill store (.shepherd/skills/<name>.md). Deterministic — no model calls —
+ * and human invocation IS the approval: `shepherd retro --apply-proposals`.
+ *
+ * Fail-closed validation: a proposal must name a skill that sanitizes to a
+ * valid identifier, carry a non-empty edit (capped), and carry evidence —
+ * "a proposal without evidence is noise" is the retro contract's own rule,
+ * enforced here. Duplicates are skipped: one lesson applied twice is one
+ * lesson, not two (newest retros win, consistent with the principle loader;
+ * dedupe is per skill — the same edit text for two skills is two edits).
+ *
+ * Freeform (old-format) proposals are surfaced as debt, never guessed at:
+ * the structured block contract is what makes mechanical application safe.
+ */
+export function applySkillProposals(cwd: string): ProposalApplyResult {
+  const applied: SkillProposal[] = [];
+  const rejected: { proposal: SkillProposal; reason: string }[] = [];
+  const dir = retrosDir(cwd);
+  if (!fs.existsSync(dir)) return { applied, rejected };
+  // Newest first: the newest retros carry the most recent evidence.
+  const files = fs.readdirSync(dir).filter((f) => f.endsWith(".md")).sort().reverse();
+  const seenEdits = new Map<string, string>(); // skill + normalized edit → retro file that recorded it first
+  for (const file of files) {
+    const text = fs.readFileSync(path.join(dir, file), "utf8");
+    const section = proposalSectionLines(text);
+    const body = section.join("\n").trim();
+    if (body === "" || /^none\.?$/i.test(body)) continue; // nothing proposed
+    const { parsed, hasBlocks } = parseProposalBlocks(file, section);
+    if (!hasBlocks) {
+      rejected.push({
+        proposal: { file, name: "(freeform)", edit: body.slice(0, 120), evidence: "" },
+        reason: "freeform proposal — the retro contract requires '### <name>' blocks with edit:/evidence: fields",
+      });
+      continue;
+    }
+    for (const p of parsed) {
+      if (p.name === "" || !/^[a-z0-9][a-z0-9-]*$/.test(p.name)) {
+        rejected.push({ proposal: p, reason: "invalid skill name — must sanitize to [a-z0-9-]" });
+        continue;
+      }
+      if (p.edit === "") {
+        rejected.push({ proposal: p, reason: "empty edit — state what the skill should say or do" });
+        continue;
+      }
+      if (p.edit.length > EDIT_MAX_CHARS) {
+        rejected.push({
+          proposal: p,
+          reason: `edit too long (${p.edit.length} chars > ${EDIT_MAX_CHARS}) — a proposal is an edit, not a rewrite`,
+        });
+        continue;
+      }
+      if (p.evidence === "") {
+        rejected.push({ proposal: p, reason: "no evidence — a proposal without evidence is noise" });
+        continue;
+      }
+      const normalized = p.edit.toLowerCase().replace(/\s+/g, " ").trim();
+      const key = `${p.name}\u0000${normalized}`;
+      const first = seenEdits.get(key);
+      if (first !== undefined) {
+        rejected.push({ proposal: p, reason: `duplicate — the same edit is recorded in ${first}` });
+        continue;
+      }
+      // Cross-run dedupe: the edit may already live in the target skill file.
+      const target = path.join(skillsDir(cwd), `${p.name}.md`);
+      let existing = "";
+      try {
+        existing = fs.readFileSync(target, "utf8").toLowerCase().replace(/\s+/g, " ");
+      } catch {
+        existing = ""; // new skill file — nothing recorded yet
+      }
+      if (existing.includes(normalized)) {
+        rejected.push({ proposal: p, reason: `already recorded in ${target}` });
+        continue;
+      }
+      appendProposal(target, p);
+      seenEdits.set(key, file);
+      applied.push(p);
+    }
+  }
+  return { applied, rejected };
 }
