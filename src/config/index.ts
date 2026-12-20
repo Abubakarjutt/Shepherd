@@ -54,7 +54,7 @@ const AIREVIEW_KEYS = new Set(["enabled", "criteria"]);
 const HOOKS_KEYS = new Set(["preGate", "postGate", "preToolUse", "postToolUse"]);
 const HOOK_ENTRY_KEYS = new Set(["command", "timeoutMs"]);
 const SANDBOX_KEYS = new Set(["mode", "image", "network", "timeoutMs"]);
-const FIXLOOP_KEYS = new Set(["enabled", "maxIterations", "loopWindow", "loopMaxRepeats", "tokenBudget", "wallClockTimeoutMs"]);
+const FIXLOOP_KEYS = new Set(["enabled", "maxIterations", "loopWindow", "loopMaxRepeats", "tokenBudget", "wallClockTimeoutMs", "mutationProbe"]);
 const FANOUT_KEYS = new Set(["perTurn"]);
 const PERMISSION_KEYS = new Set(["action", "resource", "effect"]);
 const PROVIDER_KEYS = new Set(["apiKeyEnv", "baseUrl", "kind", "model", "contextWindow"]);
@@ -371,6 +371,12 @@ export function validateConfig(raw: Record<string, unknown>, path = "<config>"):
       }
       fl.enabled = rec.enabled;
     }
+    if (rec.mutationProbe !== undefined) {
+      if (typeof rec.mutationProbe !== "boolean") {
+        throw new ConfigError(`${path}:fixLoop.mutationProbe: expected a boolean`);
+      }
+      fl.mutationProbe = rec.mutationProbe;
+    }
     const maxIterations = optNumber(rec, "maxIterations", `${path}:fixLoop`);
     const loopWindow = optNumber(rec, "loopWindow", `${path}:fixLoop`);
     const loopMaxRepeats = optNumber(rec, "loopMaxRepeats", `${path}:fixLoop`);
@@ -549,6 +555,9 @@ gates:
 fixLoop:               # bounded auto-fix loop on fail verdicts (M2)
   enabled: true
   maxIterations: 3
+# mutationProbe: false  # prove-the-test full form: revert the fix, re-run gates,
+                        # expect fail. Opt-in, default OFF (needs a clean checkout);
+                        # probe failure routes to needs-human — see src/gates/proveTest.ts
 
 # fanOut:              # back-pressure sizing: cap sub-agent fan-out per turn.
 #   perTurn: 3          # The constraint is not how many agents can run, but how

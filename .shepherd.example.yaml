@@ -66,6 +66,9 @@ fixLoop:                  # bounded auto-fix loop on fail verdicts (M2)
   loopMaxRepeats: 5
   # tokenBudget: 200000         # optional: input + cache-creation + output tokens
   # wallClockTimeoutMs: 900000  # optional: hard stop for the whole loop
+  # mutationProbe: false        # optional: prove-the-test full form — revert the fix,
+                                # re-run gates, expect fail. Opt-in, default OFF (needs
+                                # a clean checkout); probe failure → needs-human
 
 hooks:                    # M4 — run-level hooks (Claude Code-compatible protocol).
                           # Each command gets the run context as JSON on stdin and

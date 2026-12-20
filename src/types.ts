@@ -5,6 +5,8 @@
  * Architecture: docs/design.md. Reverse-engineering sources: research/analysis/*.md
  */
 
+import type { RevertProbeStatus } from "./gates/proveTest";
+
 // ── Gates ────────────────────────────────────────────────────────────────
 
 export type GateStageId =
@@ -189,6 +191,9 @@ export type SessionEvent =
       at: string;
     }
   | { type: "fix.iteration"; runId: string; n: number; at: string }
+  /** Mutation probe outcome (prove-the-test full form, thesis P5) — only fires
+   *  when fixLoop.mutationProbe is on and a pass was attributed to a changed workspace. */
+  | { type: "fix.probe"; runId: string; status: RevertProbeStatus; detail: string; at: string }
   /** One hook command's outcome (design §1 — Claude Code-compatible protocol).
    *  Tool-level hooks additionally record an "ask" decision (JSON permissionDecision). */
   | {
@@ -216,6 +221,13 @@ export interface FixLoopConfig {
   loopMaxRepeats: number; // default 5
   tokenBudget?: number;
   wallClockTimeoutMs?: number;
+  /** Opt-in mutation probe (thesis P5 full form): after a pass attributed to a
+   *  changed workspace, revert the fix and re-run the gates — expect fail.
+   *  Default OFF: stash/revert in an unattended CI workspace risks corrupting
+   *  the tree on conflicts (rationale in gates/proveTest.ts). Requires a clean
+   *  workspace at loop start; probe failure routes the verdict to needs-human —
+   *  an undemonstrated pass is never credited. */
+  mutationProbe?: boolean;
 }
 
 // ── Sandbox ──────────────────────────────────────────────────────────────

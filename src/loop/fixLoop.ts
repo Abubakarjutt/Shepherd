@@ -15,6 +15,9 @@
  *  - unproven       → needs-human (prove-the-test, thesis P5: gates passed but
  *                     the workspace never changed — the pass is not attributable
  *                     to a fix; a flaky gate going away is not a fix)
+ *  - probe-failed    → needs-human (opt-in mutation probe, thesis P5 full form:
+ *                     the pass survived the revert — flaky/environmental — or
+ *                     the probe could not run safely; see gates/proveTest.ts)
  *  - exhausted /
  *    guard-stop /
  *    refused /
@@ -27,9 +30,11 @@ import {
   captureSnapshot,
   checkFixAttribution,
   gitRunner,
+  runRevertProbe,
   type AttributionSnapshot,
   type FixAttribution,
   type GitRunner,
+  type RevertProbeResult,
 } from "../gates/proveTest";
 import { appendReason } from "../gates/verdict";
 import type { Provider } from "../providers";
@@ -42,6 +47,7 @@ import * as history from "./history";
 export type FixLoopStatus =
   | "fixed" // gates re-passed after agent fixes AND the workspace demonstrably changed
   | "unproven" // gates passed but the workspace is unchanged — pass not attributable (prove-the-test)
+  | "probe-failed" // opt-in mutation probe: the pass survived the revert, or the probe could not run safely
   | "exhausted" // maxIterations reached, gates still failing
   | "guard-stop" // a guard fired before gates could re-pass
   | "provider-error" // provider failed → route to needs-human
@@ -70,6 +76,8 @@ export interface FixLoopResult {
   finalEvidence: Evidence[];
   /** prove-the-test attribution of the passing re-run (thesis P5); absent when gates never passed. */
   attribution?: FixAttribution;
+  /** Opt-in mutation probe outcome (thesis P5 full form); absent when the probe did not run. */
+  probe?: RevertProbeResult;
 }
 
 const FIX_SYSTEM = `You are Shepherd, the fix agent of an automated verification harness running unattended in CI. You receive gate failure evidence and must fix the underlying code so the gates pass — without gaming the gates. Be surgical: the smallest change that fixes the root cause. The code index (find_code / file_api / trace_calls / repo_map) locates the code to fix cheaply — prefer it over reading whole files. You cannot ask questions; decide from the evidence. When you are done fixing, stop — the harness re-runs the gates itself.`;
@@ -185,6 +193,33 @@ export async function runFixLoop(options: FixLoopOptions): Promise<FixLoopResult
           finalEvidence: lastEvidence,
         };
       }
+      // Opt-in mutation probe (thesis P5 full form): attribution shows the
+      // workspace CHANGED; the probe shows the change CAUSED the pass — revert
+      // to the pre-fix state, re-run the gates, expect fail. Default OFF (see
+      // gates/proveTest.ts header); requires a clean start snapshot. Non-git
+      // workspaces (startSnapshot null) skip the probe — attribution "unknown"
+      // already fails closed in routeFixVerdict.
+      if (fixConfig.mutationProbe === true && attribution === "changed" && startSnapshot !== null) {
+        const probe = await runRevertProbe(cwd, git, startSnapshot, runGates);
+        onEvent?.({
+          type: "fix.probe",
+          runId,
+          status: probe.status,
+          detail: probe.detail,
+          at: new Date().toISOString(),
+        });
+        if (probe.status !== "proven") {
+          return {
+            status: "probe-failed",
+            iterations,
+            attribution,
+            probe,
+            reason: `mutation probe ${probe.status === "flaky-pass" ? "failed" : "errored"}: ${probe.detail}`,
+            finalEvidence: lastEvidence,
+          };
+        }
+        return { status: "fixed", iterations, attribution, probe, finalEvidence: lastEvidence };
+      }
       return { status: "fixed", iterations, attribution, finalEvidence: lastEvidence };
     }
 
@@ -208,7 +243,8 @@ export async function runFixLoop(options: FixLoopOptions): Promise<FixLoopResult
  * Mutates and returns `verdict`. The policy in one sentence: a pass the harness
  * cannot attribute or demonstrate is never credited — provider failures,
  * unattributable passes (unchanged workspace, or no git to attribute against),
- * and unfinished fixes all route to a reviewer or keep the fail.
+ * mutation-probe failures (opt-in, thesis P5 full form), and unfinished fixes
+ * all route to a reviewer or keep the fail.
  */
 export function routeFixVerdict(verdict: GateVerdict, result: FixLoopResult): GateVerdict {
   if (result.status === "provider-error") {
@@ -222,6 +258,16 @@ export function routeFixVerdict(verdict: GateVerdict, result: FixLoopResult): Ga
     // a pass nobody caused.
     verdict.verdict = "needs-human";
     verdict.reason = appendReason(verdict.reason, `prove-the-test failed: ${result.reason ?? "workspace unchanged"}`);
+  } else if (result.status === "probe-failed") {
+    // Opt-in mutation probe (thesis P5 full form): the pass survived the revert
+    // (flaky/environmental — not caused by the fix), or the probe could not run
+    // safely. Fail closed: route to a reviewer — an undemonstrated pass is never
+    // credited.
+    verdict.verdict = "needs-human";
+    verdict.reason = appendReason(
+      verdict.reason,
+      `prove-the-test mutation probe: ${result.probe?.detail ?? result.reason ?? "probe failed"}`,
+    );
   } else if (result.status !== "fixed") {
     // exhausted / guard-stop / refused / retries-exhausted: gates unchanged or
     // still failing — the verdict stays fail. Never silently pass.

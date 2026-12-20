@@ -205,6 +205,13 @@ test("fixLoop.enabled is boolean-only and defaults true", () => {
   expect(() => validateConfig({ fixLoop: { enabled: "yes" } })).toThrow(ConfigError);
 });
 
+test("fixLoop.mutationProbe is boolean-only and defaults off", () => {
+  expect(validateConfig({}).fixLoop.mutationProbe).toBeUndefined();
+  expect(validateConfig({ fixLoop: { mutationProbe: true } }).fixLoop.mutationProbe).toBe(true);
+  expect(validateConfig({ fixLoop: { mutationProbe: false } }).fixLoop.mutationProbe).toBe(false);
+  expect(() => validateConfig({ fixLoop: { mutationProbe: "yes" } })).toThrow(ConfigError);
+});
+
 test("blanket shell allow rules are rejected; resource prefixes are not", () => {
   expect(() => validateConfig({ permissions: [{ action: "run_command", effect: "allow" }] })).toThrow(ConfigError);
   expect(() => validateConfig({ permissions: [{ action: "*", effect: "allow" }] })).toThrow(ConfigError);

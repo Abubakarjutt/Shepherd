@@ -8,7 +8,9 @@
  * can't complete, the anti-gaming prompt, fix.iteration events, prove-the-test
  * attribution (thesis P5: a pass with an unchanged workspace is unproven →
  * fail closed; committed/edited workspaces are credited; non-git workspaces
- * degrade to "unknown"), and routeFixVerdict's fail-closed verdict routing.
+ * degrade to "unknown"), the opt-in mutation probe (thesis P5 full form:
+ * revert the fix — gates must fail again; probe failure routes needs-human),
+ * and routeFixVerdict's fail-closed verdict routing.
  * ALL git access is injected — no real git or API is touched by the
  * attribution tests.
  */
@@ -43,6 +45,36 @@ function scriptedGit(steps: { head: string; status?: string; diff?: string }[]):
 }
 
 const cleanSnapshot = { head: "aaaa1111", status: "", diff: "" };
+
+/**
+ * Full-command git script for the mutation-probe integration tests: positional
+ * steps keyed by command SHAPE (rev-parse HEAD / rev-parse --abbrev-ref /
+ * status / everything else). scriptedGit above keys on args[0] only and would
+ * misroute `rev-parse --abbrev-ref HEAD` (returning a sha where a branch name
+ * is expected). Calls are recorded as joined argument lists.
+ */
+interface ProbeStep {
+  head?: string;
+  branch?: string;
+  status?: string;
+  diff?: string;
+  code?: number;
+}
+function probeGit(steps: ProbeStep[]): { git: GitRunner; calls: string[] } {
+  const calls: string[] = [];
+  let i = 0;
+  const git: GitRunner = async (args) => {
+    calls.push(args.join(" "));
+    const step = steps[i++];
+    if (step === undefined) return { code: 128, stdout: "" };
+    const code = step.code ?? 0;
+    if (args[0] === "rev-parse" && args[1] === "HEAD") return { code, stdout: `${step.head ?? "aaaa1111"}\n` };
+    if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { code, stdout: `${step.branch ?? "main"}\n` };
+    if (args[0] === "status") return { code, stdout: step.status ?? "" };
+    return { code, stdout: step.diff ?? "" };
+  };
+  return { git, calls };
+}
 
 const cwd = mkdtempSync(join(tmpdir(), "shepherd-fixloop-"));
 afterAll(() => rmSync(cwd, { recursive: true, force: true }));
@@ -294,6 +326,133 @@ test("fix prompt carries the prove-the-test rule", () => {
   expect(prompt).toContain("a pass you did not cause does not count");
 });
 
+// ── mutation probe (opt-in fixLoop.mutationProbe — thesis P5 full form) ──
+
+const probeConfig: ShepherdConfig = {
+  ...config,
+  fixLoop: { ...config.fixLoop, mutationProbe: true },
+};
+
+test("mutation probe on + committed fix + gates fail after revert → fixed, probe proven", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(mockMessage());
+  const { git, calls } = probeGit([
+    { head: "aaaa1111" }, { status: "" }, { diff: "" }, // start snapshot — clean
+    { head: "bbbb2222" }, { status: "" }, { diff: "" }, // attribution end — HEAD moved
+    { head: "bbbb2222" }, { status: "" }, { diff: "" }, // probe end snapshot
+    { branch: "main" }, // rev-parse --abbrev-ref HEAD
+    {}, // stash push — ok
+    {}, // checkout aaaa1111 — revert to pre-fix commit
+    {}, // checkout main — restore re-attaches the branch
+    { head: "bbbb2222" }, { status: "" }, { diff: "" }, // verify snapshot — matches end
+  ]);
+  let gateCalls = 0;
+  const runGates = async (): Promise<Evidence[]> => {
+    gateCalls++;
+    return gateCalls === 1
+      ? passEvidence
+      : [{ stage: "tests", status: "fail", exitCode: 1, durationMs: 5 }]; // probe re-run FAILS → proven
+  };
+  const events: SessionEvent[] = [];
+  const result = await runFixLoop({
+    config: probeConfig, provider, cwd, runId: "run_fix", failedEvidence,
+    runGates, git, onEvent: (e) => events.push(e),
+  });
+  expect(result.status).toBe("fixed");
+  expect(result.attribution).toBe("changed");
+  expect(result.probe?.status).toBe("proven");
+  expect(gateCalls).toBe(2); // loop re-run + probe re-run
+  expect(provider.stepCalls).toHaveLength(1); // the probe never calls the agent
+  expect(calls).toContain("stash push --include-untracked -m shepherd-revert-probe");
+  const probeEvents = events.filter(
+    (e): e is Extract<SessionEvent, { type: "fix.probe" }> => e.type === "fix.probe",
+  );
+  expect(probeEvents).toHaveLength(1);
+  expect(probeEvents[0]?.status).toBe("proven");
+});
+
+test("mutation probe on + pass survives the revert → probe-failed, routes needs-human", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(mockMessage());
+  const { git } = probeGit([
+    { head: "aaaa1111" }, { status: "" }, { diff: "" },
+    { head: "bbbb2222" }, { status: "" }, { diff: "" },
+    { head: "bbbb2222" }, { status: "" }, { diff: "" },
+    { branch: "main" }, {}, {}, {}, // branch, stash, revert checkout, restore checkout
+    { head: "bbbb2222" }, { status: "" }, { diff: "" },
+  ]);
+  const result = await runFixLoop({
+    config: probeConfig, provider, cwd, runId: "run_fix", failedEvidence,
+    runGates: async () => passEvidence, // BOTH re-runs pass — the revert broke nothing
+    git,
+  });
+  expect(result.status).toBe("probe-failed");
+  expect(result.probe?.status).toBe("flaky-pass");
+  expect(result.reason).toContain("mutation probe failed");
+  const routed = routeFixVerdict(verdictStub(), result);
+  expect(routed.verdict).toBe("needs-human");
+  expect(routed.reason).toContain("prove-the-test mutation probe");
+  expect(routed.reason).toContain("STILL passed");
+});
+
+test("mutation probe default off → attribution alone credits the pass; no probe calls", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(mockMessage());
+  const { git, calls } = probeGit([
+    { head: "aaaa1111" }, { status: "" }, { diff: "" }, // start
+    { head: "bbbb2222" }, { status: "" }, { diff: "" }, // attribution end — changed
+  ]);
+  const result = await runFixLoop({
+    config, provider, cwd, runId: "run_fix", failedEvidence,
+    runGates: async () => passEvidence, git,
+  });
+  expect(result.status).toBe("fixed");
+  expect(result.probe).toBeUndefined();
+  expect(calls.some((c) => c.includes("--abbrev-ref") || c.startsWith("stash") || c.startsWith("checkout"))).toBe(false);
+});
+
+test("mutation probe on + non-git workspace → probe skipped; unknown attribution still fails closed", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(mockMessage());
+  const git: GitRunner = async () => ({ code: 128, stdout: "" }); // not a git repo / git missing
+  const result = await runFixLoop({
+    config: probeConfig, provider, cwd, runId: "run_fix", failedEvidence,
+    runGates: async () => passEvidence, git,
+  });
+  expect(result.status).toBe("fixed");
+  expect(result.attribution).toBe("unknown");
+  expect(result.probe).toBeUndefined(); // startSnapshot null → the probe cannot run
+  const routed = routeFixVerdict(verdictStub(), result);
+  expect(routed.verdict).toBe("needs-human");
+});
+
+test("mutation probe on + uncommitted fix → the stash IS the revert; proven", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(mockMessage());
+  const dirty = { head: "aaaa1111", status: " M a.txt\n", diff: "diff --git a/a.txt b/a.txt" };
+  const { git, calls } = probeGit([
+    { head: "aaaa1111" }, { status: "" }, { diff: "" }, // start — clean
+    dirty, dirty, dirty, // attribution end — dirty → changed
+    dirty, dirty, dirty, // probe end snapshot
+    { branch: "main" }, {}, {}, // branch, stash push, stash pop (restore)
+    dirty, dirty, dirty, // verify — matches end
+  ]);
+  let gateCalls = 0;
+  const runGates = async (): Promise<Evidence[]> => {
+    gateCalls++;
+    return gateCalls === 1
+      ? passEvidence
+      : [{ stage: "tests", status: "fail", exitCode: 1, durationMs: 5 }];
+  };
+  const result = await runFixLoop({
+    config: probeConfig, provider, cwd, runId: "run_fix", failedEvidence, runGates, git,
+  });
+  expect(result.status).toBe("fixed");
+  expect(result.probe?.status).toBe("proven");
+  expect(calls.some((c) => c.startsWith("checkout"))).toBe(false); // never committed → no checkout
+  expect(calls).toContain("stash pop");
+});
+
 // ── verdict routing (routeFixVerdict — the cmdGate seam, fail-closed) ────
 
 function verdictStub(verdict: GateVerdict["verdict"] = "pass"): GateVerdict {
@@ -325,6 +484,32 @@ test("routeFixVerdict: unproven routes to needs-human", () => {
   const routed = routeFixVerdict(verdictStub(), { status: "unproven", iterations: 1, reason: "workspace unchanged", finalEvidence: [] });
   expect(routed.verdict).toBe("needs-human");
   expect(routed.reason).toContain("prove-the-test failed: workspace unchanged");
+});
+
+test("routeFixVerdict: probe-failed (flaky) routes to needs-human with probe detail", () => {
+  const routed = routeFixVerdict(verdictStub(), {
+    status: "probe-failed",
+    iterations: 1,
+    attribution: "changed",
+    probe: { status: "flaky-pass", detail: "reverted — gates STILL passed" },
+    reason: "mutation probe failed: reverted — gates STILL passed",
+    finalEvidence: [],
+  });
+  expect(routed.verdict).toBe("needs-human");
+  expect(routed.reason).toContain("prove-the-test mutation probe");
+  expect(routed.reason).toContain("gates STILL passed");
+});
+
+test("routeFixVerdict: probe-failed (probe-error) also routes to needs-human", () => {
+  const routed = routeFixVerdict(verdictStub(), {
+    status: "probe-failed",
+    iterations: 1,
+    attribution: "changed",
+    probe: { status: "probe-error", detail: "could not stash the post-fix state" },
+    finalEvidence: [],
+  });
+  expect(routed.verdict).toBe("needs-human");
+  expect(routed.reason).toContain("could not stash");
 });
 
 test("routeFixVerdict: provider-error routes to needs-human", () => {

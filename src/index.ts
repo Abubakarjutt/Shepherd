@@ -747,6 +747,9 @@ function logEvent(event: SessionEvent, log: (msg: string) => void): void {
     case "fix.iteration":
       log(`· fix iteration ${event.n}`);
       break;
+    case "fix.probe":
+      log(`· mutation probe: ${event.status} — ${event.detail}`);
+      break;
     case "model.step":
       log("· model step");
       break;

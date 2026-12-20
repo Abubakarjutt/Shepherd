@@ -19,10 +19,14 @@
  *
  * Limits, stated honestly: attribution is a necessary condition, not a
  * sufficient one — the agent could change an unrelated file while a flaky gate
- * passes. The full mutation probe (revert the fix, re-run, expect fail) is
- * deliberately NOT done here: stash/revert in an unattended CI workspace risks
- * corrupting the tree on conflicts, and a corrupted workspace is worse than an
- * unattributed pass.
+ * passes. The full mutation probe (revert the fix, re-run, expect fail) lives
+ * in runRevertProbe below and is OPT-IN (fixLoop.mutationProbe, default OFF):
+ * stash/revert in an unattended CI workspace risks corrupting the tree on
+ * conflicts, and a corrupted workspace is worse than an unattributed pass. The
+ * probe requires a clean workspace at loop start (the CI fresh-checkout case);
+ * a dirty start cannot be reconstructed, so it refuses before any mutation.
+ * Any probe failure routes the verdict to needs-human: a pass the probe could
+ * not demonstrate is never credited (thesis P5).
  *
  * "unknown" (workspace is not a git repo, or git is unavailable): the check
  * cannot run. The loop still reports the evidence-driven status, but carries
@@ -38,7 +42,9 @@ export interface GitResult {
   stdout: string;
 }
 
-/** Workspace commands this module runs, in a fixed order (rev-parse, status, diff). */
+/** Workspace commands this module runs. Snapshots use a fixed order (rev-parse,
+ *  status, diff); the opt-in revert probe additionally runs rev-parse --abbrev-ref,
+ *  stash, and checkout — injected test runners key off the full command list. */
 export type GitRunner = (args: string[]) => Promise<GitResult>;
 
 export interface AttributionSnapshot {
@@ -97,4 +103,164 @@ export async function checkFixAttribution(
   if (end.headSha !== start.headSha) return "changed";
   if (end.porcelain !== start.porcelain || end.diff !== start.diff) return "changed";
   return "unchanged";
+}
+
+// ── Mutation probe (thesis P5, full form — opt-in) ────────────────────────
+
+export type RevertProbeStatus = "proven" | "flaky-pass" | "probe-error";
+
+export interface RevertProbeResult {
+  status: RevertProbeStatus;
+  detail: string;
+}
+
+/** Stash message for the probe's revert stash — identifiable for manual recovery. */
+const PROBE_STASH_MESSAGE = "shepherd-revert-probe";
+
+/**
+ * Revert the workspace to the pre-fix state, re-run the gates, and check they
+ * FAIL: a pass that survives the revert was not caused by the fix (flaky or
+ * environmental). This is the full form of prove-the-test — attribution only
+ * shows the workspace CHANGED; the probe shows the change CAUSED the pass.
+ *
+ * Every git failure is fail-closed as "probe-error" (the caller routes to
+ * needs-human — an undemonstrated pass is never credited). Protocol:
+ *
+ *  1. Guard: the start snapshot must be clean (empty porcelain and diff). The
+ *     revert target is only reconstructable from a clean checkout — the CI
+ *     fresh-checkout case. A dirty start refuses the probe BEFORE any mutation.
+ *  2. Snapshot the post-fix state — the restore reference.
+ *  3. Resolve the branch name (detached HEAD reports "HEAD").
+ *  4. `git stash push --include-untracked` saves the post-fix leftovers (the
+ *     agent's uncommitted edits, if any). When nothing is dirty, real git
+ *     exits 0 with "No local changes to save" and leaves no entry.
+ *  5. When the agent committed (end HEAD ≠ start HEAD), `git checkout <start
+ *     HEAD>` moves tracked state to the pre-fix commit. A refused checkout
+ *     leaves HEAD unmoved; the workspace is restored (pop leftovers if any)
+ *     and the probe fails closed.
+ *  6. Run the gates on the reverted workspace (wrapped — restore still runs).
+ *  7. Verdict: any fail/error evidence → "proven"; otherwise → "flaky-pass".
+ *  8. Restore, ALWAYS: re-checkout the branch (or the end HEAD when detached),
+ *     pop the stash only when leftovers were stashed (popping an empty stash
+ *     fails spuriously), then re-snapshot and compare against the post-fix
+ *     state. Divergence → probe-error: agent changes may be incomplete.
+ *
+ * Note: `git stash pop` restores worktree changes but not necessarily the
+ * index — staged edits that don't round-trip are caught by the step-8 verify
+ * and fail closed. The structural `{ status: string }` gate type keeps this
+ * module dependency-free; Evidence[] from the gate runner is assignable.
+ */
+export async function runRevertProbe(
+  cwd: string,
+  git: GitRunner,
+  start: AttributionSnapshot,
+  runGates: () => Promise<Array<{ status: string }>>,
+): Promise<RevertProbeResult> {
+  // 1. Clean-start guard — before any mutation, so a dirty workspace is untouched.
+  if (start.porcelain !== "" || start.diff !== "") {
+    return {
+      status: "probe-error",
+      detail:
+        "start workspace was dirty — the revert target cannot be reconstructed (the probe requires a clean checkout at loop start)",
+    };
+  }
+  // 2. Restore reference: the post-fix state.
+  const end = await captureSnapshot(cwd, git);
+  if (end === null) {
+    return {
+      status: "probe-error",
+      detail: "cannot snapshot the post-fix workspace — probe aborted before any mutation",
+    };
+  }
+  // 3. Which ref re-attaches HEAD after the revert?
+  const branch = await git(["rev-parse", "--abbrev-ref", "HEAD"]);
+  if (branch.code !== 0) {
+    return {
+      status: "probe-error",
+      detail: "cannot resolve the current branch — probe aborted before any mutation",
+    };
+  }
+  const branchName = branch.stdout.trim();
+  const committed = end.headSha !== start.headSha;
+  const hadUncommitted = end.porcelain !== "" || end.diff !== "";
+
+  /** Restore the post-fix state and verify it matches `end`. Error detail or undefined. */
+  const restore = async (needCheckout: boolean, needPop: boolean): Promise<string | undefined> => {
+    if (needCheckout) {
+      const back = await git(["checkout", branchName === "HEAD" ? end.headSha : branchName]);
+      if (back.code !== 0) {
+        return "restore checkout failed — the workspace may be mid-revert; inspect manually";
+      }
+    }
+    if (needPop) {
+      const pop = await git(["stash", "pop"]);
+      if (pop.code !== 0) {
+        return "stash pop failed — post-fix changes remain in the stash (git stash list); inspect manually";
+      }
+    }
+    const after = await captureSnapshot(cwd, git);
+    if (
+      after === null ||
+      after.headSha !== end.headSha ||
+      after.porcelain !== end.porcelain ||
+      after.diff !== end.diff
+    ) {
+      return "workspace state diverged after restore — agent changes may be incomplete; inspect manually";
+    }
+    return undefined;
+  };
+
+  // 4. Stash the post-fix leftovers.
+  const stash = await git(["stash", "push", "--include-untracked", "-m", PROBE_STASH_MESSAGE]);
+  if (stash.code !== 0) {
+    return {
+      status: "probe-error",
+      detail: "could not stash the post-fix state — probe aborted; workspace untouched",
+    };
+  }
+  // 5. Move tracked state to the pre-fix commit (only when the agent committed).
+  if (committed) {
+    const revert = await git(["checkout", start.headSha]);
+    if (revert.code !== 0) {
+      // HEAD never moved — restore = pop leftovers (if any) + verify.
+      const err = await restore(false, hadUncommitted);
+      return {
+        status: "probe-error",
+        detail:
+          err !== undefined
+            ? `checkout of ${start.headSha} refused — revert not possible; ${err}`
+            : `checkout of ${start.headSha} refused — revert not possible; workspace restored to the post-fix state`,
+      };
+    }
+  }
+  // 6. Re-run the gates on the reverted workspace. A throw still restores.
+  let gateError: string | undefined;
+  let evidence: Array<{ status: string }> | undefined;
+  try {
+    evidence = await runGates();
+  } catch (err) {
+    gateError = err instanceof Error ? err.message : String(err);
+  }
+  // 7-8. Verdict, then restore (always) and verify.
+  const restoreError = await restore(committed, hadUncommitted);
+  if (gateError !== undefined) {
+    return {
+      status: "probe-error",
+      detail: `gate re-run threw during probe: ${gateError}${restoreError !== undefined ? `; ${restoreError}` : ""}`,
+    };
+  }
+  if (restoreError !== undefined) {
+    return { status: "probe-error", detail: restoreError };
+  }
+  const failing = evidence?.some((e) => e.status === "fail" || e.status === "error") ?? false;
+  return failing
+    ? {
+        status: "proven",
+        detail: "reverted to the pre-fix state — gates failed again; the pass is caused by the fix",
+      }
+    : {
+        status: "flaky-pass",
+        detail:
+          "reverted to the pre-fix state — gates STILL passed; the pass is not caused by the fix (flaky or environmental)",
+      };
 }
