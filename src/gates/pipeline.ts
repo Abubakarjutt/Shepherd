@@ -194,8 +194,16 @@ export async function runConfiguredGates(options: PipelineOptions): Promise<Pipe
 
   const sec = g.security;
   if (sec?.enabled) {
-    log("▶ security: secret scan");
-    const ev = await securityStage({ cwd, allowlist: sec.allowlist });
+    const sastCmd = sec.sast?.trim();
+    const hasSast = sastCmd !== undefined && sastCmd !== "";
+    log(hasSast ? "▶ security: secret scan + sast" : "▶ security: secret scan");
+    const ev = await securityStage({
+      cwd,
+      allowlist: sec.allowlist,
+      ...(sastCmd !== undefined && sastCmd !== ""
+        ? { sast: sastCmd, sandbox, timeoutMs: defaultTimeout }
+        : {}),
+    });
     evidence.push(ev);
     const count = Array.isArray(ev.details?.findings) ? ev.details.findings.length : 0;
     log(`  ${ev.status} · ${ev.durationMs}ms · ${count} finding(s)`);

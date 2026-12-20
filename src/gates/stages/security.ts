@@ -1,15 +1,21 @@
 /**
- * G2 — secret detection gate.
+ * G2 — secret detection gate (+ optional SAST).
  *
  * Conservative, high-signal patterns only (false positives erode trust in a
  * blocking gate). Findings report file:line + pattern NAME only — the matched
  * content is never echoed into the verdict, logs, or check output.
+ *
+ * When `gates.security.sast` is configured, the scanner command also runs under
+ * the sandbox after the secret scan; its outcome is folded into the stage
+ * verdict (exit ≠ 0 → fail; spawn error / timeout → error, fail-closed →
+ * needs-human). The scanner's truncated output excerpt is recorded in details.
  */
 
 import { readdir } from "node:fs/promises";
 import { join, relative } from "node:path";
 import type { Dirent } from "node:fs";
-import type { Evidence } from "../../types";
+import type { Evidence, SandboxConfig } from "../../types";
+import { runCommand } from "../runner";
 
 export interface SecretFinding {
   file: string;
@@ -20,6 +26,16 @@ export interface SecretFinding {
 export interface SecurityStageOptions {
   cwd: string;
   allowlist?: string[];
+  /**
+   * SAST command to run under the sandbox after the secret scan (optional).
+   * When set, the scanner's exit code participates in the stage verdict:
+   * exit ≠ 0 → fail, spawn error / timeout → error (fail-closed → needs-human).
+   */
+  sast?: string;
+  /** Sandbox for the sast run — required when `sast` is set. */
+  sandbox?: SandboxConfig;
+  /** Sast timeout (ms) — required when `sast` is set. */
+  timeoutMs?: number;
 }
 
 const SECRET_PATTERNS: ReadonlyArray<{ name: string; re: RegExp }> = [
@@ -129,7 +145,49 @@ export async function securityStage(opts: SecurityStageOptions): Promise<Evidenc
     if (truncated) break;
   }
 
-  const status = findings.length > 0 ? "fail" : "pass";
+  // ── SAST (optional): run the configured scanner command under the sandbox ──
+  // Fail-closed: if the scanner cannot run (spawn error / timeout, or a
+  // misconfigured call missing its sandbox), the security stage is incomplete →
+  // error (needs-human), never a silent pass. The runner already truncates the
+  // merged output to EXCERPT_LIMIT chars, so the excerpt stays bounded.
+  let sastError: string | undefined;
+  let sastFailed = false;
+  let sastDetails: Record<string, unknown> | undefined;
+  const sastCmd = opts.sast?.trim();
+  if (sastCmd !== undefined && sastCmd !== "") {
+    if (opts.sandbox === undefined || opts.timeoutMs === undefined) {
+      // The pipeline always supplies sandbox + timeout when sast is configured;
+      // a hand-built call that omits them must fail closed rather than skip.
+      sastError = "sast configured but sandbox/timeout not supplied to the security stage";
+      sastDetails = { error: sastError };
+    } else {
+      const res = await runCommand(sastCmd, {
+        sandbox: opts.sandbox,
+        timeoutMs: opts.timeoutMs,
+        cwd: opts.cwd,
+      });
+      if (!res.ok) {
+        sastError = res.error;
+        sastDetails = { error: res.error };
+      } else if (res.timedOut) {
+        sastError = `sast command timed out after ${opts.timeoutMs}ms`;
+        sastDetails = { timedOut: true, outputExcerpt: res.output };
+      } else if (res.exitCode !== 0) {
+        sastFailed = true;
+        sastDetails = { exitCode: res.exitCode, outputExcerpt: res.output };
+      } else {
+        sastDetails = { exitCode: 0, outputExcerpt: res.output };
+      }
+    }
+  }
+
+  // Verdict: an incomplete scanner routes to needs-human (error); otherwise any
+  // secret finding or a failing scanner is a definitive fail; else pass.
+  let status: Evidence["status"];
+  if (sastError !== undefined) status = "error";
+  else if (findings.length > 0 || sastFailed) status = "fail";
+  else status = "pass";
+
   return {
     stage: "security",
     status,
@@ -139,6 +197,7 @@ export async function securityStage(opts: SecurityStageOptions): Promise<Evidenc
       patternsChecked: SECRET_PATTERNS.length,
       findings,
       truncated,
+      ...(sastDetails !== undefined ? { sast: sastDetails } : {}),
     },
   };
 }

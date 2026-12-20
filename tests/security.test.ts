@@ -25,6 +25,17 @@ function findingsOf(ev: Awaited<ReturnType<typeof securityStage>>): Finding[] {
   return (ev.details?.findings ?? []) as Finding[];
 }
 
+interface SastDetails {
+  exitCode?: number;
+  outputExcerpt?: string;
+  error?: string;
+  timedOut?: boolean;
+}
+
+function sastOf(ev: Awaited<ReturnType<typeof securityStage>>): SastDetails | undefined {
+  return ev.details?.sast as SastDetails | undefined;
+}
+
 test("detects secrets and reports file:line + pattern name only", async () => {
   const d = join(dir, "detect");
   await mkdir(d, { recursive: true });
@@ -90,4 +101,87 @@ test("never scans the research directory (third-party clones)", async () => {
   const ev = await securityStage({ cwd: d });
   expect(ev.status).toBe("pass");
   expect(ev.details?.filesScanned).toBe(0);
+});
+
+// ── A6: SAST command execution ──────────────────────────────────────────
+
+const localSandbox = { mode: "local" as const, network: "none" as const };
+
+test("sast exit 0 → security pass with the scanner details recorded", async () => {
+  const d = join(dir, "sast-pass");
+  await mkdir(d, { recursive: true });
+  await writeFile(join(d, "app.ts"), "export const x = 1;\n");
+  const ev = await securityStage({
+    cwd: d,
+    sast: "echo 'no issues'",
+    sandbox: localSandbox,
+    timeoutMs: 30_000,
+  });
+  expect(ev.status).toBe("pass");
+  const sast = sastOf(ev);
+  expect(sast?.exitCode).toBe(0);
+  expect(typeof sast?.outputExcerpt).toBe("string");
+});
+
+test("sast exit ≠ 0 → security fail with the scanner's exit code + excerpt", async () => {
+  const d = join(dir, "sast-fail");
+  await mkdir(d, { recursive: true });
+  await writeFile(join(d, "app.ts"), "export const x = 1;\n");
+  const ev = await securityStage({
+    cwd: d,
+    sast: "echo 'vulnerability found' && exit 3",
+    sandbox: localSandbox,
+    timeoutMs: 30_000,
+  });
+  expect(ev.status).toBe("fail");
+  const sast = sastOf(ev);
+  expect(sast?.exitCode).toBe(3);
+  expect(String(sast?.outputExcerpt)).toContain("vulnerability found");
+});
+
+test("sast configured without a sandbox → error (fail-closed, never a silent pass)", async () => {
+  const d = join(dir, "sast-nosandbox");
+  await mkdir(d, { recursive: true });
+  await writeFile(join(d, "app.ts"), "export const x = 1;\n");
+  const ev = await securityStage({ cwd: d, sast: "echo hi", timeoutMs: 30_000 });
+  expect(ev.status).toBe("error");
+  expect(String(sastOf(ev)?.error)).toContain("sandbox/timeout not supplied");
+});
+
+test("sast timeout → error (fail-closed)", async () => {
+  const d = join(dir, "sast-timeout");
+  await mkdir(d, { recursive: true });
+  await writeFile(join(d, "app.ts"), "export const x = 1;\n");
+  const ev = await securityStage({
+    cwd: d,
+    sast: "sleep 2",
+    sandbox: localSandbox,
+    timeoutMs: 200,
+  });
+  expect(ev.status).toBe("error");
+  expect(sastOf(ev)?.timedOut).toBe(true);
+});
+
+test("secret findings + passing sast → fail (the definitive finding wins)", async () => {
+  const d = join(dir, "sast-with-leak");
+  await mkdir(d, { recursive: true });
+  await writeFile(join(d, "leak.ts"), `const key = "${awsKey}";\n`);
+  const ev = await securityStage({
+    cwd: d,
+    sast: "exit 0",
+    sandbox: localSandbox,
+    timeoutMs: 30_000,
+  });
+  expect(ev.status).toBe("fail");
+  expect(findingsOf(ev)).toHaveLength(1);
+  expect(sastOf(ev)?.exitCode).toBe(0);
+});
+
+test("no sast configured → secret-scan-only behavior unchanged", async () => {
+  const d = join(dir, "sast-absent");
+  await mkdir(d, { recursive: true });
+  await writeFile(join(d, "app.ts"), "export const x = 1;\n");
+  const ev = await securityStage({ cwd: d });
+  expect(ev.status).toBe("pass");
+  expect(ev.details?.sast).toBeUndefined();
 });

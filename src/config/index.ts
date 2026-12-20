@@ -670,6 +670,11 @@ gates:
   #   command: "bun run test:advanced"
   security:
     enabled: true     # secret scan (never echoes matched content)
+    # sast: "bun run lint:security"  # optional SAST command — run under the
+    #                                # sandbox AFTER the secret scan; exit ≠ 0 fails
+    #                                # the gate, spawn error / timeout → needs-human
+    # allowlist:                    # globs excluded from the secret scan
+    #   - "tests/security-fixtures/**"
   # coverage:          # G3 — overall + diff-coverage thresholds
   #   enabled: true
   #   command: "bun test --coverage"   # REQUIRED when enabled; produces

@@ -166,6 +166,32 @@ test("floor-met config (tests + security) → pass is unaffected", async () => {
   expect(verdict.reason ?? "").not.toContain("gate-set floor");
 });
 
+// ── A6: security sast end-to-end ────────────────────────────────────────
+
+test("security sast runs under the sandbox and a failing scanner fails the gate", async () => {
+  const { dir, configPath } = makeRepo(
+    `gates:\n  tests:\n    command: "echo ok"\n  security:\n    enabled: true\n    sast: "exit 1"\n`,
+  );
+  const { exitCode, verdict } = await runGate(dir, configPath);
+  expect(exitCode).toBe(EXIT_CODES.fail);
+  expect(verdict.verdict).toBe("fail");
+  const sec = verdict.evidence.find((e) => e.stage === "security");
+  expect(sec?.status).toBe("fail");
+  const sast = sec?.details?.sast as { exitCode?: number } | undefined;
+  expect(sast?.exitCode).toBe(1);
+});
+
+test("security sast passing → gate passes (floor met, scanner clean)", async () => {
+  const { dir, configPath } = makeRepo(
+    `gates:\n  tests:\n    command: "echo ok"\n  security:\n    enabled: true\n    sast: "exit 0"\n`,
+  );
+  const { exitCode, verdict } = await runGate(dir, configPath);
+  expect(exitCode).toBe(EXIT_CODES.pass);
+  expect(verdict.verdict).toBe("pass");
+  const sec = verdict.evidence.find((e) => e.stage === "security");
+  expect(sec?.status).toBe("pass");
+});
+
 // ── M3: coverage gate end-to-end ────────────────────────────────────────
 
 test("coverage above threshold exits 0", async () => {
