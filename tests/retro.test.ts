@@ -10,8 +10,9 @@
  * prompt reaching the model, provider-error mapping, rumination (prior retros
  * mined into the next prompt, own session excluded), the deterministic
  * meditate audit of recorded principles, the promoted-principles loader
- * (the learning loop's other side — meditate's rules inverted), and the
- * deterministic skill-proposal applier (the proposal loop's closure).
+ * (the learning loop's other side — meditate's rules inverted), the
+ * deterministic skill-proposal applier (the proposal loop's closure), and the
+ * deterministic pruner (meditate's closure — debt deleted, structural routed).
  */
 
 import { test, expect, afterAll } from "bun:test";
@@ -19,7 +20,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type Anthropic from "@anthropic-ai/sdk";
-import { RETRO_SECTIONS, buildDigest, retrosDir, runRetro, meditateRetros, loadPromotedPrinciples, applySkillProposals } from "../src/loop/retro";
+import { RETRO_SECTIONS, buildDigest, retrosDir, runRetro, meditateRetros, pruneMeditateDebt, loadPromotedPrinciples, applySkillProposals } from "../src/loop/retro";
 import { defaultConfig } from "../src/config";
 import { appendSessionEvent } from "../src/chat/persistence";
 import { ProviderError } from "../src/providers";
@@ -652,5 +653,144 @@ test("apply-proposals: 'none' and a missing retros dir yield nothing", () => {
     expect(result.rejected).toHaveLength(0);
   } finally {
     rmSync(empty, { recursive: true, force: true });
+  }
+});
+
+// ── prune: meditate's closure — act on the debt (B3) ────────────────────
+
+test("prune: debt principles are deleted; clean principles of the same retro survive", () => {
+  const { cwd: fresh, cleanup } = meditateFixture({
+    "a-debt.md": [
+      "# Session retro — sess_alpha",
+      "",
+      "## Principles",
+      "- Run the full suite before declaring done (sessions: sess_alpha, sess_beta).",
+      "- Trust the instincts (sessions: sess_alpha).",
+      "- The suite was green (sessions: sess_alpha, sess_beta).",
+    ].join("\n"),
+  });
+  try {
+    const result = pruneMeditateDebt(fresh);
+    expect(result.clean).toBe(false);
+    expect(result.outcomes.map((o) => o.issue)).toEqual(["unevidenced", "non-actionable"]);
+    expect(result.outcomes.every((o) => !o.routed)).toBe(true);
+    const content = readFileSync(join(fresh, ".shepherd", "retros", "a-debt.md"), "utf8");
+    // Surgical: the clean lesson stays in the brain note; the debt lines are gone.
+    expect(content).toContain("Run the full suite before declaring done");
+    expect(content).not.toContain("Trust the instincts");
+    expect(content).not.toContain("The suite was green");
+    expect(content).toContain("## Principles");
+  } finally {
+    cleanup();
+  }
+});
+
+test("prune: a structural principle is routed to the retro's Environment fixes section", () => {
+  const { cwd: fresh, cleanup } = meditateFixture({
+    "a-route.md": [
+      "# Session retro — sess_alpha",
+      "",
+      "## Environment fixes",
+      "Add a typecheck gate stage.",
+      "",
+      "## Principles",
+      "- Prefer a lint rule for null guards (sessions: sess_alpha, sess_beta).",
+      "- Run the full suite before declaring done (sessions: sess_alpha, sess_beta).",
+    ].join("\n"),
+  });
+  try {
+    const result = pruneMeditateDebt(fresh);
+    expect(result.clean).toBe(false);
+    expect(result.outcomes).toHaveLength(1);
+    expect(result.outcomes[0]?.issue).toBe("structural");
+    expect(result.outcomes[0]?.routed).toBe(true);
+    const content = readFileSync(join(fresh, ".shepherd", "retros", "a-route.md"), "utf8");
+    // Routed out of the brain note into Environment fixes — moved, not copied.
+    expect(content.match(/Prefer a lint rule/g)).toHaveLength(1);
+    expect(content.indexOf("Prefer a lint rule")).toBeGreaterThan(content.indexOf("## Environment fixes"));
+    // The clean principle stays in the brain note.
+    expect(content).toContain("Run the full suite before declaring done");
+  } finally {
+    cleanup();
+  }
+});
+
+test("prune: routing falls back before ## Principles when the retro has no Environment fixes section", () => {
+  const { cwd: fresh, cleanup } = meditateFixture({
+    "a-noenv.md": "# Session retro — sess_alpha\n\n## Principles\n- Prefer a lint rule for null guards (sessions: sess_alpha, sess_beta).\n",
+  });
+  try {
+    const result = pruneMeditateDebt(fresh);
+    expect(result.outcomes).toHaveLength(1);
+    expect(result.outcomes[0]?.routed).toBe(true);
+    const content = readFileSync(join(fresh, ".shepherd", "retros", "a-noenv.md"), "utf8");
+    expect(content).toContain("## Environment fixes");
+    // Section order survives: the routed section lands before the brain note.
+    expect(content.indexOf("Prefer a lint rule")).toBeLessThan(content.indexOf("## Principles"));
+  } finally {
+    cleanup();
+  }
+});
+
+test("prune: the duplicate copy is deleted; the first recording survives", () => {
+  const principle = "- Run the full suite before declaring done (sessions: sess_alpha, sess_beta).";
+  const { cwd: fresh, cleanup } = meditateFixture({
+    "a-first.md": `# Session retro — sess_alpha\n\n## Principles\n${principle}\n`,
+    "b-second.md": `# Session retro — sess_beta\n\n## Principles\n${principle}\n`,
+  });
+  try {
+    const result = pruneMeditateDebt(fresh);
+    expect(result.outcomes).toHaveLength(1);
+    expect(result.outcomes[0]?.issue).toBe("duplicate");
+    expect(result.outcomes[0]?.file).toBe("b-second.md");
+    const first = readFileSync(join(fresh, ".shepherd", "retros", "a-first.md"), "utf8");
+    const second = readFileSync(join(fresh, ".shepherd", "retros", "b-second.md"), "utf8");
+    // The lesson survives in its first recording; the copy is debt.
+    expect(first).toContain(principle);
+    expect(second).not.toContain(principle);
+  } finally {
+    cleanup();
+  }
+});
+
+test("prune is line-exact: a repeated bullet in one retro prunes only the flagged occurrence", () => {
+  const principle = "- Run the full suite before declaring done (sessions: sess_alpha, sess_beta).";
+  const { cwd: fresh, cleanup } = meditateFixture({
+    "a-twice.md": `# Session retro — sess_alpha\n\n## Principles\n${principle}\n${principle}\n`,
+  });
+  try {
+    const result = pruneMeditateDebt(fresh);
+    expect(result.outcomes).toHaveLength(1);
+    expect(result.outcomes[0]?.issue).toBe("duplicate");
+    expect(result.outcomes[0]?.file).toBe("a-twice.md");
+    const content = readFileSync(join(fresh, ".shepherd", "retros", "a-twice.md"), "utf8");
+    // The first occurrence was fully checked and is clean; the repeat is the debt.
+    expect(content.match(/Run the full suite/g)).toHaveLength(1);
+  } finally {
+    cleanup();
+  }
+});
+
+test("prune: clean retros are untouched", () => {
+  const file = "# Session retro — sess_alpha\n\n## Principles\n- Run the full suite before declaring done (sessions: sess_alpha, sess_beta).\n";
+  const { cwd: fresh, cleanup } = meditateFixture({ "a-clean.md": file });
+  try {
+    const result = pruneMeditateDebt(fresh);
+    expect(result.clean).toBe(true);
+    expect(result.outcomes).toEqual([]);
+    expect(readFileSync(join(fresh, ".shepherd", "retros", "a-clean.md"), "utf8")).toBe(file);
+  } finally {
+    cleanup();
+  }
+});
+
+test("prune: a workspace with no retros dir has nothing to prune", () => {
+  const fresh = mkdtempSync(join(tmpdir(), "shepherd-prune-empty-"));
+  try {
+    const result = pruneMeditateDebt(fresh);
+    expect(result.clean).toBe(true);
+    expect(result.outcomes).toEqual([]);
+  } finally {
+    rmSync(fresh, { recursive: true, force: true });
   }
 });

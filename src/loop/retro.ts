@@ -23,6 +23,10 @@
  * deterministically audits the recorded principles (evidence floor,
  * independence, actionability, structural encodability) and reports debt to
  * prune — "a lean, precise brain outperforms a comprehensive but bloated one."
+ * Retros PRUNE: `shepherd retro --prune` acts on the audit — debt principles
+ * are deleted from the brain note, structural ones are routed to the retro's
+ * Environment fixes section — so one bad bullet never drags a good lesson out
+ * of promotion or rumination.
  * The promoted principles also reach CODING sessions: loadPromotedPrinciples
  * injects the evidence-promoted set into the chat system prompt, so lessons
  * this workspace already paid for steer future work — the learning loop's
@@ -249,6 +253,8 @@ export type MeditateIssue = "unevidenced" | "duplicate" | "non-actionable" | "st
 
 export interface MeditateFinding {
   file: string;
+  /** 0-based index of the principle bullet's line in the retro file — prune acts on this exactly. */
+  line: number;
   issue: MeditateIssue;
   /** The principle line as recorded (list marker included). */
   principle: string;
@@ -264,19 +270,25 @@ export interface MeditateFinding {
  */
 const STRUCTURAL_KEYWORDS = /\b(lint|hook|gate|script|flag|check|command)\b/i;
 
-/** Bullet lines under `## Principles` (up to the next `##` heading). */
-function principleLines(text: string): string[] {
+/** Bullet lines under `## Principles` (up to the next `##` heading), with 0-based line indices. */
+function principleLineEntries(text: string): { line: number; text: string }[] {
   const lines = text.split("\n");
-  const out: string[] = [];
+  const out: { line: number; text: string }[] = [];
   let inSection = false;
-  for (const line of lines) {
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i] ?? "";
     if (/^##\s/.test(line)) {
       inSection = /^##\s+principles\b/i.test(line);
       continue;
     }
-    if (inSection && /^\s*[-*+]\s+\S/.test(line)) out.push(line.trim());
+    if (inSection && /^\s*[-*+]\s+\S/.test(line)) out.push({ line: i, text: line.trim() });
   }
   return out;
+}
+
+/** Bullet lines under `## Principles` (up to the next `##` heading). */
+function principleLines(text: string): string[] {
+  return principleLineEntries(text).map((e) => e.text);
 }
 
 /**
@@ -301,12 +313,12 @@ export function meditateRetros(cwd: string): MeditateFinding[] {
   const seenText = new Map<string, string>(); // normalized principle → first file recording it
   for (const file of files) {
     const text = fs.readFileSync(path.join(dir, file), "utf8");
-    for (const principle of principleLines(text)) {
+    for (const { line, text: principle } of principleLineEntries(text)) {
       const normalized = principle.toLowerCase().replace(/\s+/g, " ").trim();
       // Independence: one lesson recorded twice is one lesson, not two.
       const first = seenText.get(normalized);
       if (first !== undefined) {
-        findings.push({ file, issue: "duplicate", principle, detail: `same text already recorded in ${first}` });
+        findings.push({ file, line, issue: "duplicate", principle, detail: `same text already recorded in ${first}` });
         continue; // one finding per duplicate, not one per copy
       }
       seenText.set(normalized, file);
@@ -316,6 +328,7 @@ export function meditateRetros(cwd: string): MeditateFinding[] {
       if (uniqueCited.length < 2) {
         findings.push({
           file,
+          line,
           issue: "unevidenced",
           principle,
           detail: `cites ${uniqueCited.length} known session id(s) — promotion requires 2+ (fabricated ids do not count)`,
@@ -325,7 +338,7 @@ export function meditateRetros(cwd: string): MeditateFinding[] {
       // Actionability: a directive once the list marker is stripped.
       const body = principle.replace(/^\s*[-*+]\s+/, "");
       if (!ACTIONABLE_LINE.test(body)) {
-        findings.push({ file, issue: "non-actionable", principle, detail: "no directive — state what to do differently" });
+        findings.push({ file, line, issue: "non-actionable", principle, detail: "no directive — state what to do differently" });
         continue;
       }
       // Constraint ladder: encodable lessons belong in Environment fixes.
@@ -333,6 +346,7 @@ export function meditateRetros(cwd: string): MeditateFinding[] {
       if (kw !== null) {
         findings.push({
           file,
+          line,
           issue: "structural",
           principle,
           detail: `"${kw[0]}" — encode it as a deterministic check (Environment fixes) and skip the brain note`,
@@ -341,6 +355,104 @@ export function meditateRetros(cwd: string): MeditateFinding[] {
     }
   }
   return findings;
+}
+
+// ── prune: act on meditate's findings — the audit's closure ─────────────
+
+export interface PruneOutcome {
+  file: string;
+  issue: MeditateIssue;
+  principle: string;
+  detail?: string;
+  /** structural findings are routed to the retro's Environment fixes section instead of deleted. */
+  routed: boolean;
+}
+
+export interface PruneResult {
+  outcomes: PruneOutcome[];
+  /** true when meditate found no debt at all. */
+  clean: boolean;
+}
+
+/**
+ * Insert bullets directly under the first heading matching `heading`. When the
+ * target section is absent (hand-written retro), fall back to just before
+ * `## Principles` so section order survives; end-of-file as last resort — a
+ * routed lesson is never silently dropped.
+ */
+function insertUnderHeading(lines: string[], heading: RegExp, bullets: string[]): void {
+  const idx = lines.findIndex((l) => heading.test(l));
+  if (idx !== -1) {
+    lines.splice(idx + 1, 0, ...bullets);
+    return;
+  }
+  const principles = lines.findIndex((l) => /^##\s+principles\b/i.test(l));
+  if (principles !== -1) {
+    lines.splice(principles, 0, "## Environment fixes", ...bullets, "");
+    return;
+  }
+  lines.push("", "## Environment fixes", ...bullets);
+}
+
+/**
+ * Prune — meditate's closure. The audit says findings are debt: prune the
+ * principle or encode it structurally. This acts on that, deterministically
+ * (no model calls), line-exact (findings carry their line index — a same-text
+ * bullet recorded twice prunes only the flagged occurrence):
+ *   - unevidenced / non-actionable / duplicate principles are DELETED from the
+ *     retro's `## Principles` section;
+ *   - structural principles are ROUTED: moved out of the brain note into the
+ *     retro's `## Environment fixes` section — the constraint ladder's home
+ *     for lessons that can be a deterministic check — and reported for
+ *     encoding as lint/hook/script/gate in the repo.
+ * Surgical by design: one bad bullet must not drag the good principles of the
+ * same retro out of promotion or rumination, so whole-retro archiving is not
+ * the move — the retro stays in the active pool minus its debt.
+ */
+export function pruneMeditateDebt(cwd: string): PruneResult {
+  const findings = meditateRetros(cwd);
+  if (findings.length === 0) return { outcomes: [], clean: true };
+  const byFile = new Map<string, MeditateFinding[]>();
+  for (const f of findings) {
+    const list = byFile.get(f.file);
+    if (list === undefined) byFile.set(f.file, [f]);
+    else list.push(f);
+  }
+  const outcomes: PruneOutcome[] = [];
+  for (const [file, fileFindings] of byFile) {
+    const target = path.join(retrosDir(cwd), file);
+    const lines = fs.readFileSync(target, "utf8").split("\n");
+    const flagged = new Map<number, MeditateFinding>();
+    for (const f of fileFindings) flagged.set(f.line, f);
+    const routed: string[] = [];
+    const kept: string[] = [];
+    let inPrinciples = false;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i] ?? "";
+      if (/^##\s/.test(line)) {
+        inPrinciples = /^##\s+principles\b/i.test(line);
+        kept.push(line);
+        continue;
+      }
+      const f = inPrinciples ? flagged.get(i) : undefined;
+      if (f === undefined) {
+        kept.push(line);
+        continue;
+      }
+      outcomes.push({
+        file,
+        issue: f.issue,
+        principle: f.principle,
+        ...(f.detail !== undefined ? { detail: f.detail } : {}),
+        routed: f.issue === "structural",
+      });
+      if (f.issue === "structural") routed.push(line.trim());
+      // else: deleted — the debt line is not kept.
+    }
+    if (routed.length > 0) insertUnderHeading(kept, /^##\s+environment fixes\b/i, routed);
+    fs.writeFileSync(target, kept.join("\n"), "utf8");
+  }
+  return { outcomes, clean: false };
 }
 
 // ── promoted principles reach coding sessions (learning loop, other side) ──
