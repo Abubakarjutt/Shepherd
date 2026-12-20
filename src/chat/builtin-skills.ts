@@ -24,7 +24,15 @@ export const BUILTIN_SKILLS: ReadonlyArray<BuiltinSkill> = [
 4. Check risk: side effects, missing tests, security or performance concerns.
 5. Report findings grouped by severity (blocker / should-fix / nit), citing file:line.
 
-Do not change code during a review unless asked — report, then wait for direction.`,
+Do not change code during a review unless asked — report, then wait for direction.
+
+## Common rationalizations
+
+| The lie | The rule that overrides it |
+| --- | --- |
+| "The diff is small — a skim is enough." | Do not skim — Read the full diff; step 1 has no size exemption. |
+| "I know this code — I wrote half of it." | Review the diff as written, not as intended — Report findings with file:line. |
+| "The tests are green, so correctness is settled." | Green tests do not settle correctness — Check logic errors, edge cases, and risk (step 2). |`,
   },
   {
     name: "test",
@@ -36,7 +44,15 @@ Do not change code during a review unless asked — report, then wait for direct
 3. Write tests that would fail on a bug and pass on correct code. Cover happy path, edge cases, and failures.
 4. Run the tests and confirm they pass. Never weaken, skip, or rewrite tests to make them green.
 
-Report what you tested and the actual test result.`,
+Report what you tested and the actual test result.
+
+## Common rationalizations
+
+| The lie | The rule that overrides it |
+| --- | --- |
+| "It's a one-liner — no test needed." | Do not skip — a one-liner is exactly what breaks; write the test that would fail on broken code. |
+| "Tests can be backfilled later." | Do not defer — step 3 writes the tests now; backfilled tests are no tests. |
+| "The existing suite already covers it." | Match the repo's conventions but add the missing case — run the new tests and report the actual result. |`,
   },
   {
     name: "refactor",
@@ -47,7 +63,15 @@ Report what you tested and the actual test result.`,
 2. Make the smallest change that improves structure. Preserve behavior exactly.
 3. Run tests/typecheck after each change to confirm nothing broke.
 
-If a refactor would change behavior, stop and ask — that is a feature change, not a refactor.`,
+If a refactor would change behavior, stop and ask — that is a feature change, not a refactor.
+
+## Common rationalizations
+
+| The lie | The rule that overrides it |
+| --- | --- |
+| "Behavior is obviously preserved." | Do not assume — run tests/typecheck after every change; "obvious" is not evidence. |
+| "I'll refactor now and fix the tests later." | Do not split — a behavior-changing refactor is a feature change; stop and ask. |
+| "The tests don't cover this path anyway." | Coverage is not a license — don't change behavior; verify with the existing suite after each edit. |`,
   },
   {
     name: "debug",
@@ -59,7 +83,15 @@ If a refactor would change behavior, stop and ask — that is a feature change, 
 3. Fix the root cause — do not patch symptoms or special-case the error.
 4. Verify: re-run the failing case and the surrounding tests. Confirm the fix and no regressions.
 
-Explain the root cause and what you changed. Never claim fixed without observing the fix.`,
+Explain the root cause and what you changed. Never claim fixed without observing the fix.
+
+## Common rationalizations
+
+| The lie | The rule that overrides it |
+| --- | --- |
+| "The root cause is obvious — patch directly." | Do not patch — state the hypothesis and confirm it before changing anything (step 2). |
+| "I can't reproduce it, so it's probably fixed." | Do not claim fixed — reproduce the failing case first; an unreproduced bug is an unfixed bug. |
+| "One-line fix, skip the verification run." | Do not skip — re-run the failing case and the surrounding tests; observe the fix, not the intent. |`,
   },
   {
     name: "document",
@@ -71,7 +103,15 @@ Explain the root cause and what you changed. Never claim fixed without observing
 3. Match the repo's existing documentation style and language.
 4. Verify the code still compiles/typechecks after your changes.
 
-Keep documentation accurate and concise. Remove stale comments you encounter. Never document behavior you have not verified in the code.`,
+Keep documentation accurate and concise. Remove stale comments you encounter. Never document behavior you have not verified in the code.
+
+## Common rationalizations
+
+| The lie | The rule that overrides it |
+| --- | --- |
+| "The code is self-documenting." | Do not assume — add comments explaining why and the edge cases (step 2). |
+| "I'll document the assumed behavior." | Never document unverified behavior — read the code first and describe what it does. |
+| "Docs can be updated in a follow-up." | Do not defer — verify the code still typechecks after your changes (step 4). |`,
   },
   {
     name: "plan",
@@ -83,7 +123,15 @@ Keep documentation accurate and concise. Remove stale comments you encounter. Ne
 3. Note risks, dependencies, and what could break.
 4. Present the plan and wait for approval before implementing.
 
-The plan is complete when every step has a verifiable check and the user has approved it. Do not start editing until the plan is approved. Prefer the smallest change that solves the problem.`,
+The plan is complete when every step has a verifiable check and the user has approved it. Do not start editing until the plan is approved. Prefer the smallest change that solves the problem.
+
+## Common rationalizations
+
+| The lie | The rule that overrides it |
+| --- | --- |
+| "The task is simple enough to skip planning." | Do not skip — every step needs a verifiable check (step 2); simple tasks break too. |
+| "I'll plan as I go." | Do not improvise — the plan comes first; editing starts only after the user approves. |
+| "The user can approve after the fact." | Do not edit first — approval precedes implementation; an unapproved plan is a wish. |`,
   },
   {
     name: "verify-app",
@@ -93,23 +141,34 @@ The plan is complete when every step has a verifiable check and the user has app
 ## Process
 
 1. Interview the repo: read package.json / Makefile / docker-compose / README / CI config to find how the app launches, what it exposes (CLI, server, tests), and what proves it works.
-2. Generate a verification skill file at .shepherd/skills/verify-<app>.md with exactly four sections:
+2. Generate a verification skill file at .shepherd/skills/verify-<app>.md with exactly five sections:
    - Launch: the exact command(s) that start the app or test suite.
-   - Drive: the exact command(s) that exercise the changed behavior (a real request, a real run — not a mock of itself).
-   - Evidence: what observable output proves success (exit code, specific line, artifact) and what proves failure.
-   - Cleanup: how to stop what you started (process ids, containers, ports) — never leave the workspace dirty.
-3. Execute the skill ONCE, end-to-end: launch → drive → capture evidence → cleanup. Report the actual observed output.
-4. If any step fails, STOP and report the failure with the observed output — do not paper over it with a passing unit test alone.
+   - Doctor: is this instance worth driving? Health checks before driving — dependencies resolved, ports free, credentials present. A broken instance produces evidence about the harness, not the app.
+   - Drive: the exact command(s) that exercise the changed behavior (a real request, a real run — not a mock of itself). Prefer stable handles (exit codes, named ports, ARIA labels, data attributes) over fragile coordinates or timing.
+   - Evidence: what observable output proves success (exit code, specific line, artifact) and what proves failure. Verify side effects, not just pixels — a rendered screen proves nothing about what the run wrote.
+   - Cleanup: how to stop what you started (process ids, containers, ports). Never kill by process name; kill only what you started. Never leave the workspace dirty.
+3. Map the entry points: write a feature map at .shepherd/feature-map-<app>.md with exactly four H2 sections — Sub-features, How to get to it (user POV), Driving it with shepherd, Gotchas (the concrete traps). Do not report a skipped entry point as verified through a different path.
+4. Execute the skill ONCE, end-to-end: launch → doctor → drive → capture evidence → cleanup. Report the actual observed output.
+5. If any step fails, STOP and report the failure with the observed output — do not paper over it with a passing unit test alone.
+
+## Common rationalizations
+
+| The lie | The rule that overrides it |
+| --- | --- |
+| "The tests pass, so the app works." | Do not settle for green — drive the REAL app end-to-end (step 4). |
+| "I clicked through it myself — that counts as driving." | Do not click through it — capture the output of your drive run verbatim; clicking leaves no evidence. |
+| "It compiles, so it runs." | Do not claim on compile — launch and doctor checks come before any claim about the app. |
 
 ## Red flags
 
 - "The tests pass, so the app works" — a green unit test is not a running software.
 - A verification skill with no evidence section: a dimension with no observable command is an aspiration, not a constraint.
 - Cleaning up by killing processes you did not start.
+- Reporting a skipped entry point as verified through a different path.
 
 ## Verification
 
-The run is complete only when you have observed: the launch command's output, the drive command's output, and the evidence check — all captured verbatim.`,
+The run is complete only when you have observed: the launch command's output, the doctor check, the drive command's output, and the evidence check — all captured verbatim. The feature map covers every entry point you drove.`,
   },
   {
     name: "author-a-skill",
@@ -132,6 +191,14 @@ The run is complete only when you have observed: the launch command's output, th
 - Before editing a skill, read the newest retrospectives in \`.shepherd/retros/\` — a skill edit is built from an observed session failure, not a guess. \`shepherd retro\` writes them.
 - Write model-neutrally: no workaround tuned to one model's failures — skills validated against one model make stronger models worse. Write the procedure, not the workaround.
 - One skill, one job. A skill that does three things is three skills.
+
+## Common rationalizations
+
+| The lie | The rule that overrides it |
+| --- | --- |
+| "The skill is obvious enough without a lint." | Do not ship unlinted — the lint command must report zero errors before commit. |
+| "Prose explains the rule well enough." | Do not argue — state the rule first; prose about a rule is an essay, not a constraint. |
+| "I'll pressure-case the rationalization later." | Do not defer — build from the failure you actually observed; a generic case tests nothing. |
 
 ## Red flags → STOP
 
