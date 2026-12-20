@@ -50,8 +50,9 @@ export interface AblationReport {
  * is never an ablation candidate (safe). */
 const PROHIBITIONS = "Never|Always|MUST|STOP|Do not|Don't";
 
-/** A line carries a directive: code, a list/step marker, an imperative verb, or a prohibition. */
-const ACTIONABLE_LINE = new RegExp(
+/** A line carries a directive: code, a list/step marker, an imperative verb, or a prohibition.
+ * Exported: retro's meditate reuses it to check that a promoted principle is actionable. */
+export const ACTIONABLE_LINE = new RegExp(
   "`|^\\s*[-*+]\\s+\\S|^\\s*\\d+[.)]\\s|" +
     PROHIBITIONS +
     "|Run\\b|Check\\b|Verify\\b|Fix\\b|Write\\b|Use\\b|Prefer\\b|Avoid\\b|Capture\\b|Record\\b|Stop\\b|Ask\\b|Report\\b|exit code",

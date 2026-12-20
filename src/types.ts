@@ -305,6 +305,13 @@ export interface ShepherdConfig {
   enforcement?: EnforcementMode;
   permissions: PermissionRule[];
   fixLoop: FixLoopConfig;
+  /**
+   * Back-pressure sizing (thesis implication 10): "The constraint on a factory
+   * is not how many agents can run, it is how many decisions can be pending
+   * your judgment at once." perTurn caps sub-agent fan-out per user turn
+   * (default 3 when unset).
+   */
+  fanOut?: { perTurn?: number };
   approvers: string[]; // override approvers (PRGate pattern)
   providers: Record<string, ProviderEntryConfig>; // BYOK / OpenAI-compatible servers
   defaultProvider?: string;

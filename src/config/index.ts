@@ -39,6 +39,7 @@ const TOP_LEVEL_KEYS = new Set([
   "enforcement",
   "permissions",
   "fixLoop",
+  "fanOut",
   "approvers",
   "providers",
   "defaultProvider",
@@ -54,6 +55,7 @@ const HOOKS_KEYS = new Set(["preGate", "postGate", "preToolUse", "postToolUse"])
 const HOOK_ENTRY_KEYS = new Set(["command", "timeoutMs"]);
 const SANDBOX_KEYS = new Set(["mode", "image", "network", "timeoutMs"]);
 const FIXLOOP_KEYS = new Set(["enabled", "maxIterations", "loopWindow", "loopMaxRepeats", "tokenBudget", "wallClockTimeoutMs"]);
+const FANOUT_KEYS = new Set(["perTurn"]);
 const PERMISSION_KEYS = new Set(["action", "resource", "effect"]);
 const PROVIDER_KEYS = new Set(["apiKeyEnv", "baseUrl", "kind", "model", "contextWindow"]);
 const MCP_SERVER_KEYS = new Set(["command", "args", "env", "timeoutMs", "enabled"]);
@@ -382,6 +384,21 @@ export function validateConfig(raw: Record<string, unknown>, path = "<config>"):
     config.fixLoop = fl;
   }
 
+  // fanOut (back-pressure sizing — thesis implication 10: the constraint is
+  // not how many agents can run, it is how many decisions can be pending your
+  // judgment at once). Unset → the task tool's MAX_FANOUT_PER_TURN default.
+  if (raw.fanOut !== undefined) {
+    const rec = asMapping(raw.fanOut, `${path}:fanOut`);
+    assertKeys(rec, FANOUT_KEYS, `${path}:fanOut`);
+    const perTurn = optNumber(rec, "perTurn", `${path}:fanOut`);
+    if (perTurn !== undefined) {
+      if (!Number.isInteger(perTurn)) {
+        throw new ConfigError(`${path}:fanOut.perTurn must be an integer (got ${perTurn})`);
+      }
+      config.fanOut = { perTurn };
+    }
+  }
+
   // approvers
   if (raw.approvers !== undefined) {
     config.approvers = reqStringArray(raw, "approvers", path);
@@ -532,6 +549,10 @@ gates:
 fixLoop:               # bounded auto-fix loop on fail verdicts (M2)
   enabled: true
   maxIterations: 3
+
+# fanOut:              # back-pressure sizing: cap sub-agent fan-out per turn.
+#   perTurn: 3          # The constraint is not how many agents can run, but how
+                       # many decisions can be pending your judgment at once.
 
 # Provider for the fix loop + AI review. Without a provider entry, fail
 # verdicts stay fail (no auto-fix attempted, review routes to a human).

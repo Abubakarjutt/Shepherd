@@ -101,6 +101,22 @@ test("fixLoop overrides merge with defaults", async () => {
   expect(c.fixLoop.loopWindow).toBe(10); // default preserved
 });
 
+test("fanOut perTurn validated; unset means the task tool default", () => {
+  // Back-pressure sizing (thesis implication 10): unset → MAX_FANOUT_PER_TURN fallback.
+  expect(validateConfig({}).fanOut).toBeUndefined();
+  expect(validateConfig({ fanOut: { perTurn: 2 } }).fanOut?.perTurn).toBe(2);
+  expect(() => validateConfig({ fanOut: { perTurn: 2.5 } })).toThrow(ConfigError); // integer only
+  expect(() => validateConfig({ fanOut: { perTurn: 0 } })).toThrow(ConfigError); // positive only
+  expect(() => validateConfig({ fanOut: { extra: 1 } })).toThrow(ConfigError); // unknown key
+  expect(() => validateConfig({ fanOut: "3" })).toThrow(ConfigError); // mapping only
+});
+
+test("fanOut loads from a workspace config file", async () => {
+  const p = await writeConfig("fanout.yaml", "fanOut:\n  perTurn: 4\n");
+  const c = loadConfig(p);
+  expect(c.fanOut?.perTurn).toBe(4);
+});
+
 test("coverage + aiReview shapes validated", async () => {
   const p = await writeConfig(
     "m3.yaml",

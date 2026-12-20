@@ -38,7 +38,7 @@ import { appendReason, assembleVerdict, EXIT_CODES, EXIT_CONFIG_ERROR } from "./
 import { runHooks } from "./hooks/engine";
 import { CodeIndex } from "./index/store";
 import { routeFixVerdict, runFixLoop } from "./loop/fixLoop";
-import { runRetro } from "./loop/retro";
+import { runRetro, meditateRetros } from "./loop/retro";
 import { loadPermissionRules } from "./permissions/store";
 import { ProviderResolutionError, resolveProvider, resolveProviderEntry } from "./providers";
 import type { Provider, ResolvedProvider } from "./providers";
@@ -85,6 +85,8 @@ interface CliOptions {
   resume?: string;
   /** retro: --session <id> — which session to retro (default: newest). */
   session?: string;
+  /** retro: --meditate — deterministic audit/prune of recorded retros (no model call). */
+  meditate?: boolean;
   /** ablate: --apply — delete candidate sections in place. */
   apply?: boolean;
   /** eval: --cases <dir> — case directory (default: the package's evals/pressure-cases). */
@@ -129,13 +131,18 @@ Usage:
                              trigger-style descriptions, STOP conditions, model
                              neutrality, prose density. Exit 1 when any skill has an
                              error-level issue.
-  shepherd retro    [--session <id>]
+  shepherd retro    [--session <id>] [--meditate]
                              write a session retrospective from .shepherd/sessions/
                              into .shepherd/retros/ — the cross-session learning
                              artifact: observed failures, root causes, skill
-                             proposals (each with its evidence), environment fixes.
-                             Fail-closed on structure: incomplete output is not
-                             written.
+                             proposals (each with its evidence), environment fixes,
+                             promoted principles. Prior retros are mined into the
+                             next one (ruminate); fail-closed on structure:
+                             incomplete output is not written. --meditate:
+                             deterministic audit/prune of recorded principles
+                             (evidenced by 2+ sessions, independent, actionable,
+                             not encodable as a lint/script/check) — no model
+                             call; exit 1 on principle debt.
   shepherd ablate   [path] [--apply]
                              prose-ablation audit of agent-facing docs (default:
                              .shepherd/skills): score each ## section by directive
@@ -247,7 +254,7 @@ const VALUE_FLAGS = {
   providers: "providers",
   prereg: "prereg",
 } as const;
-const BOOL_FLAGS = { "no-fix": "noFix", global: "global", latest: "latest", apply: "apply", live: "live" } as const;
+const BOOL_FLAGS = { "no-fix": "noFix", global: "global", latest: "latest", apply: "apply", live: "live", meditate: "meditate" } as const;
 
 function parseArgs(argv: string[]): CliOptions {
   const first = argv[0];
@@ -1179,6 +1186,7 @@ async function cmdChat(opts: CliOptions): Promise<void> {
     extraTools: mcp.extraTools,
     catalog: buildProviderCatalog(config),
     mcpNotes: mcp.notes,
+    ...(config.fanOut?.perTurn !== undefined ? { fanOutCap: config.fanOut.perTurn } : {}),
     ...(toolHooks !== undefined ? { toolHooks } : {}),
   });
   await instance.waitUntilExit();
@@ -1207,6 +1215,7 @@ async function cmdChatPrint(opts: CliOptions): Promise<void> {
     ...(resumeFrom !== undefined ? { resumeFrom } : {}),
     ...(resolved.contextWindow !== undefined ? { contextWindow: resolved.contextWindow } : {}),
     extraTools: mcp.extraTools,
+    ...(config.fanOut?.perTurn !== undefined ? { fanOutCap: config.fanOut.perTurn } : {}),
     ...(toolHooks !== undefined ? { toolHooks } : {}),
   });
   log(`session: ${session.sessionId} (saved under .shepherd/sessions/ — resume with --resume ${session.sessionId})`);
@@ -1261,6 +1270,21 @@ function cmdLintSkills(opts: CliOptions): void {
  */
 async function cmdRetro(opts: CliOptions): Promise<void> {
   const cwd = opts.cwd ?? process.cwd();
+  if (opts.meditate === true) {
+    // Deterministic audit/prune of the retros themselves — no provider, no
+    // model call. Findings are principle debt: prune or encode structurally.
+    const findings = meditateRetros(cwd);
+    if (findings.length === 0) {
+      console.log("meditate: no principle debt — every recorded principle is evidenced, independent, and actionable");
+      return;
+    }
+    for (const f of findings) {
+      console.log(`meditate: ${f.issue} — ${join(cwd, ".shepherd", "retros", f.file)}: "${f.principle}"`);
+      if (f.detail !== undefined) console.log(`  ${f.detail}`);
+    }
+    console.log(`meditate: ${findings.length} finding(s) — a lean, precise brain outperforms a comprehensive but bloated one`);
+    process.exit(1);
+  }
   const { config, resolved } = await loadChatProvider(opts, cwd);
   const result = await runRetro({
     provider: resolved.provider,

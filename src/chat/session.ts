@@ -93,6 +93,11 @@ export interface ChatSessionOptions {
   resumeFrom?: { sessionId: string; messages: Anthropic.Beta.BetaMessageParam[] };
   /** M6: context window in tokens for compaction (default 200_000). */
   contextWindow?: number;
+  /**
+   * Back-pressure sizing (thesis implication 10): max sub-agent fan-out per
+   * user turn (config fanOut.perTurn). Unset → the task tool's built-in cap.
+   */
+  fanOutCap?: number;
   /** M6: extra tool executors (e.g. MCP tools) merged with the workspace tools. */
   extraTools?: ToolExecutor[];
   /**
@@ -259,6 +264,7 @@ export class ChatSession {
         permissions: this.permissions,
         runId: this.runId,
         sessionId: this.sessionId,
+        ...(options.fanOutCap !== undefined ? { fanOutCap: options.fanOutCap } : {}),
         ...(this.onEvent !== undefined ? { onEvent: this.onEvent } : {}),
         ...(this.approval !== undefined ? { approval: this.approval } : {}),
         ...(this.toolHooks !== undefined ? { toolHooks: this.toolHooks } : {}),

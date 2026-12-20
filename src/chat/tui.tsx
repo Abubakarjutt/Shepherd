@@ -85,6 +85,8 @@ export interface ChatLaunchOptions {
   resumeFrom?: { sessionId: string; messages: Anthropic.Beta.BetaMessageParam[] };
   /** M6: context window for compaction (tokens). */
   contextWindow?: number;
+  /** Back-pressure: max sub-agent fan-out per turn (config fanOut.perTurn). */
+  fanOutCap?: number;
   /** M6: MCP server tools merged with the workspace tools. */
   extraTools?: ToolExecutor[];
   /** M6: /model catalog — every configured provider, resolvable or not. */
@@ -1018,6 +1020,7 @@ export function launchChat(options: ChatLaunchOptions): Instance {
       skills,
       ...(resumeFrom !== undefined ? { resumeFrom } : {}),
       ...(options.contextWindow !== undefined ? { contextWindow: options.contextWindow } : {}),
+      ...(options.fanOutCap !== undefined ? { fanOutCap: options.fanOutCap } : {}),
       ...(options.extraTools !== undefined ? { extraTools: options.extraTools } : {}),
       ...(options.toolHooks !== undefined ? { toolHooks: options.toolHooks } : {}),
     });
