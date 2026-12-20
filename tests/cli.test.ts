@@ -81,7 +81,7 @@ test("--no-fix disables the fix loop path entirely", async () => {
 });
 
 test("passing gates exit 0 with a full verdict document", async () => {
-  const { dir, configPath } = makeRepo(`gates:\n  tests:\n    command: "echo ok"\n`);
+  const { dir, configPath } = makeRepo(`gates:\n  tests:\n    command: "echo ok"\n  security:\n    enabled: true\n`);
   const { exitCode, verdict } = await runGate(dir, configPath);
   expect(exitCode).toBe(EXIT_CODES.pass);
   expect(verdict.verdict).toBe("pass");
@@ -90,7 +90,7 @@ test("passing gates exit 0 with a full verdict document", async () => {
 });
 
 test("gate emits the verbatim VERDICT line on stderr — stdout stays jq-pure JSON", async () => {
-  const ok = makeRepo(`gates:\n  tests:\n    command: "echo ok"\n`);
+  const ok = makeRepo(`gates:\n  tests:\n    command: "echo ok"\n  security:\n    enabled: true\n`);
   const pass = await runGate(ok.dir, ok.configPath);
   expect(pass.exitCode).toBe(EXIT_CODES.pass);
   expect(pass.stderr).toContain("VERDICT: pass");
@@ -106,7 +106,7 @@ test("gate emits the verbatim VERDICT line on stderr — stdout stays jq-pure JS
 });
 
 test("--json-out writes the verdict file", async () => {
-  const { dir, configPath } = makeRepo(`gates:\n  tests:\n    command: "echo ok"\n`);
+  const { dir, configPath } = makeRepo(`gates:\n  tests:\n    command: "echo ok"\n  security:\n    enabled: true\n`);
   const out = join(dir, "verdict.json");
   const { exitCode } = await runGate(dir, configPath, ["--json-out", out]);
   expect(exitCode).toBe(EXIT_CODES.pass);
@@ -135,11 +135,42 @@ test("enforce mode with a provider but no API key keeps fail and names the env v
   expect(verdict.reason).toContain("SHEPHERD_TEST_KEY is not set");
 });
 
+// ── A4: gate-set floor ──────────────────────────────────────────────────
+
+test("below-floor config (behavior without security) → pass downgraded to needs-human", async () => {
+  // tests command passes, but no security scan → below the floor.
+  const { dir, configPath } = makeRepo(`gates:\n  tests:\n    command: "echo ok"\n`);
+  const { exitCode, verdict } = await runGate(dir, configPath);
+  expect(exitCode).toBe(EXIT_CODES["needs-human"]);
+  expect(verdict.verdict).toBe("needs-human");
+  expect(verdict.reason).toContain("gate-set floor not met");
+  expect(verdict.reason).toContain("security scan not enabled");
+  // The gates still ran and passed — the floor is a config-shape verdict, not a gate failure.
+  expect(verdict.evidence.some((e) => e.stage === "tests" && e.status === "pass")).toBe(true);
+});
+
+test("security-only config (no behavior verification) → needs-human with the behavior reason", async () => {
+  const { dir, configPath } = makeRepo(`gates:\n  security:\n    enabled: true\n`);
+  const { exitCode, verdict } = await runGate(dir, configPath);
+  expect(exitCode).toBe(EXIT_CODES["needs-human"]);
+  expect(verdict.verdict).toBe("needs-human");
+  expect(verdict.reason).toContain("gate-set floor not met");
+  expect(verdict.reason).toContain("no behavior verification");
+});
+
+test("floor-met config (tests + security) → pass is unaffected", async () => {
+  const { dir, configPath } = makeRepo(`gates:\n  tests:\n    command: "echo ok"\n  security:\n    enabled: true\n`);
+  const { exitCode, verdict } = await runGate(dir, configPath);
+  expect(exitCode).toBe(EXIT_CODES.pass);
+  expect(verdict.verdict).toBe("pass");
+  expect(verdict.reason ?? "").not.toContain("gate-set floor");
+});
+
 // ── M3: coverage gate end-to-end ────────────────────────────────────────
 
 test("coverage above threshold exits 0", async () => {
   const { dir, configPath } = makeRepo(
-    `gates:\n  coverage:\n    enabled: true\n    command: "echo 'Lines: 91.5%'"  \n    minOverall: 80\n`,
+    `gates:\n  coverage:\n    enabled: true\n    command: "echo 'Lines: 91.5%'"  \n    minOverall: 80\n  security:\n    enabled: true\n`,
   );
   const { exitCode, verdict } = await runGate(dir, configPath);
   expect(exitCode).toBe(EXIT_CODES.pass);
@@ -231,7 +262,7 @@ False positives under shared NAT.
 `;
 
 test("SHEPHERD_SPEC naming a missing spec → ingest error → needs-human (exit 2)", async () => {
-  const { dir, configPath } = makeRepo(`gates:\n  tests:\n    command: "echo ok"\n`);
+  const { dir, configPath } = makeRepo(`gates:\n  tests:\n    command: "echo ok"\n  security:\n    enabled: true\n`);
   const env: Record<string, string | undefined> = { ...process.env, SHEPHERD_SPEC: "no-such-spec" };
   const { exitCode, verdict } = await runGate(dir, configPath, [], env);
   expect(exitCode).toBe(EXIT_CODES["needs-human"]);
@@ -242,7 +273,7 @@ test("SHEPHERD_SPEC naming a missing spec → ingest error → needs-human (exit
 });
 
 test("SHEPHERD_SPEC with a valid worktree spec → ingest pass (exit 0)", async () => {
-  const { dir, configPath } = makeRepo(`gates:\n  tests:\n    command: "echo ok"\n`);
+  const { dir, configPath } = makeRepo(`gates:\n  tests:\n    command: "echo ok"\n  security:\n    enabled: true\n`);
   const specDir = join(dir, ".shepherd", "specs");
   mkdirSync(specDir, { recursive: true });
   writeFileSync(join(specDir, "rate-limit.md"), VALID_SPEC);
@@ -269,7 +300,7 @@ interface AuditReport {
   overrideApplied?: OverrideRecord;
 }
 
-const PASS_CONFIG = `gates:\n  tests:\n    command: "echo ok"\n`;
+const PASS_CONFIG = `gates:\n  tests:\n    command: "echo ok"\n  security:\n    enabled: true\n`;
 const FAIL_CONFIG = `gates:\n  tests:\n    command: "exit 7"\n`;
 
 test("gate writes a durable rollout ending with the terminal verdict document", async () => {
@@ -475,7 +506,7 @@ test("fail verdict + recorded override → gate exits 0, override surfaced on th
 
 test("pre-gate hook deny (exit 2) → fail verdict; the pipeline still ran", async () => {
   const { dir, configPath } = makeRepo(
-    `gates:\n  tests:\n    command: "echo ok"\nhooks:\n  preGate:\n    - command: "exit 2"\n`,
+    `gates:\n  tests:\n    command: "echo ok"\n  security:\n    enabled: true\nhooks:\n  preGate:\n    - command: "exit 2"\n`,
   );
   const { exitCode, verdict, stderr } = await runGate(dir, configPath);
   expect(exitCode).toBe(EXIT_CODES.fail);
@@ -491,7 +522,7 @@ test("pre-gate hook deny (exit 2) → fail verdict; the pipeline still ran", asy
 
 test("pre-gate hook halt (exit 49) → needs-human; the pipeline is skipped entirely", async () => {
   const { dir, configPath } = makeRepo(
-    `gates:\n  tests:\n    command: "echo ok"\nhooks:\n  preGate:\n    - command: "exit 49"\n`,
+    `gates:\n  tests:\n    command: "echo ok"\n  security:\n    enabled: true\nhooks:\n  preGate:\n    - command: "exit 49"\n`,
   );
   const { exitCode, verdict, stderr } = await runGate(dir, configPath);
   expect(exitCode).toBe(EXIT_CODES["needs-human"]);
@@ -506,7 +537,7 @@ test("pre-gate hook halt (exit 49) → needs-human; the pipeline is skipped enti
 
 test("pre-gate hook error (exit 1) → needs-human; the gates still ran", async () => {
   const { dir, configPath } = makeRepo(
-    `gates:\n  tests:\n    command: "echo ok"\nhooks:\n  preGate:\n    - command: "exit 1"\n`,
+    `gates:\n  tests:\n    command: "echo ok"\n  security:\n    enabled: true\nhooks:\n  preGate:\n    - command: "exit 1"\n`,
   );
   const { exitCode, verdict } = await runGate(dir, configPath);
   expect(exitCode).toBe(EXIT_CODES["needs-human"]);
@@ -519,7 +550,7 @@ test("pre-gate hook error (exit 1) → needs-human; the gates still ran", async 
 
 test("post-gate hook cannot change the verdict — annotation only, recorded in the rollout", async () => {
   const { dir, configPath } = makeRepo(
-    `gates:\n  tests:\n    command: "echo ok"\nhooks:\n  postGate:\n    - command: "exit 2"\n`,
+    `gates:\n  tests:\n    command: "echo ok"\n  security:\n    enabled: true\nhooks:\n  postGate:\n    - command: "exit 2"\n`,
   );
   const { exitCode, verdict, stderr } = await runGate(dir, configPath);
   expect(exitCode).toBe(EXIT_CODES.pass);

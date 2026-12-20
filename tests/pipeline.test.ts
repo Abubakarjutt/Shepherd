@@ -10,7 +10,7 @@ import { test, expect, afterAll } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { countConfiguredGates, runConfiguredGates } from "../src/gates/pipeline";
+import { checkGateFloor, countConfiguredGates, runConfiguredGates } from "../src/gates/pipeline";
 import { defaultConfig } from "../src/config";
 import type { Evidence, ShepherdConfig } from "../src/types";
 
@@ -203,6 +203,65 @@ test("countConfiguredGates counts an enabled runtime gate", () => {
   });
   expect(countConfiguredGates(config)).toBe(1);
   expect(countConfiguredGates(configWith({ runtime: { enabled: false } }))).toBe(0);
+});
+
+// ── A4: gate-set floor ──────────────────────────────────────────────────
+
+test("checkGateFloor: security + a behavior verification meets the floor", () => {
+  // tests command + security.
+  expect(checkGateFloor(configWith({ tests: { command: "x" }, security: { enabled: true } }))).toEqual({ ok: true });
+  // runtime enabled + security (behavior via the runtime gate).
+  expect(checkGateFloor(configWith({ security: { enabled: true }, runtime: { enabled: true } }))).toEqual({ ok: true });
+  // both behavior channels + security.
+  expect(
+    checkGateFloor(configWith({ tests: { command: "x" }, runtime: { enabled: true }, security: { enabled: true } })),
+  ).toEqual({ ok: true });
+});
+
+test("checkGateFloor: the coverage gate counts as behavior verification", () => {
+  // coverage runs the suite with instrumentation → it verifies behavior.
+  expect(
+    checkGateFloor(
+      configWith({ coverage: { enabled: true, command: "bun test --coverage" }, security: { enabled: true } }),
+    ),
+  ).toEqual({ ok: true });
+  // coverage without a security scan is still below the floor (no secrets check).
+  const r = checkGateFloor(configWith({ coverage: { enabled: true, command: "bun test --coverage" } }));
+  expect(r.ok).toBe(false);
+  if (r.ok) throw new Error("expected floor failure");
+  expect(r.reason).toContain("security scan not enabled");
+});
+
+test("checkGateFloor: behavior verification without security is below the floor", () => {
+  const r = checkGateFloor(configWith({ tests: { command: "x" } }));
+  expect(r.ok).toBe(false);
+  if (r.ok) throw new Error("expected floor failure");
+  expect(r.reason).toContain("security scan not enabled");
+});
+
+test("checkGateFloor: security without any behavior verification is below the floor", () => {
+  const r = checkGateFloor(configWith({ security: { enabled: true } }));
+  expect(r.ok).toBe(false);
+  if (r.ok) throw new Error("expected floor failure");
+  expect(r.reason).toContain("no behavior verification");
+});
+
+test("checkGateFloor: lint-only / empty config is below the floor (neither secrets nor behavior)", () => {
+  const lintOnly = checkGateFloor(configWith({ lint: { command: "x" }, typecheck: { command: "y" } }));
+  expect(lintOnly.ok).toBe(false);
+  if (lintOnly.ok) throw new Error("expected floor failure");
+  expect(lintOnly.reason).toContain("no security scan and no behavior verification");
+  const empty = checkGateFloor(configWith({}));
+  expect(empty.ok).toBe(false);
+  if (empty.ok) throw new Error("expected floor failure");
+  expect(empty.reason).toContain("no security scan and no behavior verification");
+});
+
+test("checkGateFloor: security explicitly disabled is below the floor even with tests", () => {
+  const r = checkGateFloor(configWith({ tests: { command: "x" }, security: { enabled: false } }));
+  expect(r.ok).toBe(false);
+  if (r.ok) throw new Error("expected floor failure");
+  expect(r.reason).toContain("security scan not enabled");
 });
 
 // ── A3: task-adaptive gate selection ────────────────────────────────────

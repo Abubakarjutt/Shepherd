@@ -49,7 +49,7 @@ import {
 } from "./evals/ablation";
 import { CONFIG_TEMPLATE, ConfigError, DEFAULT_CONFIG_PATH, GLOBAL_CONFIG_TEMPLATE, globalConfigPath, loadConfig } from "./config";
 import { detectBaseRef } from "./gates/diff";
-import { countConfiguredGates, runConfiguredGates } from "./gates/pipeline";
+import { checkGateFloor, countConfiguredGates, runConfiguredGates } from "./gates/pipeline";
 import type { PipelineResult } from "./gates/pipeline";
 import { appendReason, assembleVerdict, EXIT_CODES, EXIT_CONFIG_ERROR } from "./gates/verdict";
 import { runHooks } from "./hooks/engine";
@@ -580,6 +580,20 @@ async function cmdGate(opts: CliOptions): Promise<void> {
         record,
         log,
       });
+    }
+  }
+
+  // A4: gate-set floor — a config below the floor (no security scan, or no
+  // behavior verification) cannot earn a machine pass. Only a pass verdict is
+  // downgraded: fail/needs-human already block. A recorded override bypasses
+  // the floor — the override IS the human routing (design §9). The fix loop's
+  // verdict is covered too: this runs after attemptFix returns.
+  if (verdict.verdict === "pass" && verdict.override === undefined) {
+    const floor = checkGateFloor(config);
+    if (!floor.ok) {
+      verdict.verdict = "needs-human";
+      verdict.reason = appendReason(verdict.reason, floor.reason);
+      log(`⚠ ${verdict.reason}`);
     }
   }
 

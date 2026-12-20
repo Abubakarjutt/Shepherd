@@ -58,6 +58,55 @@ export function countConfiguredGates(config: ShepherdConfig): number {
   );
 }
 
+/** Result of the gate-set floor check (A4) — a discriminated union so the
+ *  reason is guaranteed present exactly when the config is below the floor. */
+export type GateFloorResult = { ok: true } | { ok: false; reason: string };
+
+/**
+ * A4: gate-set floor — a config must enable the security scan AND configure at
+ * least one behavior verification (a tests command, the coverage gate, or the
+ * runtime gate) to earn
+ * a machine "pass". A lint-only or security-only config cannot honestly claim
+ * "verified": syntax checks catch neither regressions nor leaked secrets, and a
+ * run whose gate set cannot catch regressions must not exit 0.
+ *
+ * Enforced by cmdGate on the FINAL verdict: a machine pass below the floor is
+ * downgraded to needs-human (fail/needs-human verdicts already block, so the
+ * floor only ever downgrades a pass). A recorded override bypasses the floor —
+ * the override IS the human routing (design §9). The fix loop's verdict is
+ * covered too: cmdGate re-checks the floor after attemptFix returns.
+ */
+export function checkGateFloor(config: ShepherdConfig): GateFloorResult {
+  const g = config.gates;
+  const hasSecurity = g.security?.enabled === true;
+  // Behavior verification = something that actually runs the code/tests:
+  // a tests command, the coverage gate (runs the suite with instrumentation),
+  // or the runtime gate (launches the app). Lint/typecheck/build alone do not
+  // count — they catch neither regressions nor runtime behavior.
+  const hasBehavior =
+    Boolean(g.tests?.command) || g.runtime?.enabled === true || g.coverage?.enabled === true;
+  if (hasSecurity && hasBehavior) return { ok: true };
+  if (!hasSecurity && !hasBehavior) {
+    return {
+      ok: false,
+      reason:
+        "gate-set floor not met — no security scan and no behavior verification (configure gates.tests, gates.runtime, or gates.coverage); refusing to pass a config that verifies neither secrets nor behavior",
+    };
+  }
+  if (!hasSecurity) {
+    return {
+      ok: false,
+      reason:
+        "gate-set floor not met — security scan not enabled (gates.security); refusing to pass a config that cannot catch leaked secrets",
+    };
+  }
+  return {
+    ok: false,
+    reason:
+      "gate-set floor not met — no behavior verification (configure gates.tests, gates.runtime, or gates.coverage); refusing to pass a config that only lints/types/builds",
+  };
+}
+
 /** Skip evidence for a stage adaptively skipped by selection (docs-only change). */
 function adaptiveSkipEvidence(stage: GateStageId): Evidence {
   return {
