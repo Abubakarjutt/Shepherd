@@ -561,6 +561,10 @@ async function cmdGate(opts: CliOptions): Promise<void> {
 
   const symbol = verdict.verdict === "pass" ? "✔" : verdict.verdict === "fail" ? "✘" : "⚠";
   log(`${symbol} verdict: ${verdict.verdict}${verdict.reason ? ` — ${verdict.reason}` : ""}`);
+  // Verbatim verdict line (§5.9 factory pattern): the canonical, machine-readable
+  // verdict on stderr — stdout stays jq-pure JSON. Consumers grep this line and
+  // it quotes the verdict value verbatim, never a paraphrase.
+  log(`VERDICT: ${verdict.verdict}`);
   process.exit(EXIT_CODES[verdict.verdict]);
 }
 

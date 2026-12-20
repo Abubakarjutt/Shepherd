@@ -72,14 +72,15 @@ export const TASK_SYSTEM_PROMPT = [
  * Verify stance (P9 — the writer never grades its own work): a fresh-context
  * judge that grades artifacts, not narratives. It is told to ignore any
  * account of what was done, to observe proof directly, and to fail closed —
- * the verdict line is the fail-closed seam the parent (and the user) read.
+ * the harness parses the verdict line and ENFORCES it, so the parent receives
+ * the enforced verdict, not the verifier's narrative.
  */
 export const VERIFY_SYSTEM_PROMPT = [
   "You are Shepherd's verification agent — a fresh-context judge delegated to verify completed work.",
   "You have NOT seen the work that was done, and you must not imagine it: ignore any narrative of what was attempted or claimed — it is not evidence. Judge only what you can observe yourself.",
   "Observe the artifacts directly: read the changed files, run the tests/typecheck/build commands, and capture the actual output. A test that passes is evidence; a claim that it passes is not.",
   "When you can, prove the test: check that a claimed fix is actually covered — the assertion would fail without the fix. If you cannot establish that, say so plainly in the report.",
-  "End your report with a verdict line, exactly one of: VERDICT: PASS or VERDICT: FAIL — followed by the observed evidence (commands run, key output lines). FAIL when proof is missing, partial, or uncertain; when unsure, FAIL.",
+  "End your report with a verdict line, exactly one of: VERDICT: PASS or VERDICT: FAIL — followed by the observed evidence (commands run, key output lines). The harness parses that line and enforces it: exactly one VERDICT line is required, and a missing, ambiguous, or malformed verdict counts as FAIL. FAIL when proof is missing, partial, or uncertain; when unsure, FAIL.",
   "You have the workspace tools confined to the workspace. You cannot delegate further. Keep the report dense and factual.",
 ].join("\n");
 
@@ -140,6 +141,25 @@ function extractReport(messages: Anthropic.Beta.BetaMessageParam[]): string {
   return parts.join("\n\n").trim();
 }
 
+/** The verifier's verdict as the harness enforces it — never taken on narrative trust. */
+export type VerifyVerdict = "PASS" | "FAIL";
+
+/**
+ * Fail-closed verdict parsing (P9): the report must carry exactly one line
+ * containing a "VERDICT:" token — anywhere in the line, so a contradictory
+ * verdict buried in prose still counts as ambiguity — and that line must lead
+ * with PASS; inline evidence after the token is fine ("VERDICT: PASS — ran bun
+ * test"). Missing, ambiguous (more than one verdict line), malformed, or FAIL
+ * all parse as FAIL: the harness states the verdict the parent receives, so
+ * the parent never has to trust the verifier's prose.
+ */
+export function parseVerifyVerdict(report: string): VerifyVerdict {
+  const verdictLines = report.split("\n").filter((line) => /VERDICT:/i.test(line));
+  const line = verdictLines.length === 1 ? verdictLines[0] : undefined;
+  if (line === undefined) return "FAIL";
+  return /^VERDICT:\s*PASS\b/i.test(line.trim()) ? "PASS" : "FAIL";
+}
+
 export function createTaskTool(options: TaskToolOptions): TaskToolHandle {
   const cap = options.fanOutCap ?? MAX_FANOUT_PER_TURN;
   /** Delegations used THIS turn — reset by beginTurn() at each send(). */
@@ -149,7 +169,7 @@ export function createTaskTool(options: TaskToolOptions): TaskToolHandle {
     definition: {
       name: "task",
       description:
-        "Delegate a well-scoped, self-contained task to a subagent. The subagent works in the same workspace under the same permission policy, with its own bounded budget and its own conversation — it has NOT seen this conversation, so the prompt must carry everything it needs. Only its final report returns here; its intermediate work stays out of your context. Use it for research or bulk edits; for quick single-step work, do it yourself. mode:\"verify\" delegates an INDEPENDENT verification of completed work: the verifier sees only the artifacts (it ignores any narrative of what was done) and returns a fail-closed VERDICT: PASS/FAIL line — use it so the writer never grades its own work. Fan-out is capped per turn (back-pressure): past the cap the tool refuses and you must do the work yourself or surface it to the user.",
+        "Delegate a well-scoped, self-contained task to a subagent. The subagent works in the same workspace under the same permission policy, with its own bounded budget and its own conversation — it has NOT seen this conversation, so the prompt must carry everything it needs. Only its final report returns here; its intermediate work stays out of your context. Use it for research or bulk edits; for quick single-step work, do it yourself. mode:\"verify\" delegates an INDEPENDENT verification of completed work: the verifier sees only the artifacts (it ignores any narrative of what was done) and ends with VERDICT: PASS or VERDICT: FAIL — the harness parses that line and enforces it fail-closed (missing, ambiguous, or malformed verdict = FAIL, returned as an error you must not wave through) — use it so the writer never grades its own work. Fan-out is capped per turn (back-pressure): past the cap the tool refuses and you must do the work yourself or surface it to the user.",
       strict: true,
       input_schema: {
         type: "object",
@@ -160,7 +180,7 @@ export function createTaskTool(options: TaskToolOptions): TaskToolHandle {
             type: "string",
             enum: ["work", "verify"],
             description:
-              "work (default): complete the task and report. verify: judge completed work from artifacts only — the verifier ignores any narrative of what was done, observes proof directly, and ends with VERDICT: PASS or VERDICT: FAIL (fail closed when proof is missing).",
+              "work (default): complete the task and report. verify: judge completed work from artifacts only — the verifier ignores any narrative of what was done, observes proof directly, and ends with VERDICT: PASS or VERDICT: FAIL. The harness enforces that line fail-closed: a missing, ambiguous, or malformed verdict counts as FAIL.",
           },
         },
         required: ["description", "prompt"],
@@ -213,6 +233,21 @@ export function createTaskTool(options: TaskToolOptions): TaskToolHandle {
       }
       const modeTag = mode === "verify" ? " · verify" : "";
       const header = `[subagent status: ${result.status}${modeTag}${result.reason !== undefined ? ` — ${result.reason}` : ""} · ${result.steps} steps · ${result.toolCalls} tool calls]`;
+      if (mode === "verify") {
+        // Fail-closed verdict enforcement (P9): the harness — not the verifier's
+        // narrative — states the verdict the parent receives. FAIL (reported, or
+        // missing/ambiguous/malformed) and any non-completed turn come back as a
+        // tool error the parent cannot wave through.
+        const verdict: VerifyVerdict = result.status === "completed" ? parseVerifyVerdict(report) : "FAIL";
+        const note =
+          result.status !== "completed"
+            ? `[Harness: verifier verdict FAIL — the verification turn did not complete (${result.status}${result.reason !== undefined ? ` — ${result.reason}` : ""}); nothing is verified.]`
+            : verdict === "PASS"
+              ? "[Harness: verifier verdict PASS — parsed from the verifier's single VERDICT line; rely on this enforced verdict, not the narrative.]"
+              : "[Harness: verifier verdict FAIL — the verifier reported FAIL, or its verdict line is missing, ambiguous, or malformed (fail-closed). Treat the work as NOT verified.]";
+        const content = `${header}\n${note}\n${report}`;
+        return verdict === "PASS" ? { content } : { content, isError: true };
+      }
       const content = `${header}\n${report}`;
       return result.status === "completed" ? { content } : { content, isError: true };
     },

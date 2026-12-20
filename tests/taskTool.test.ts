@@ -6,9 +6,10 @@
  * (own system prompt, prompt-only history), non-completed statuses coming
  * back as is_error results, the report truncation cap, the subagent guard
  * budget, execute-level input guards, provider hot-swap through the getter,
- * and the integration path through runAgentTurn: delegation end-to-end,
- * permission rules matching task by description, the ask → approval seam,
- * and bypass-mode auto-approval.
+ * the back-pressure fan-out cap, verify-mode verdict ENFORCEMENT (fail-closed
+ * parseVerifyVerdict + harness-stated verdict lines), and the integration
+ * path through runAgentTurn: delegation end-to-end, permission rules matching
+ * task by description, the ask → approval seam, and bypass-mode auto-approval.
  */
 
 import { test, expect, afterAll } from "bun:test";
@@ -18,6 +19,7 @@ import { join } from "node:path";
 import type Anthropic from "@anthropic-ai/sdk";
 import {
   createTaskTool,
+  parseVerifyVerdict,
   TASK_SYSTEM_PROMPT,
   VERIFY_SYSTEM_PROMPT,
   MAX_TASK_RESULT_CHARS,
@@ -357,6 +359,69 @@ test("verify mode: the child runs under VERIFY_SYSTEM_PROMPT and the header tags
   expect(provider.stepCalls[0]?.system).toBe(VERIFY_SYSTEM_PROMPT);
   // The verifier's history is prompt-only — it never sees the parent narrative.
   expect(provider.stepCalls[0]?.messages).toEqual([{ role: "user", content: "check the fix" }]);
+});
+
+// ── Verify-mode verdict ENFORCEMENT (P9 — the harness states the verdict) ──
+
+test("parseVerifyVerdict: fail-closed — exactly one clean PASS line means PASS, everything else FAIL", () => {
+  expect(parseVerifyVerdict("all green\nVERDICT: PASS")).toBe("PASS");
+  // Inline evidence after the token is the documented report shape.
+  expect(parseVerifyVerdict("VERDICT: PASS — ran bun test, 587 green")).toBe("PASS");
+  expect(parseVerifyVerdict("verdict: pass")).toBe("PASS"); // case-tolerant
+  expect(parseVerifyVerdict("   VERDICT:PASS   ")).toBe("PASS"); // indented, no space
+  expect(parseVerifyVerdict("VERDICT: FAIL — tests red")).toBe("FAIL");
+  expect(parseVerifyVerdict("looks fine to me")).toBe("FAIL"); // missing verdict
+  expect(parseVerifyVerdict("VERDICT: PASS\nwait — VERDICT: FAIL")).toBe("FAIL"); // ambiguous
+  expect(parseVerifyVerdict("VERDICT: maybe")).toBe("FAIL"); // malformed
+  expect(parseVerifyVerdict("VERDICT: PASSED")).toBe("FAIL"); // not the clean token
+});
+
+test("verify mode: a report without a verdict line is enforced FAIL (is_error)", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(mockMessage({ content: [{ type: "text", text: "looks fine to me", citations: null }] }));
+  const res = await makeTaskTool(provider).execute({ description: "verify", prompt: "check the fix", mode: "verify" });
+  expect(res.isError).toBe(true);
+  expect(String(res.content)).toContain("[Harness: verifier verdict FAIL");
+  expect(String(res.content)).toContain("looks fine to me");
+});
+
+test("verify mode: VERDICT: FAIL comes back as is_error with the harness note", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(
+    mockMessage({ content: [{ type: "text", text: "tests red\nVERDICT: FAIL — bun test failed", citations: null }] }),
+  );
+  const res = await makeTaskTool(provider).execute({ description: "verify", prompt: "check", mode: "verify" });
+  expect(res.isError).toBe(true);
+  expect(String(res.content)).toContain("[Harness: verifier verdict FAIL");
+});
+
+test("verify mode: a clean PASS returns without is_error and carries the enforced note", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(
+    mockMessage({ content: [{ type: "text", text: "ran bun test\nVERDICT: PASS — 587 green", citations: null }] }),
+  );
+  const res = await makeTaskTool(provider).execute({ description: "verify", prompt: "check", mode: "verify" });
+  expect(res.isError).toBeUndefined();
+  expect(String(res.content)).toContain("[Harness: verifier verdict PASS");
+});
+
+test("verify mode: an ambiguous verdict (two VERDICT lines) is enforced FAIL", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(
+    mockMessage({ content: [{ type: "text", text: "VERDICT: PASS\nwait — VERDICT: FAIL", citations: null }] }),
+  );
+  const res = await makeTaskTool(provider).execute({ description: "verify", prompt: "check", mode: "verify" });
+  expect(res.isError).toBe(true);
+  expect(String(res.content)).toContain("[Harness: verifier verdict FAIL");
+});
+
+test("verify mode: a non-completed verification turn is enforced FAIL", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(mockMessage({ stop_reason: "refusal" }));
+  const res = await makeTaskTool(provider).execute({ description: "verify", prompt: "check", mode: "verify" });
+  expect(res.isError).toBe(true);
+  expect(String(res.content)).toContain("[Harness: verifier verdict FAIL");
+  expect(String(res.content)).toContain("did not complete");
 });
 
 test("work mode is the default — no mode field behaves as before", async () => {

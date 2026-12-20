@@ -89,6 +89,22 @@ test("passing gates exit 0 with a full verdict document", async () => {
   expect(verdict.evidence.some((e) => e.stage === "tests" && e.status === "pass")).toBe(true);
 });
 
+test("gate emits the verbatim VERDICT line on stderr — stdout stays jq-pure JSON", async () => {
+  const ok = makeRepo(`gates:\n  tests:\n    command: "echo ok"\n`);
+  const pass = await runGate(ok.dir, ok.configPath);
+  expect(pass.exitCode).toBe(EXIT_CODES.pass);
+  expect(pass.stderr).toContain("VERDICT: pass");
+  const bad = makeRepo(`gates:\n  tests:\n    command: "exit 7"\n`);
+  const fail = await runGate(bad.dir, bad.configPath);
+  expect(fail.exitCode).toBe(EXIT_CODES.fail);
+  expect(fail.stderr).toContain("VERDICT: fail");
+  // needs-human: a missing spec file routes the run to a human — same verbatim line.
+  const env: Record<string, string | undefined> = { ...process.env, SHEPHERD_SPEC: "no-such-spec" };
+  const human = await runGate(ok.dir, ok.configPath, [], env);
+  expect(human.exitCode).toBe(EXIT_CODES["needs-human"]);
+  expect(human.stderr).toContain("VERDICT: needs-human");
+});
+
 test("--json-out writes the verdict file", async () => {
   const { dir, configPath } = makeRepo(`gates:\n  tests:\n    command: "echo ok"\n`);
   const out = join(dir, "verdict.json");
