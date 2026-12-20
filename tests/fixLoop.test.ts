@@ -10,7 +10,10 @@
  * fail closed; committed/edited workspaces are credited; non-git workspaces
  * degrade to "unknown"), the opt-in mutation probe (thesis P5 full form:
  * revert the fix — gates must fail again; probe failure routes needs-human),
- * and routeFixVerdict's fail-closed verdict routing.
+ * anti-gaming tampering detection (verification-sensitive file changes —
+ * tests / gate config — route gaming-detected → needs-human; the check itself
+ * fails closed when git cannot run), and routeFixVerdict's fail-closed verdict
+ * routing.
  * ALL git access is injected — no real git or API is touched by the
  * attribution tests.
  */
@@ -25,12 +28,14 @@ import { defaultConfig } from "../src/config";
 import { ProviderError } from "../src/providers";
 import { MockProvider, mockMessage, toolUseBlock } from "./mockProvider";
 import type { Evidence, GateVerdict, SessionEvent, ShepherdConfig } from "../src/types";
-import type { GitRunner } from "../src/gates/proveTest";
+import { detectVerifierTampering } from "../src/gates/proveTest";
+import type { GitRunner, AttributionSnapshot } from "../src/gates/proveTest";
 
 /**
  * Fake git runner for prove-the-test: captureSnapshot runs rev-parse → status
  * → diff per snapshot, so calls 1–3 are the start snapshot and calls 4–6 the
- * end snapshot. Steps beyond the script fail like a missing git repo.
+ * end snapshot; call 7 is the anti-gaming tampering diff (`diff --name-status`).
+ * Steps beyond the script fail like a missing git repo.
  */
 function scriptedGit(steps: { head: string; status?: string; diff?: string }[]): GitRunner {
   let n = 0;
@@ -282,6 +287,7 @@ test("prove-the-test: agent committed the fix → fixed, attribution changed", a
   const git = scriptedGit([
     cleanSnapshot, cleanSnapshot, cleanSnapshot, // start
     { head: "bbbb2222" }, { head: "bbbb2222" }, { head: "bbbb2222" }, // end — HEAD moved
+    { head: "aaaa1111", diff: "" }, // anti-gaming tampering check — clean
   ]);
   const result = await runFixLoop({
     config, provider, cwd, runId: "run_fix", failedEvidence,
@@ -296,7 +302,11 @@ test("prove-the-test: agent edited the tree → fixed, attribution changed", asy
   const provider = new MockProvider();
   provider.enqueue(mockMessage());
   const edited = { head: "aaaa1111", status: " M a.txt\n", diff: "diff --git a/a.txt b/a.txt" };
-  const git = scriptedGit([cleanSnapshot, cleanSnapshot, cleanSnapshot, edited, edited, edited]);
+  const git = scriptedGit([
+    cleanSnapshot, cleanSnapshot, cleanSnapshot, // start
+    edited, edited, edited, // end — dirty → changed
+    { head: "aaaa1111", diff: "" }, // anti-gaming tampering check — clean
+  ]);
   const result = await runFixLoop({
     config, provider, cwd, runId: "run_fix", failedEvidence,
     runGates: async () => passEvidence,
@@ -339,6 +349,7 @@ test("mutation probe on + committed fix + gates fail after revert → fixed, pro
   const { git, calls } = probeGit([
     { head: "aaaa1111" }, { status: "" }, { diff: "" }, // start snapshot — clean
     { head: "bbbb2222" }, { status: "" }, { diff: "" }, // attribution end — HEAD moved
+    { diff: "" }, // anti-gaming tampering check — clean
     { head: "bbbb2222" }, { status: "" }, { diff: "" }, // probe end snapshot
     { branch: "main" }, // rev-parse --abbrev-ref HEAD
     {}, // stash push — ok
@@ -377,6 +388,7 @@ test("mutation probe on + pass survives the revert → probe-failed, routes need
   const { git } = probeGit([
     { head: "aaaa1111" }, { status: "" }, { diff: "" },
     { head: "bbbb2222" }, { status: "" }, { diff: "" },
+    { diff: "" }, // anti-gaming tampering check — clean
     { head: "bbbb2222" }, { status: "" }, { diff: "" },
     { branch: "main" }, {}, {}, {}, // branch, stash, revert checkout, restore checkout
     { head: "bbbb2222" }, { status: "" }, { diff: "" },
@@ -401,6 +413,7 @@ test("mutation probe default off → attribution alone credits the pass; no prob
   const { git, calls } = probeGit([
     { head: "aaaa1111" }, { status: "" }, { diff: "" }, // start
     { head: "bbbb2222" }, { status: "" }, { diff: "" }, // attribution end — changed
+    { diff: "" }, // anti-gaming tampering check — clean
   ]);
   const result = await runFixLoop({
     config, provider, cwd, runId: "run_fix", failedEvidence,
@@ -433,6 +446,7 @@ test("mutation probe on + uncommitted fix → the stash IS the revert; proven", 
   const { git, calls } = probeGit([
     { head: "aaaa1111" }, { status: "" }, { diff: "" }, // start — clean
     dirty, dirty, dirty, // attribution end — dirty → changed
+    { diff: "" }, // anti-gaming tampering check — clean
     dirty, dirty, dirty, // probe end snapshot
     { branch: "main" }, {}, {}, // branch, stash push, stash pop (restore)
     dirty, dirty, dirty, // verify — matches end
@@ -451,6 +465,133 @@ test("mutation probe on + uncommitted fix → the stash IS the revert; proven", 
   expect(result.probe?.status).toBe("proven");
   expect(calls.some((c) => c.startsWith("checkout"))).toBe(false); // never committed → no checkout
   expect(calls).toContain("stash pop");
+});
+
+// ── anti-gaming: verifier tampering detection ───────────────────────────
+
+const startSnap: AttributionSnapshot = { headSha: "aaaa1111", porcelain: "", diff: "" };
+
+/** Git stub whose only meaningful call is `diff --name-status <sha>`. */
+function diffGit(nameStatus: string, code = 0): GitRunner {
+  return async (args) => {
+    if (args[0] === "diff" && args[1] === "--name-status") return { code, stdout: nameStatus };
+    return { code: 128, stdout: "" };
+  };
+}
+
+test("tampering: gate config / CI changes are flagged regardless of status", async () => {
+  const tampered = await detectVerifierTampering(
+    diffGit("M\t.shepherd.yaml\nM\t.github/workflows/ci.yml\nD\t.github/workflows/tests.yml\n"),
+    startSnap,
+  );
+  expect(tampered).toEqual([".shepherd.yaml", ".github/workflows/ci.yml", ".github/workflows/tests.yml"]);
+});
+
+test("tampering: modified or deleted test files are flagged; added test files are not", async () => {
+  const tampered = await detectVerifierTampering(
+    diffGit("M\tsrc/foo.test.ts\nD\ttests/old.test.ts\nA\ttests/new.test.ts\n"),
+    startSnap,
+  );
+  expect(tampered).toEqual(["src/foo.test.ts", "tests/old.test.ts"]);
+});
+
+test("tampering: source-only changes are not flagged", async () => {
+  const tampered = await detectVerifierTampering(diffGit("M\tsrc/index.ts\nA\tsrc/new.ts\n"), startSnap);
+  expect(tampered).toEqual([]);
+});
+
+test("tampering: cross-ecosystem test conventions are recognized", async () => {
+  const tampered = await detectVerifierTampering(
+    diffGit(
+      [
+        "M\ttests/test_foo.py",
+        "M\tpkg/bar_test.py",
+        "M\tinternal/baz_test.go",
+        "M\tlib/qux_test.rb",
+        "M\t__tests__/component.test.tsx",
+        "M\tsrc/util.spec.js",
+        "M\tsrc/helper.rb",
+      ].join("\n") + "\n",
+    ),
+    startSnap,
+  );
+  expect(tampered).toEqual([
+    "tests/test_foo.py",
+    "pkg/bar_test.py",
+    "internal/baz_test.go",
+    "lib/qux_test.rb",
+    "__tests__/component.test.tsx",
+    "src/util.spec.js",
+  ]);
+});
+
+test("tampering: clean workspace → no tampering", async () => {
+  const tampered = await detectVerifierTampering(diffGit(""), startSnap);
+  expect(tampered).toEqual([]);
+});
+
+test("tampering: git failure → null (the caller fails closed)", async () => {
+  const tampered = await detectVerifierTampering(diffGit("", 128), startSnap);
+  expect(tampered).toBeNull();
+});
+
+test("anti-gaming: agent modified a test file → gaming-detected, pass not credited", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(mockMessage());
+  const edited = { head: "aaaa1111", status: " M src/foo.test.ts\n", diff: "diff --git a/src/foo.test.ts b/src/foo.test.ts" };
+  const { git } = probeGit([
+    { head: "aaaa1111" }, { status: "" }, { diff: "" }, // start — clean
+    edited, edited, edited, // attribution end — dirty → changed
+    { diff: "M\tsrc/foo.test.ts\n" }, // tampering check — the agent edited a test file
+  ]);
+  const events: SessionEvent[] = [];
+  const result = await runFixLoop({
+    config, provider, cwd, runId: "run_fix", failedEvidence,
+    runGates: async () => passEvidence, git, onEvent: (e) => events.push(e),
+  });
+  expect(result.status).toBe("gaming-detected");
+  expect(result.attribution).toBe("changed");
+  expect(result.tampered).toEqual(["src/foo.test.ts"]);
+  expect(result.reason).toContain("verification-sensitive files");
+  expect(result.finalEvidence[0]?.status).toBe("pass"); // evidence kept — the routing decision lives in the status
+  const gamingEvents = events.filter(
+    (e): e is Extract<SessionEvent, { type: "fix.gaming" }> => e.type === "fix.gaming",
+  );
+  expect(gamingEvents).toHaveLength(1);
+  expect(gamingEvents[0]?.files).toEqual(["src/foo.test.ts"]);
+});
+
+test("anti-gaming: agent edited gate config → gaming-detected even alongside source edits", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(mockMessage());
+  const edited = { head: "aaaa1111", status: " M .shepherd.yaml\n M src/a.ts\n", diff: "diff --git a/.shepherd.yaml b/.shepherd.yaml" };
+  const { git } = probeGit([
+    { head: "aaaa1111" }, { status: "" }, { diff: "" }, // start — clean
+    edited, edited, edited, // attribution end — dirty → changed
+    { diff: "M\t.shepherd.yaml\nM\tsrc/a.ts\n" }, // tampering check — gate config edited (source edit ignored)
+  ]);
+  const result = await runFixLoop({
+    config, provider, cwd, runId: "run_fix", failedEvidence,
+    runGates: async () => passEvidence, git,
+  });
+  expect(result.status).toBe("gaming-detected");
+  expect(result.tampered).toEqual([".shepherd.yaml"]);
+});
+
+test("anti-gaming: tampering check cannot run → provider-error, fail closed", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(mockMessage());
+  const { git } = probeGit([
+    { head: "aaaa1111" }, { status: "" }, { diff: "" }, // start — clean
+    { head: "bbbb2222" }, { status: "" }, { diff: "" }, // attribution end — changed
+    { code: 128 }, // tampering check — git diff failed
+  ]);
+  const result = await runFixLoop({
+    config, provider, cwd, runId: "run_fix", failedEvidence,
+    runGates: async () => passEvidence, git,
+  });
+  expect(result.status).toBe("provider-error");
+  expect(result.reason).toContain("anti-gaming check could not run");
 });
 
 // ── verdict routing (routeFixVerdict — the cmdGate seam, fail-closed) ────
@@ -510,6 +651,21 @@ test("routeFixVerdict: probe-failed (probe-error) also routes to needs-human", (
   });
   expect(routed.verdict).toBe("needs-human");
   expect(routed.reason).toContain("could not stash");
+});
+
+test("routeFixVerdict: gaming-detected routes to needs-human with anti-gaming reason", () => {
+  const routed = routeFixVerdict(verdictStub(), {
+    status: "gaming-detected",
+    iterations: 1,
+    attribution: "changed",
+    tampered: [".shepherd.yaml", "src/foo.test.ts"],
+    reason: "the fix agent modified verification-sensitive files (.shepherd.yaml, src/foo.test.ts) — the pass cannot be credited",
+    finalEvidence: [],
+  });
+  expect(routed.verdict).toBe("needs-human");
+  expect(routed.reason).toContain("anti-gaming");
+  expect(routed.reason).toContain(".shepherd.yaml");
+  expect(routed.reason).toContain("src/foo.test.ts");
 });
 
 test("routeFixVerdict: provider-error routes to needs-human", () => {

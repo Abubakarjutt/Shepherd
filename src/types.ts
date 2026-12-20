@@ -194,6 +194,10 @@ export type SessionEvent =
   /** Mutation probe outcome (prove-the-test full form, thesis P5) — only fires
    *  when fixLoop.mutationProbe is on and a pass was attributed to a changed workspace. */
   | { type: "fix.probe"; runId: string; status: RevertProbeStatus; detail: string; at: string }
+  /** Anti-gaming: the fix agent modified verification-sensitive files (gate config,
+   *  CI workflows, or test files) — the re-run pass is not credited. The prompt's
+   *  no-gaming rule is enforced mechanically (gates/proveTest.ts tampering check). */
+  | { type: "fix.gaming"; runId: string; files: string[]; at: string }
   /** One hook command's outcome (design §1 — Claude Code-compatible protocol).
    *  Tool-level hooks additionally record an "ask" decision (JSON permissionDecision). */
   | {

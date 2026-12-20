@@ -750,6 +750,11 @@ function logEvent(event: SessionEvent, log: (msg: string) => void): void {
     case "fix.probe":
       log(`· mutation probe: ${event.status} — ${event.detail}`);
       break;
+    case "fix.gaming":
+      log(
+        `· anti-gaming: agent modified verification-sensitive files (${event.files.join(", ")}) — pass not credited`,
+      );
+      break;
     case "model.step":
       log("· model step");
       break;

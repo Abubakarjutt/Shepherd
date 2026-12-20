@@ -4,9 +4,12 @@
  * workspace, and the SAME runner re-runs the gates. Feedback injection happens
  * between iterations — the agent always sees the latest failure evidence.
  *
- * Anti-gaming: the system prompt forbids weakening tests / gate configs to
- * force a pass. The verdict is assembled by the harness from re-run evidence —
- * the agent can never declare victory itself.
+ * Anti-gaming: the system prompt forbids weakening tests / gate configs to force
+ * a pass, and the harness enforces it mechanically — after the agent acts, the
+ * workspace is diffed against the loop-start snapshot and any changed
+ * verification-sensitive file (gate config, CI workflow, or test) voids the pass
+ * (gates/proveTest.ts detectVerifierTampering). The verdict is assembled by the
+ * harness from re-run evidence — the agent can never declare victory itself.
  *
  * Status → verdict mapping (routeFixVerdict, called by cmdGate):
  *  - fixed          → evidence-driven verdict (gates passed, workspace changed);
@@ -18,6 +21,8 @@
  *  - probe-failed    → needs-human (opt-in mutation probe, thesis P5 full form:
  *                     the pass survived the revert — flaky/environmental — or
  *                     the probe could not run safely; see gates/proveTest.ts)
+ *  - gaming-detected → needs-human (anti-gaming: gates re-passed but the agent
+ *                     modified verification-sensitive files — the pass is gamed)
  *  - exhausted /
  *    guard-stop /
  *    refused /
@@ -29,6 +34,7 @@ import type { Evidence, GateVerdict, SessionEvent, ShepherdConfig } from "../typ
 import {
   captureSnapshot,
   checkFixAttribution,
+  detectVerifierTampering,
   gitRunner,
   runRevertProbe,
   type AttributionSnapshot,
@@ -48,6 +54,7 @@ export type FixLoopStatus =
   | "fixed" // gates re-passed after agent fixes AND the workspace demonstrably changed
   | "unproven" // gates passed but the workspace is unchanged — pass not attributable (prove-the-test)
   | "probe-failed" // opt-in mutation probe: the pass survived the revert, or the probe could not run safely
+  | "gaming-detected" // anti-gaming: gates re-passed but the agent modified verification-sensitive files
   | "exhausted" // maxIterations reached, gates still failing
   | "guard-stop" // a guard fired before gates could re-pass
   | "provider-error" // provider failed → route to needs-human
@@ -78,6 +85,8 @@ export interface FixLoopResult {
   attribution?: FixAttribution;
   /** Opt-in mutation probe outcome (thesis P5 full form); absent when the probe did not run. */
   probe?: RevertProbeResult;
+  /** Verification-sensitive files the agent changed (anti-gaming); present only on "gaming-detected". */
+  tampered?: string[];
 }
 
 const FIX_SYSTEM = `You are Shepherd, the fix agent of an automated verification harness running unattended in CI. You receive gate failure evidence and must fix the underlying code so the gates pass — without gaming the gates. Be surgical: the smallest change that fixes the root cause. The code index (find_code / file_api / trace_calls / repo_map) locates the code to fix cheaply — prefer it over reading whole files. You cannot ask questions; decide from the evidence. When you are done fixing, stop — the harness re-runs the gates itself.`;
@@ -193,6 +202,36 @@ export async function runFixLoop(options: FixLoopOptions): Promise<FixLoopResult
           finalEvidence: lastEvidence,
         };
       }
+      // Anti-gaming (constraint ladder): the fix prompt forbids touching tests or
+      // gate config to force a pass. Enforce it mechanically — if the agent
+      // changed any verification-sensitive file, the re-run pass is not credited;
+      // route to a reviewer. Non-git workspaces (startSnapshot null) skip this —
+      // attribution "unknown" already fails closed in routeFixVerdict.
+      if (startSnapshot !== null) {
+        const tampered = await detectVerifierTampering(git, startSnapshot);
+        if (tampered === null) {
+          // Fail closed: the anti-gaming check could not run — do not credit the pass.
+          return {
+            status: "provider-error",
+            iterations,
+            attribution,
+            reason:
+              "anti-gaming check could not run (git diff failed) — the pass cannot be verified as un-gamed",
+            finalEvidence: lastEvidence,
+          };
+        }
+        if (tampered.length > 0) {
+          onEvent?.({ type: "fix.gaming", runId, files: tampered, at: new Date().toISOString() });
+          return {
+            status: "gaming-detected",
+            iterations,
+            attribution,
+            tampered,
+            reason: `the fix agent modified verification-sensitive files (${tampered.join(", ")}) — the pass cannot be credited`,
+            finalEvidence: lastEvidence,
+          };
+        }
+      }
       // Opt-in mutation probe (thesis P5 full form): attribution shows the
       // workspace CHANGED; the probe shows the change CAUSED the pass — revert
       // to the pre-fix state, re-run the gates, expect fail. Default OFF (see
@@ -267,6 +306,15 @@ export function routeFixVerdict(verdict: GateVerdict, result: FixLoopResult): Ga
     verdict.reason = appendReason(
       verdict.reason,
       `prove-the-test mutation probe: ${result.probe?.detail ?? result.reason ?? "probe failed"}`,
+    );
+  } else if (result.status === "gaming-detected") {
+    // Anti-gaming: gates re-passed, but the agent modified verification-sensitive
+    // files (tests / gate config) to force it. The pass is not credible — route to
+    // a reviewer instead of crediting a gamed pass.
+    verdict.verdict = "needs-human";
+    verdict.reason = appendReason(
+      verdict.reason,
+      `anti-gaming: ${result.reason ?? "the fix agent modified verification-sensitive files"}`,
     );
   } else if (result.status !== "fixed") {
     // exhausted / guard-stop / refused / retries-exhausted: gates unchanged or

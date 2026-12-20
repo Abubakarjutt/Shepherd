@@ -264,3 +264,76 @@ export async function runRevertProbe(
           "reverted to the pre-fix state — gates STILL passed; the pass is not caused by the fix (flaky or environmental)",
       };
 }
+
+// ── Anti-gaming: verifier tampering detection ─────────────────────────────
+//
+// The fix loop's prompt forbids weakening tests or touching gate config to force
+// a pass (fixLoop.ts buildFixPrompt). This check enforces that rule mechanically
+// (constraint ladder: encode the rule, don't just state it). After the agent
+// acts, diff the workspace against the loop-start HEAD and flag any
+// verification-sensitive file the agent changed: gate config / CI workflows
+// (any change), or test files (modified or deleted — adding a test file is
+// strengthening, not gaming, so status A is not flagged).
+
+/** Gate-definition files — changing what is verified is unambiguous gaming. */
+function isGateConfigFile(path: string): boolean {
+  return (
+    path === ".shepherd.yaml" ||
+    path === ".shepherd.example.yaml" ||
+    path.startsWith(".github/workflows/")
+  );
+}
+
+/** Test files across common ecosystems (naming conventions + test directories). */
+function isTestFile(path: string): boolean {
+  const base = path.slice(path.lastIndexOf("/") + 1);
+  if (/\.test\.[cm]?[jt]sx?$/.test(base)) return true;
+  if (/\.spec\.[cm]?[jt]sx?$/.test(base)) return true;
+  if (/^test_.+\.py$/.test(base) || /_test\.py$/.test(base)) return true;
+  if (/_test\.(go|rb)$/.test(base) || /^test_.+\.(go|rb)$/.test(base)) return true;
+  if (/(^|\/)(tests?|__tests__|spec)\//.test(path)) return true;
+  return false;
+}
+
+/**
+ * Parse `git diff --name-status` output into the verification-sensitive files the
+ * agent changed. Status letters: M modified, A added, D deleted, R renamed.
+ * Gate config/CI: any change is tampering. Test files: modified or deleted is
+ * tampering; added (A) is not (adding tests is strengthening).
+ */
+function parseTamperedFiles(nameStatus: string): string[] {
+  const tampered: string[] = [];
+  for (const line of nameStatus.split("\n")) {
+    const trimmed = line.trim();
+    if (trimmed === "") continue;
+    const parts = trimmed.split("\t");
+    const status = parts[0]?.charAt(0) ?? "";
+    const path = parts[parts.length - 1] ?? "";
+    if (isGateConfigFile(path)) {
+      tampered.push(path);
+      continue;
+    }
+    if (isTestFile(path) && status !== "A") tampered.push(path);
+  }
+  return tampered;
+}
+
+/**
+ * Detect whether the fix agent tampered with verification-sensitive files.
+ * Returns the list of such files the agent changed, or null when the check
+ * cannot run (git diff failed) — the caller fails closed on null (a pass we
+ * cannot verify as un-gamed is not credited).
+ *
+ * Compares the working tree against the loop-start HEAD, so it captures both
+ * committed and uncommitted agent changes. Untracked additions never appear in
+ * `git diff`, so a newly added test file is not flagged (adding tests is not
+ * gaming the existing gates).
+ */
+export async function detectVerifierTampering(
+  git: GitRunner,
+  start: AttributionSnapshot,
+): Promise<string[] | null> {
+  const diff = await git(["diff", "--name-status", start.headSha]);
+  if (diff.code !== 0) return null;
+  return parseTamperedFiles(diff.stdout);
+}
