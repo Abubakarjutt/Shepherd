@@ -173,7 +173,9 @@ async function git(cwd: string, ...args: string[]): Promise<string> {
   return stdout;
 }
 
-/** A git repo on `main` with a base commit and one change commit. */
+/** A git repo on `main` with a base commit and one change commit. The change
+ *  is a CODE file (app.ts) — a docs-only change would be adaptively selected
+ *  (A3) and skip ai-review, which is not what these tests exercise. */
 async function makeGitRepo(): Promise<{ dir: string; configPath: string; baseSha: string }> {
   const dir = mkdtempSync(join(tmpdir(), "shepherd-cli-git-"));
   tempDirs.push(dir);
@@ -182,11 +184,11 @@ async function makeGitRepo(): Promise<{ dir: string; configPath: string; baseSha
   await git(dir, "config", "user.email", "shepherd@test.local");
   await git(dir, "config", "user.name", "Shepherd Test");
   await git(dir, "config", "commit.gpgsign", "false");
-  writeFileSync(join(dir, "a.txt"), "L1\n");
+  writeFileSync(join(dir, "app.ts"), "export const a = 1;\n");
   await git(dir, "add", ".");
   await git(dir, "commit", "-m", "base");
   const baseSha = (await git(dir, "rev-parse", "HEAD")).trim();
-  writeFileSync(join(dir, "a.txt"), "L1\nX2\n");
+  writeFileSync(join(dir, "app.ts"), "export const a = 2;\n");
   await git(dir, "add", ".");
   await git(dir, "commit", "-m", "change");
   return { dir, configPath, baseSha };

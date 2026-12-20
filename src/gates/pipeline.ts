@@ -8,6 +8,11 @@
  * A gate category that is not enabled still contributes skip evidence — the
  * verdict shows every mandated category was considered, and "verified nothing"
  * stays distinguishable from "everything considered, nothing configured".
+ *
+ * A3: task-adaptive gate selection — for a confidently docs-only change, the
+ * code gates (lint/typecheck/build/advanced-tests/runtime/coverage/ai-review)
+ * are adaptively skipped with the same skip-evidence shape. tests + security
+ * are the floor and never adaptively skip; an unknown shape skips nothing.
  */
 
 import { aiReviewStage } from "./stages/aireview";
@@ -15,6 +20,7 @@ import { commandStage } from "./stages/command";
 import { coverageStage } from "./stages/coverage";
 import { runtimeStage } from "./stages/runtime";
 import { securityStage } from "./stages/security";
+import { adaptivelySkipped, selectChangeShape } from "./selection";
 import type { Spec } from "../specs/parser";
 import type { Evidence, GateStageId, SandboxConfig, ShepherdConfig } from "../types";
 
@@ -52,10 +58,36 @@ export function countConfiguredGates(config: ShepherdConfig): number {
   );
 }
 
+/** Skip evidence for a stage adaptively skipped by selection (docs-only change). */
+function adaptiveSkipEvidence(stage: GateStageId): Evidence {
+  return {
+    stage,
+    status: "skip",
+    durationMs: 0,
+    details: { reason: "adaptive selection: docs-only change" },
+  };
+}
+
 export async function runConfiguredGates(options: PipelineOptions): Promise<PipelineResult> {
   const { config, sandbox, cwd, log, baseRef, spec } = options;
   const defaultTimeout = config.sandbox?.timeoutMs ?? 600_000;
   const g = config.gates;
+
+  // A3: task-adaptive gate selection. The shape is computed once per run —
+  // the fix loop's re-runs re-evaluate it against the edited worktree, so a
+  // fix that changes code shape restores the full gate set automatically.
+  const selection = await selectChangeShape(cwd, baseRef);
+  const adaptiveSkip = selection.shape === "docs-only";
+  const kindSummary = Object.entries(selection.kinds)
+    .map(([kind, n]) => `${kind} ${n}`)
+    .join(", ");
+  log(
+    selection.reason !== undefined
+      ? `▶ selection: ${selection.shape} · ${selection.reason}`
+      : (`▶ selection: ${selection.shape} · ${selection.files.length} file(s)` +
+          (kindSummary !== "" ? ` (${kindSummary})` : "") +
+          (adaptiveSkip ? " — code gates adaptively skipped" : " — all configured gates run")),
+  );
 
   const commandStages: Array<{ stage: GateStageId; command: string | undefined; timeoutMs: number }> = [
     { stage: "tests", command: g.tests?.command, timeoutMs: g.tests?.timeoutMs ?? defaultTimeout },
@@ -69,6 +101,11 @@ export async function runConfiguredGates(options: PipelineOptions): Promise<Pipe
   const evidence: Evidence[] = [];
   for (const s of commandStages) {
     if (!s.command) continue;
+    if (adaptiveSkip && adaptivelySkipped(s.stage)) {
+      log(`▶ ${s.stage}: skipped — adaptive selection: docs-only change`);
+      evidence.push(adaptiveSkipEvidence(s.stage));
+      continue;
+    }
     log(`▶ ${s.stage}: ${s.command}`);
     const ev = await commandStage({ stage: s.stage, command: s.command, sandbox, timeoutMs: s.timeoutMs, cwd });
     evidence.push(ev);
@@ -81,7 +118,10 @@ export async function runConfiguredGates(options: PipelineOptions): Promise<Pipe
   // after the command stages; v1 requires sandbox.mode "local" (the stage
   // fails closed otherwise — see stages/runtime.ts).
   const rt = g.runtime;
-  if (rt?.enabled) {
+  if (rt?.enabled && adaptiveSkip) {
+    log("▶ runtime: skipped — adaptive selection: docs-only change");
+    evidence.push(adaptiveSkipEvidence("runtime"));
+  } else if (rt?.enabled) {
     log(`▶ runtime: ${rt.launch ?? "(no launch command)"}`);
     const ev = await runtimeStage({
       config: rt,
@@ -120,7 +160,10 @@ export async function runConfiguredGates(options: PipelineOptions): Promise<Pipe
   }
 
   const cov = g.coverage;
-  if (cov?.enabled) {
+  if (cov?.enabled && adaptiveSkip) {
+    log("▶ coverage: skipped — adaptive selection: docs-only change");
+    evidence.push(adaptiveSkipEvidence("coverage"));
+  } else if (cov?.enabled) {
     if (cov.command === undefined || cov.command.trim() === "") {
       // Config validation rejects this; a hand-built config could still slip
       // through — refuse loudly rather than verify nothing.
@@ -156,7 +199,10 @@ export async function runConfiguredGates(options: PipelineOptions): Promise<Pipe
   }
 
   const ar = g.aiReview;
-  if (ar?.enabled) {
+  if (ar?.enabled && adaptiveSkip) {
+    log("▶ ai-review: skipped — adaptive selection: docs-only change");
+    evidence.push(adaptiveSkipEvidence("ai-review"));
+  } else if (ar?.enabled) {
     log("▶ ai-review: diff review");
     const ev = await aiReviewStage({
       config,

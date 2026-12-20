@@ -1,12 +1,13 @@
 /**
  * runConfiguredGates tests — command stages run sequentially, security/
  * coverage/ai-review stages run when enabled (skip evidence otherwise),
- * configuredGates counts only real gates. Local sandbox; commands are trivial
- * echoes/exits.
+ * configuredGates counts only real gates, and A3 task-adaptive selection
+ * (docs-only shape skips code gates; tests+security are the floor). Local
+ * sandbox; commands are trivial echoes/exits.
  */
 
 import { test, expect, afterAll } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { countConfiguredGates, runConfiguredGates } from "../src/gates/pipeline";
@@ -202,4 +203,138 @@ test("countConfiguredGates counts an enabled runtime gate", () => {
   });
   expect(countConfiguredGates(config)).toBe(1);
   expect(countConfiguredGates(configWith({ runtime: { enabled: false } }))).toBe(0);
+});
+
+// ── A3: task-adaptive gate selection ────────────────────────────────────
+
+const repoDirs: string[] = [];
+afterAll(() => {
+  for (const d of repoDirs) rmSync(d, { recursive: true, force: true });
+});
+
+async function git(cwd: string, ...args: string[]): Promise<string> {
+  const proc = Bun.spawn(["git", ...args], { cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+  const [stdout, stderr] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+  ]);
+  const code = await proc.exited;
+  if (code !== 0) throw new Error(`git ${args.join(" ")} failed (${code}): ${stderr.trim()}`);
+  return stdout;
+}
+
+/** A git repo on `main` with a base commit (app.ts); `change` commits a docs
+ *  or code edit on top. Returns dir + base sha for use as baseRef. */
+async function makeShapeRepo(change: "docs" | "code"): Promise<{ dir: string; baseSha: string }> {
+  const dir = mkdtempSync(join(tmpdir(), "shepherd-pipeline-git-"));
+  repoDirs.push(dir);
+  await git(dir, "init", "-b", "main");
+  await git(dir, "config", "user.email", "shepherd@test.local");
+  await git(dir, "config", "user.name", "Shepherd Test");
+  await git(dir, "config", "commit.gpgsign", "false");
+  writeFileSync(join(dir, "app.ts"), "export const a = 1;\n");
+  await git(dir, "add", ".");
+  await git(dir, "commit", "-m", "base");
+  const baseSha = (await git(dir, "rev-parse", "HEAD")).trim();
+  if (change === "docs") {
+    writeFileSync(join(dir, "README.md"), "# hello\n");
+  } else {
+    writeFileSync(join(dir, "app.ts"), "export const a = 2;\n");
+  }
+  await git(dir, "add", ".");
+  await git(dir, "commit", "-m", "change");
+  return { dir, baseSha };
+}
+
+const FULL_GATES: ShepherdConfig["gates"] = {
+  tests: { command: "echo ok" },
+  lint: { command: "exit 9" },
+  typecheck: { command: "exit 9" },
+  build: { command: "exit 9" },
+  advanced: { command: "exit 9" },
+  coverage: { enabled: true, command: "echo 'Lines: 10%'", minOverall: 80 },
+  aiReview: { enabled: true },
+  runtime: { enabled: true, launch: "bun run serve", ready: { type: "http", url: "http://127.0.0.1:3000/health" } },
+  security: { enabled: true },
+};
+
+test("docs-only change: tests + security run (the floor), every code gate adaptively skips", async () => {
+  const { dir, baseSha } = await makeShapeRepo("docs");
+  const logs: string[] = [];
+  const result = await runConfiguredGates({
+    config: configWith(FULL_GATES),
+    sandbox,
+    cwd: dir,
+    log: (m) => logs.push(m),
+    baseRef: baseSha,
+  });
+  // configuredGates counts the CONFIG, not the adaptive skips.
+  expect(result.configuredGates).toBe(9);
+  const stages = byStage(result.evidence);
+  // The floor: tests and security actually ran.
+  expect(stages["tests"]?.status).toBe("pass");
+  expect(stages["security"]?.status).toBe("pass");
+  // Every code gate: skip evidence with the adaptive reason.
+  for (const stage of ["lint", "typecheck", "build", "advanced-tests", "coverage", "ai-review", "runtime"]) {
+    expect(stages[stage]?.status, stage).toBe("skip");
+    expect(String(stages[stage]?.details?.reason), stage).toContain("adaptive selection: docs-only change");
+  }
+  expect(logs.some((l) => l.startsWith("▶ selection: docs-only"))).toBe(true);
+  expect(logs.some((l) => l.startsWith("▶ runtime: skipped"))).toBe(true);
+  // The skipped gates' commands never ran — no fail evidence from them.
+  expect(result.evidence.some((e) => e.status === "fail")).toBe(false);
+});
+
+test("code change: every configured gate runs — no adaptive skips", async () => {
+  const { dir, baseSha } = await makeShapeRepo("code");
+  const logs: string[] = [];
+  const result = await runConfiguredGates({
+    config: configWith({
+      tests: { command: "echo ok" },
+      lint: { command: "exit 9" },
+      typecheck: { command: "echo tc ok" },
+    }),
+    sandbox,
+    cwd: dir,
+    log: (m) => logs.push(m),
+    baseRef: baseSha,
+  });
+  const stages = byStage(result.evidence);
+  expect(stages["tests"]?.status).toBe("pass");
+  expect(stages["lint"]?.status).toBe("fail");
+  expect(stages["lint"]?.exitCode).toBe(9);
+  expect(stages["typecheck"]?.status).toBe("pass");
+  expect(logs.some((l) => l.startsWith("▶ selection: code"))).toBe(true);
+  expect(result.evidence.some((e) => String(e.details?.reason ?? "").includes("adaptive"))).toBe(false);
+});
+
+test("uncommitted code edit on top of a docs commit → shape code, gates run (worktree layer)", async () => {
+  const { dir, baseSha } = await makeShapeRepo("docs");
+  // Uncommitted source edit — the gates run against the worktree, so the
+  // shape must reflect it even though it is not committed.
+  writeFileSync(join(dir, "app.ts"), "export const a = 3;\n");
+  const result = await runConfiguredGates({
+    config: configWith({ lint: { command: "exit 9" } }),
+    sandbox,
+    cwd: dir,
+    log: () => {},
+    baseRef: baseSha,
+  });
+  const lint = result.evidence.find((e) => e.stage === "lint");
+  expect(lint?.status).toBe("fail"); // ran and failed — not adaptively skipped
+  expect(String(lint?.details?.reason ?? "")).not.toContain("adaptive");
+});
+
+test("no baseRef → shape unknown: no adaptive skips (backward compatible)", async () => {
+  const logs: string[] = [];
+  const result = await runConfiguredGates({
+    config: configWith({ tests: { command: "echo ok" }, lint: { command: "exit 9" } }),
+    sandbox,
+    cwd: cleanDir,
+    log: (m) => logs.push(m),
+  });
+  const stages = byStage(result.evidence);
+  expect(stages["lint"]?.status).toBe("fail"); // ran despite docs-unfriendly config
+  expect(logs.some((l) => l.startsWith("▶ selection: unknown"))).toBe(true);
+  expect(result.evidence.some((e) => String(e.details?.reason ?? "").includes("adaptive"))).toBe(false);
 });
