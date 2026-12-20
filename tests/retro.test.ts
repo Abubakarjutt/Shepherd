@@ -8,8 +8,9 @@
  * missing sections (incomplete retros are NOT written), no-session / unknown
  * session, digest capping + thinking-block exclusion, the facts-only system
  * prompt reaching the model, provider-error mapping, rumination (prior retros
- * mined into the next prompt, own session excluded), and the deterministic
- * meditate audit of recorded principles.
+ * mined into the next prompt, own session excluded), the deterministic
+ * meditate audit of recorded principles, and the promoted-principles loader
+ * (the learning loop's other side — meditate's rules inverted).
  */
 
 import { test, expect, afterAll } from "bun:test";
@@ -17,7 +18,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type Anthropic from "@anthropic-ai/sdk";
-import { RETRO_SECTIONS, buildDigest, retrosDir, runRetro, meditateRetros } from "../src/loop/retro";
+import { RETRO_SECTIONS, buildDigest, retrosDir, runRetro, meditateRetros, loadPromotedPrinciples } from "../src/loop/retro";
 import { defaultConfig } from "../src/config";
 import { appendSessionEvent } from "../src/chat/persistence";
 import { ProviderError } from "../src/providers";
@@ -339,5 +340,117 @@ test("meditate: a workspace with no retros dir has no debt", () => {
     expect(meditateRetros(fresh)).toEqual([]);
   } finally {
     rmSync(fresh, { recursive: true, force: true });
+  }
+});
+
+// ── promoted principles reach coding sessions (B1, learning loop other side) ──
+
+test("promoted principles: a principle passing every rule is injected", () => {
+  const { cwd: fresh, cleanup } = meditateFixture({
+    "2026-12-20T00-00-00.000Z-sess_beta.md": [
+      "# Session retro — sess_beta",
+      "",
+      "## Principles",
+      "- Run the full suite before declaring done (sessions: sess_alpha, sess_beta).",
+    ].join("\n"),
+  });
+  try {
+    expect(loadPromotedPrinciples(fresh)).toBe(
+      "- Run the full suite before declaring done (sessions: sess_alpha, sess_beta).",
+    );
+  } finally {
+    cleanup();
+  }
+});
+
+test("promoted principles: unevidenced, non-actionable, and structural lessons are never injected", () => {
+  const { cwd: fresh, cleanup } = meditateFixture({
+    "a-mixed.md": [
+      "# Session retro — sess_alpha",
+      "",
+      "## Principles",
+      "- Verify side effects, not just pixels (sessions: sess_alpha).", // 1 known session id — unevidenced
+      "- Keep the tests green (sessions: sess_alpha, sess_beta).", // no directive — non-actionable
+      "- Prefer a lint rule for null guards (sessions: sess_alpha, sess_beta).", // encodable — structural
+    ].join("\n"),
+  });
+  try {
+    expect(loadPromotedPrinciples(fresh)).toBe("");
+  } finally {
+    cleanup();
+  }
+});
+
+test("promoted principles: a duplicate lesson is injected once — the newest recording wins", () => {
+  const principle = "- Run the full suite before declaring done (sessions: sess_alpha, sess_beta).";
+  const { cwd: fresh, cleanup } = meditateFixture({
+    "2026-12-19T00-00-00.000Z-sess_alpha.md": `# Session retro — sess_alpha\n\n## Principles\n${principle}\n`,
+    // Same lesson recorded again, lowercased — normalization catches it.
+    "2026-12-20T00-00-00.000Z-sess_beta.md": `# Session retro — sess_beta\n\n## Principles\n${principle.toLowerCase()}\n`,
+  });
+  try {
+    const out = loadPromotedPrinciples(fresh);
+    // Newest-first iteration: the 2026-12-20 recording is the one injected.
+    expect(out).toBe(`- ${principle.toLowerCase().replace(/^- /, "")}`);
+    expect(out.split("\n")).toHaveLength(1);
+  } finally {
+    cleanup();
+  }
+});
+
+test("promoted principles: the cap truncates with an omission note", () => {
+  const { cwd: fresh, cleanup } = meditateFixture({
+    "a-cap.md": [
+      "# Session retro — sess_alpha",
+      "",
+      "## Principles",
+      "- Run the full suite before declaring done (sessions: sess_alpha, sess_beta).",
+      "- Verify side effects, not just pixels (sessions: sess_alpha, sess_beta).",
+      "- Record the exit code before any fix attempt (sessions: sess_alpha, sess_beta).",
+    ].join("\n"),
+  });
+  try {
+    const firstLine = "- Run the full suite before declaring done (sessions: sess_alpha, sess_beta).";
+    // Cap at exactly the first line: it fits, the other two are omitted with a note.
+    const out = loadPromotedPrinciples(fresh, firstLine.length);
+    expect(out).toContain(firstLine);
+    expect(out).toContain("2 principles omitted");
+    expect(out).toContain(`cap ${firstLine.length} chars`);
+    expect(out).not.toContain("Verify side effects");
+  } finally {
+    cleanup();
+  }
+});
+
+test("promoted principles: no retros directory yields nothing", () => {
+  const fresh = mkdtempSync(join(tmpdir(), "shepherd-promoted-empty-"));
+  try {
+    seedSession("sess_alpha", fresh);
+    expect(existsSync(retrosDir(fresh))).toBe(false);
+    expect(loadPromotedPrinciples(fresh)).toBe("");
+  } finally {
+    rmSync(fresh, { recursive: true, force: true });
+  }
+});
+
+test("promoted principles: malformed retro state never throws — it yields nothing", () => {
+  // .shepherd/retros is a regular file, not a directory: readdirSync throws ENOTDIR.
+  const asFile = mkdtempSync(join(tmpdir(), "shepherd-promoted-file-"));
+  try {
+    mkdirSync(join(asFile, ".shepherd"), { recursive: true });
+    writeFileSync(join(asFile, ".shepherd", "retros"), "not a directory");
+    expect(loadPromotedPrinciples(asFile)).toBe("");
+  } finally {
+    rmSync(asFile, { recursive: true, force: true });
+  }
+  // Junk content in a real retros dir parses to no principles at all.
+  const junk = mkdtempSync(join(tmpdir(), "shepherd-promoted-junk-"));
+  try {
+    seedSession("sess_alpha", junk);
+    mkdirSync(retrosDir(junk), { recursive: true });
+    writeFileSync(join(retrosDir(junk), "a-junk.md"), "\u0000\u0001\u0002 binary garbage", "utf8");
+    expect(loadPromotedPrinciples(junk)).toBe("");
+  } finally {
+    rmSync(junk, { recursive: true, force: true });
   }
 });

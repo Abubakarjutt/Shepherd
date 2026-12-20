@@ -5,16 +5,17 @@
  * the auto modes (edits / bypass) and the live rule updates behind "always allow",
  * and the M6 surface: streaming deltas, thinking-strip portability, JSONL
  * persistence + resume, context compaction, provider hot-swap, AGENTS.md
- * injection, and MCP-style extra tool merging.
+ * injection, promoted retro-principle injection, and MCP-style extra tool
+ * merging.
  */
 import { test, expect, afterAll } from "bun:test";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type Anthropic from "@anthropic-ai/sdk";
 import { ChatSession } from "../src/chat/session";
 import type { ChatSessionOptions } from "../src/chat/session";
-import { loadSession } from "../src/chat/persistence";
+import { loadSession, appendSessionEvent } from "../src/chat/persistence";
 import { CLEAR_PLACEHOLDER, estimateTokens, SUMMARY_PROMPT } from "../src/chat/compaction";
 import { ConfigError } from "../src/config";
 import { evaluatePermission } from "../src/permissions/policy";
@@ -649,6 +650,60 @@ test("AGENTS.md in the cwd is injected into the system prompt", async () => {
   const system = provider.stepCalls[0]?.system ?? "";
   expect(system).toContain("# Project context (AGENTS.md / CLAUDE.md)");
   expect(system).toContain("Always use tabs for indentation.");
+});
+
+const principlesRoot = mkdtempSync(join(tmpdir(), "shepherd-chat-principles-"));
+afterAll(() => rmSync(principlesRoot, { recursive: true, force: true }));
+
+/** Seed a loadable session so listSessions counts it (mirrors retro.test.ts). */
+function seedPrinciplesSession(sessionId: string): void {
+  const at = "2026-12-20T00:00:00.000Z";
+  appendSessionEvent(principlesRoot, sessionId, {
+    type: "session.start",
+    sessionId,
+    runId: `run_${sessionId}`,
+    provider: "mock",
+    model: "claude-opus-5-5",
+    cwd: principlesRoot,
+    at,
+  });
+  appendSessionEvent(principlesRoot, sessionId, {
+    type: "message",
+    message: { role: "user", content: "fix the failing test" },
+    at,
+  });
+}
+
+test("promoted retro principles reach the chat system prompt", async () => {
+  seedPrinciplesSession("sess_alpha");
+  seedPrinciplesSession("sess_beta");
+  mkdirSync(join(principlesRoot, ".shepherd", "retros"), { recursive: true });
+  writeFileSync(
+    join(principlesRoot, ".shepherd", "retros", "2026-12-20T00-00-00.000Z-sess_beta.md"),
+    [
+      "# Session retro — sess_beta",
+      "",
+      "## Principles",
+      "- Run the full suite before declaring done (sessions: sess_alpha, sess_beta).",
+    ].join("\n"),
+  );
+  const provider = new MockProvider();
+  provider.enqueue(mockMessage());
+  const session = makeSession(provider, { cwd: principlesRoot });
+  await session.send("hi");
+  const system = provider.stepCalls[0]?.system ?? "";
+  expect(system).toContain("# Learned principles (promoted from past session retros)");
+  expect(system).toContain("Run the full suite before declaring done");
+});
+
+test("a workspace without retros injects no learned-principles section", async () => {
+  // agentsRoot has AGENTS.md but never grew a .shepherd/retros directory.
+  const provider = new MockProvider();
+  provider.enqueue(mockMessage());
+  const session = makeSession(provider, { cwd: agentsRoot });
+  await session.send("hi");
+  const system = provider.stepCalls[0]?.system ?? "";
+  expect(system).not.toContain("# Learned principles");
 });
 
 test("resumeFrom keeps the session identity and history", async () => {

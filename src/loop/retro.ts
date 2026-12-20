@@ -23,6 +23,10 @@
  * deterministically audits the recorded principles (evidence floor,
  * independence, actionability, structural encodability) and reports debt to
  * prune — "a lean, precise brain outperforms a comprehensive but bloated one."
+ * The promoted principles also reach CODING sessions: loadPromotedPrinciples
+ * injects the evidence-promoted set into the chat system prompt, so lessons
+ * this workspace already paid for steer future work — the learning loop's
+ * other side.
  *
  * Skill proposals feed skill edits: author-a-skill points at .shepherd/retros/
  * so skill changes are built from observed failures, not guesses.
@@ -327,4 +331,71 @@ export function meditateRetros(cwd: string): MeditateFinding[] {
     }
   }
   return findings;
+}
+
+// ── promoted principles reach coding sessions (learning loop, other side) ──
+
+/** Cap for the principles section injected into a chat session's system prompt.
+ * Lean by design — "a lean, precise brain outperforms a comprehensive but
+ * bloated one" — meditate prunes debt, so the promoted set should stay small. */
+export const PRINCIPLES_MAX_CHARS = 2_000;
+
+/**
+ * Load the PROMOTED principles from .shepherd/retros/ — meditate's audit rules,
+ * inverted. A principle is injected into coding sessions only when it passes
+ * every promotion rule the retro system prompt states:
+ *   - actionable: carries a directive once the list marker is stripped;
+ *   - constraint ladder first: NOT structurally encodable — a lesson that can
+ *     be a lint rule, script, metadata flag, or runtime check belongs in
+ *     Environment fixes, never in the injected brain note;
+ *   - evidenced: cites 2+ session ids that EXIST in .shepherd/sessions/
+ *     (fabricated ids do not count — fail closed);
+ *   - independent: one lesson recorded twice is one lesson — the newest
+ *     recording wins (files iterate newest-first, as in collectPriorRetros).
+ *
+ * Deterministic — no model calls — and never throws: a missing, unreadable, or
+ * malformed retros directory yields "". Retro state must never break a chat
+ * session.
+ */
+export function loadPromotedPrinciples(cwd: string, maxChars = PRINCIPLES_MAX_CHARS): string {
+  try {
+    const dir = retrosDir(cwd);
+    if (!fs.existsSync(dir)) return "";
+    // Newest first: filenames are ISO-stamped, so lexicographic descending is
+    // chronological — the newest retros carry the most recent evidence.
+    const files = fs.readdirSync(dir).filter((f) => f.endsWith(".md")).sort().reverse();
+    const knownIds = new Set(listSessions(cwd).map((s) => s.sessionId));
+    const accepted: string[] = [];
+    const seenText = new Set<string>();
+    for (const file of files) {
+      const text = fs.readFileSync(path.join(dir, file), "utf8");
+      for (const principle of principleLines(text)) {
+        const body = principle.replace(/^\s*[-*+]\s+/, "");
+        if (!ACTIONABLE_LINE.test(body)) continue; // not actionable
+        if (STRUCTURAL_KEYWORDS.test(body)) continue; // encodable → Environment fixes, not the brain note
+        const cited = [...principle.matchAll(/[A-Za-z0-9][A-Za-z0-9_-]{7,}/g)].map((m) => m[0]);
+        const uniqueCited = [...new Set(cited.filter((id) => knownIds.has(id)))];
+        if (uniqueCited.length < 2) continue; // unevidenced — promotion requires 2+ known session ids
+        const normalized = principle.toLowerCase().replace(/\s+/g, " ").trim();
+        if (seenText.has(normalized)) continue; // duplicate — newest recording wins
+        seenText.add(normalized);
+        accepted.push(body);
+      }
+    }
+    if (accepted.length === 0) return "";
+    let total = 0;
+    const parts: string[] = [];
+    for (const p of accepted) {
+      const line = `- ${p}`;
+      if (total + line.length > maxChars) {
+        parts.push(`…[${accepted.length - parts.length} principles omitted — cap ${maxChars} chars]…`);
+        break;
+      }
+      parts.push(line);
+      total += line.length;
+    }
+    return parts.join("\n");
+  } catch {
+    return ""; // retro state never breaks a session
+  }
 }

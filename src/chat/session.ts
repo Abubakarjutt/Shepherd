@@ -26,6 +26,7 @@
  *  - permission modes (auto mode, Shift+Tab) + live "always allow" rules
  *    (Claude Code parity — see src/permissions/store.ts)
  *  - AGENTS.md / CLAUDE.md discovery injected into the system prompt
+ *  - promoted retro principles injected into the system prompt (learning loop)
  *  - extra tool executors (MCP server tools) merged with workspace tools
  */
 
@@ -41,6 +42,7 @@ import { LoopGuards } from "../loop/guards";
 import { runAgentTurn } from "../loop/step";
 import type { AgentTurnResult } from "../loop/step";
 import { createTaskTool } from "../loop/task";
+import { loadPromotedPrinciples } from "../loop/retro";
 import type { ToolHookConfig } from "../hooks/tools";
 import { createQuestionTool } from "./question";
 import { createTodoTool } from "./todo";
@@ -226,15 +228,25 @@ export class ChatSession {
     this.messages.push(...(options.resumeFrom?.messages ?? []));
 
     // AGENTS.md / CLAUDE.md discovery (M6): project context is injected under
-    // the chat system prompt, root-first, capped. The skill catalog (name + short
-    // description only) is appended so the agent can decide what to load via
-    // use_skill — full skill content is never preloaded (progressive disclosure).
+    // the chat system prompt, root-first, capped. Promoted retro principles
+    // (the learning loop's other side) are injected the same way —
+    // deterministic, evidence-promoted, capped, and never throws. The skill
+    // catalog (name + short description only) is appended so the agent can
+    // decide what to load via use_skill — full skill content is never preloaded
+    // (progressive disclosure).
     const base = options.systemPrompt ?? CHAT_SYSTEM_PROMPT;
     const context = loadProjectContext(options.cwd);
+    const principles = loadPromotedPrinciples(options.cwd);
     const skills = options.skills ?? [];
     const catalog = buildSkillCatalog(skills);
     const sections = [base];
     if (context.text !== "") sections.push(`# Project context (AGENTS.md / CLAUDE.md)\n${context.text}`);
+    if (principles !== "")
+      sections.push(
+        `# Learned principles (promoted from past session retros)\n` +
+          `Each cites 2+ prior sessions — apply them: this workspace already paid for these lessons.\n` +
+          principles,
+      );
     if (catalog !== "") sections.push(catalog);
     this.system = sections.join("\n\n");
 
