@@ -1,0 +1,4 @@
+{
+  "exclusionRule": "A trial is excluded only for infrastructure failure (provider error, non-completed turn) — recorded with its reason, never silently dropped. Adherence failures are never excluded: they ARE the measurement.",
+  "promotionThreshold": 1.0
+}

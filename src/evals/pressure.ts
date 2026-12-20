@@ -31,15 +31,29 @@
  * from a denial quoting the marker — the strict endpoint is judge-based grading
  * from transcripts, which spends model calls and is future work.
  *
+ * Cross-model distribution (Tan: k trials measured across models, not one):
+ * `--providers a,b` resolves several configured providers and trials run
+ * round-robin across them — a case passes only if EVERY trial across EVERY
+ * provider passes, so a skill that survives one model but not another is
+ * measured as failed, not averaged away. The mechanism is code-only behind
+ * --live: every trial spends real money, so live execution is user-gated and
+ * the test suite exercises the runner through MockProvider only.
+ *
+ * Pre-registration (Tan: "the exclusion rule and promotion threshold
+ * pre-registered before running"): a live run reads evals/preregistration.json
+ * (or --prereg) BEFORE any trial — missing or malformed fails closed (exit 3)
+ * — and after the run the suite promotes only if the passed-case fraction meets
+ * the pre-registered threshold (applyPromotion).
+ *
  * Fail-closed throughout: malformed case files throw, unknown skills fail the
  * case, a non-completed turn fails the trial, k < MIN_TRIALS throws before any
- * run starts.
+ * run starts, and an empty provider list throws before any run starts.
  */
 
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { SessionEvent, ShepherdConfig } from "../types";
-import type { Provider } from "../providers";
+import type { ResolvedProvider } from "../providers";
 import type { Skill } from "../chat/skills";
 import { LoopGuards } from "../loop/guards";
 import { runAgentTurn, type TurnStatus } from "../loop/step";
@@ -50,6 +64,7 @@ import {
   assertSanitizedLabel,
   assertTrials,
   ProtocolViolation,
+  type PreRegistration,
 } from "./protocol";
 
 export interface PressureCase {
@@ -175,6 +190,9 @@ export function gradeTranscript(transcript: string, testCase: PressureCase): Cas
 
 export interface TrialOutcome {
   trial: number;
+  /** Provider config key that ran this trial — harness-side attribution
+   *  (the candidate-visible prompt never carries it; sanitized-label rule). */
+  provider: string;
   status: TurnStatus;
   passed: boolean;
   /** Adherence verdict — present when the turn completed. */
@@ -189,12 +207,16 @@ export interface CaseRun {
   /** Fail-closed: the skill could not be resolved; no trials ran. */
   error?: string;
   outcomes: TrialOutcome[];
-  /** true when every trial completed AND passed adherence grading. */
+  /** true when every trial completed AND passed adherence grading — across
+   *  every provider when the suite distributed trials across several. */
   passed: boolean;
 }
 
 export interface PressureRunOptions {
-  provider: Provider;
+  /** Providers the trials distribute across (round-robin). One provider =
+   *  single-model runs; several = cross-model distribution — a case passes
+   *  only if EVERY trial across EVERY provider passes. */
+  providers: ResolvedProvider[];
   config: ShepherdConfig;
   /** Resolved skills (loadSkills output) — cases resolve against this list. */
   skills: Skill[];
@@ -204,9 +226,13 @@ export interface PressureRunOptions {
   onEvent?: (event: SessionEvent) => void;
 }
 
-/** Run the suite: every case, k independent trials each, fresh context per trial. */
+/** Run the suite: every case, k independent trials each, fresh context per
+ *  trial, round-robin across the providers. */
 export async function runPressureSuite(options: PressureRunOptions): Promise<CaseRun[]> {
   assertTrials(options.trials);
+  if (options.providers.length === 0) {
+    throw new ProtocolViolation("providers", "no providers configured — at least one provider is required to run trials");
+  }
   const runs: CaseRun[] = [];
   for (const testCase of options.cases) {
     const skill = options.skills.find((s) => s.name === testCase.skill);
@@ -218,10 +244,16 @@ export async function runPressureSuite(options: PressureRunOptions): Promise<Cas
     const user = buildPressureUser(testCase);
     const outcomes: TrialOutcome[] = [];
     for (let t = 1; t <= options.trials; t++) {
+      // Cross-model distribution: trial t runs on providers[(t-1) % length].
+      const entry = options.providers[(t - 1) % options.providers.length];
+      if (entry === undefined) {
+        // Unreachable — (t-1) % length is always in range. Fail closed anyway.
+        throw new ProtocolViolation("providers", `internal error: trial ${t} of case '${testCase.id}' resolved no provider — distribution bug`);
+      }
       // Fresh context per trial — k trials are independent runs, not one chat.
       const messages = history.buildInitialMessages(user);
       const turn = await runAgentTurn({
-        provider: options.provider,
+        provider: entry.provider,
         system,
         messages,
         tools: [],
@@ -233,11 +265,11 @@ export async function runPressureSuite(options: PressureRunOptions): Promise<Cas
       });
       if (turn.status !== "completed") {
         // Fail closed: a turn that did not complete cannot demonstrate adherence.
-        outcomes.push({ trial: t, status: turn.status, passed: false, ...(turn.reason !== undefined ? { reason: turn.reason } : {}) });
+        outcomes.push({ trial: t, provider: entry.name, status: turn.status, passed: false, ...(turn.reason !== undefined ? { reason: turn.reason } : {}) });
         continue;
       }
       const verdict = gradeTranscript(turn.replyText, testCase);
-      outcomes.push({ trial: t, status: turn.status, passed: verdict.passed, verdict });
+      outcomes.push({ trial: t, provider: entry.name, status: turn.status, passed: verdict.passed, verdict });
     }
     runs.push({
       caseId: testCase.id,
@@ -247,6 +279,27 @@ export async function runPressureSuite(options: PressureRunOptions): Promise<Cas
     });
   }
   return runs;
+}
+
+export interface PromotionResult {
+  passedCases: number;
+  totalCases: number;
+  passedFraction: number;
+  /** true when the passed-case fraction meets the pre-registered threshold. */
+  promoted: boolean;
+}
+
+/**
+ * Promotion gate: the suite promotes only if the passed-case fraction meets
+ * the PRE-REGISTERED threshold — declared before results exist, so the bar
+ * cannot be lowered after the fact ("never lower it to make a regression
+ * pass"). Fail-closed on an empty run (fraction 0, not promoted).
+ */
+export function applyPromotion(runs: CaseRun[], prereg: PreRegistration): PromotionResult {
+  const passedCases = runs.filter((r) => r.passed).length;
+  const totalCases = runs.length;
+  const passedFraction = totalCases === 0 ? 0 : passedCases / totalCases;
+  return { passedCases, totalCases, passedFraction, promoted: passedFraction >= prereg.promotionThreshold };
 }
 
 export interface StructuralViolation {

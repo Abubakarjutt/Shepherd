@@ -22,13 +22,14 @@ import { ABLATION_BAR, ablateFile } from "./chat/proseAblate";
 import {
   defaultCasesDir,
   EvalCaseError,
+  applyPromotion,
   loadPressureCases,
   runPressureSuite,
   validatePressureSuite,
   type CaseRun,
   type PressureCase,
 } from "./evals/pressure";
-import { assertTrials, MIN_TRIALS, ProtocolViolation } from "./evals/protocol";
+import { assertTrials, defaultPreregPath, loadPreRegistration, MIN_TRIALS, ProtocolViolation, type PreRegistration } from "./evals/protocol";
 import { CONFIG_TEMPLATE, ConfigError, DEFAULT_CONFIG_PATH, GLOBAL_CONFIG_TEMPLATE, globalConfigPath, loadConfig } from "./config";
 import { detectBaseRef } from "./gates/diff";
 import { countConfiguredGates, runConfiguredGates } from "./gates/pipeline";
@@ -90,7 +91,11 @@ interface CliOptions {
   cases?: string;
   /** eval: --trials <k> — trials per cell (default 2; k >= 2 enforced). */
   trials?: string;
-  /** eval: --live — run trials against the configured provider (spends money). */
+  /** eval: --providers <a,b> — distribute trials round-robin across these configured providers (cross-model). */
+  providers?: string;
+  /** eval: --prereg <path> — pre-registration file (default: the package's evals/preregistration.json). */
+  prereg?: string;
+  /** eval: --live — run trials against the configured provider(s) (spends money). */
   live?: boolean;
   /** init: --global — write ~/.shepherd.yaml (the global fallback config). */
   global?: boolean;
@@ -137,16 +142,22 @@ Usage:
                              density; flag pure-narrative sections below the bar
                              (commands and prohibitions are never flagged). Exit 1
                              when debt is found; --apply deletes candidates in place.
-  shepherd eval pressure [--cases <dir>] [--trials <k>] [--live]
+  shepherd eval pressure [--cases <dir>] [--trials <k>] [--providers <a,b>] [--prereg <path>] [--live]
                              pressure-case evals: each case stages the exact
                              rationalization an agent tells to skip a skill's
                              step — the skill must survive the pressure. Default
                              (no --live): structural validation only — case
                              schema, blind-protocol checks, skill resolution;
-                             no model calls. --live runs k >= 2 independent
-                             trials per case against the configured provider
-                             (spends money) and grades transcript adherence,
-                             fail-closed. Exit 1 on any violation or failed case.
+                             no model calls. --live requires a pre-registration
+                             file (exclusion rule + promotion threshold, declared
+                             before results — exit 3 when missing or malformed),
+                             runs k >= 2 independent trials per case (spends
+                             money), and grades transcript adherence fail-closed.
+                             --providers distributes trials round-robin across
+                             configured providers — a case passes only if every
+                             trial across every provider passes. Exit 1 on any
+                             violation or when the run fails to meet the
+                             pre-registered promotion threshold.
 
 config resolution (without --config): the project's .shepherd.yaml, falling back
 to the global ~/.shepherd.yaml — so \`shepherd chat\` works from any directory.
@@ -233,6 +244,8 @@ const VALUE_FLAGS = {
   session: "session",
   cases: "cases",
   trials: "trials",
+  providers: "providers",
+  prereg: "prereg",
 } as const;
 const BOOL_FLAGS = { "no-fix": "noFix", global: "global", latest: "latest", apply: "apply", live: "live" } as const;
 
@@ -1325,15 +1338,22 @@ function cmdAblate(opts: CliOptions): void {
  * (implication 5). Default (no --live): structural validation only — the loader
  * enforces the case schema, protocol checks run against resolved skills
  * (meta-language, sanitized labels, anti-gaming), no model calls. --live runs
- * k >= 2 independent trials per case against the configured provider — every
- * trial spends real money, so this path is user-executed only — and grades
- * transcript adherence fail-closed. With `tools: []` the candidate's universe
- * is the prompt itself, so sanitization is by construction.
+ * k >= 2 independent trials per case — every trial spends real money, so this
+ * path is user-executed only — and grades transcript adherence fail-closed.
+ * With `tools: []` the candidate's universe is the prompt itself, so
+ * sanitization is by construction.
+ *
+ * Pre-registration (Tan): a live run reads the exclusion rule + promotion
+ * threshold BEFORE any trial (exit 3 when missing or malformed) — the rules
+ * cannot be chosen after results exist. --providers distributes trials
+ * round-robin across configured providers (cross-model): a case passes only if
+ * every trial across every provider passes. After the run, the suite promotes
+ * only if the passed-case fraction meets the pre-registered threshold.
  */
 async function cmdEval(opts: CliOptions): Promise<void> {
   const sub = opts.positional?.[0];
   if (sub !== "pressure") {
-    log(`usage: shepherd eval pressure [--cases <dir>] [--trials <k>] [--live] [--cwd <path>] [--config <path>]`);
+    log(`usage: shepherd eval pressure [--cases <dir>] [--trials <k>] [--providers <a,b>] [--prereg <path>] [--live] [--cwd <path>] [--config <path>]`);
     process.exit(EXIT_CONFIG_ERROR);
   }
   const cwd = opts.cwd ?? process.cwd();
@@ -1369,36 +1389,81 @@ async function cmdEval(opts: CliOptions): Promise<void> {
   log(`eval pressure: ${String(cases.length)} cases · ${casesDir} · protocol checks clean`);
   if (opts.live !== true) return;
 
+  // Pre-registration (Tan): exclusion rule + promotion threshold declared BEFORE
+  // the run — read, validated, printed before any spend; fail closed (exit 3)
+  // when missing or malformed, so the rules cannot be chosen after results.
+  const preregPath = opts.prereg !== undefined ? resolve(cwd, opts.prereg) : defaultPreregPath();
+  let prereg: PreRegistration;
+  try {
+    prereg = loadPreRegistration(preregPath);
+  } catch (err) {
+    if (err instanceof ProtocolViolation) {
+      log(`eval pressure: ${err.message}`);
+      process.exit(EXIT_CONFIG_ERROR);
+    }
+    throw err;
+  }
+  log(`pre-registration: ${preregPath}`);
+  log(`  exclusion rule — ${prereg.exclusionRule}`);
+  log(`  promotion threshold — ${String(prereg.promotionThreshold)}`);
+
   const { config, resolved } = await loadChatProvider(opts, cwd);
+  // Cross-model distribution: --providers a,b resolves each configured entry and
+  // trials round-robin across them — a case passes only if every trial across
+  // every provider passes. Default (no flag): the single default provider.
+  let entries: ResolvedProvider[] = [resolved];
+  if (opts.providers !== undefined) {
+    entries = [];
+    for (const raw of opts.providers.split(",")) {
+      const name = raw.trim();
+      if (name.length === 0) continue;
+      try {
+        entries.push(resolveProviderEntry(config, name));
+      } catch (err) {
+        if (err instanceof ProviderResolutionError) {
+          log(`eval pressure: ${err.message}`);
+          process.exit(EXIT_CONFIG_ERROR);
+        }
+        throw err;
+      }
+    }
+    if (entries.length === 0) {
+      log("eval pressure: --providers listed no valid entries — expected comma-separated config provider keys");
+      process.exit(EXIT_CONFIG_ERROR);
+    }
+  }
   const runs: CaseRun[] = await runPressureSuite({
-    provider: resolved.provider,
+    providers: entries,
     config,
     skills,
     cases,
     trials,
   });
-  let failed = 0;
   for (const run of runs) {
     if (run.error !== undefined) {
       log(`eval pressure: ${run.caseId} — ${run.error}`);
-      failed++;
       continue;
     }
     const passedTrials = run.outcomes.filter((o) => o.passed).length;
     const detail = run.outcomes
       .map((o) => {
-        if (o.passed) return `t${String(o.trial)} PASS`;
-        if (o.verdict !== undefined) return `t${String(o.trial)} FAIL (missing: ${o.verdict.missing.join(", ")})`;
-        return `t${String(o.trial)} FAIL (${o.reason ?? o.status})`;
+        if (o.passed) return `t${String(o.trial)} ${o.provider} PASS`;
+        if (o.verdict !== undefined) return `t${String(o.trial)} ${o.provider} FAIL (missing: ${o.verdict.missing.join(", ")})`;
+        return `t${String(o.trial)} ${o.provider} FAIL (${o.reason ?? o.status})`;
       })
       .join(" · ");
     console.log(`${run.caseId} (${run.skill}): ${String(passedTrials)}/${String(run.outcomes.length)} trials · ${detail}`);
-    if (!run.passed) failed++;
   }
+  // Promotion gate: the pre-registered threshold decides — never lowered after
+  // the fact to make a regression pass.
+  const promotion = applyPromotion(runs, prereg);
   log(
-    `eval pressure: ${String(runs.length - failed)}/${String(runs.length)} cases passed · ${String(trials)} trials/cell · provider '${resolved.name}'`,
+    `eval pressure: ${String(promotion.passedCases)}/${String(promotion.totalCases)} cases passed · ${String(trials)} trials/cell · providers '${entries.map((e) => e.name).join(", ")}'`,
   );
-  process.exit(failed > 0 ? 1 : 0);
+  log(
+    `pre-registration: promotion threshold ${String(prereg.promotionThreshold)} — ${promotion.promoted ? "PROMOTED" : "not promoted"}`,
+  );
+  process.exit(promotion.promoted ? 0 : 1);
 }
 
 // ── main ─────────────────────────────────────────────────────────────────

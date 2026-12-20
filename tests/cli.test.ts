@@ -563,6 +563,28 @@ test("eval pressure rejects k < 2 trials before any run (exit 3)", async () => {
   expect(stderr).toContain("k >= 2");
 });
 
+test("eval pressure --live fails closed when the pre-registration file is missing (exit 3)", async () => {
+  // The pre-registration check runs BEFORE config/provider resolution — a live
+  // run with no declared exclusion rule/threshold costs nothing and never starts.
+  const { exitCode, stderr } = await runEvalCli([
+    "eval", "pressure", "--live", "--prereg", join(tmpdir(), "shepherd-no-such-prereg.json"),
+  ]);
+  expect(exitCode).toBe(EXIT_CONFIG_ERROR);
+  expect(stderr).toContain("preregistration");
+  expect(stderr).not.toContain("config error");
+});
+
+test("eval pressure --live reads the shipped pre-registration before config (ordering proof)", async () => {
+  // Isolated HOME + empty ws: the shipped default prereg loads and is printed,
+  // THEN config resolution fails closed (exit 3). Proves rules are read — and
+  // the shipped fixture is valid — before any provider is touched (no spend).
+  const { exitCode, stderr } = await runEvalCli(["eval", "pressure", "--live"]);
+  expect(exitCode).toBe(EXIT_CONFIG_ERROR);
+  expect(stderr).toContain("pre-registration:");
+  expect(stderr).toContain("promotion threshold");
+  expect(stderr).toContain("config error");
+});
+
 test("eval with an unknown subcommand prints usage and exits 3", async () => {
   const { exitCode, stderr } = await runCli(["eval", "foo"]);
   expect(exitCode).toBe(EXIT_CONFIG_ERROR);

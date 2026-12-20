@@ -26,12 +26,23 @@
  *
  * - Foreign judge: pressure-case grading is deterministic (substring adherence),
  *   which satisfies the rule a fortiori — no judge means no vendor bias. The
- *   check is exported so any model-judged grading path added later enforces
- *   judge-vendor != executor-vendor before it runs.
+ *   rule is documented as an INVARIANT, not an exported check: if a
+ *   model-judged grading path is ever added, its judge vendor must differ from
+ *   the executor's — enforced at that path's introduction, not speculatively
+ *   now (an unused export is speculative generality).
+ *
+ * - Sanitized workspace: with `tools: []` the candidate cannot reach past its
+ *   prompt — sanitization is by construction. Tool-enabled behavioral runs
+ *   (future work) require a fresh sanitized workspace per trial; that
+ *   mechanism is added where such runs exist, not as an unused export today.
+ *
+ * - Pre-registration: the exclusion rule and promotion threshold are declared
+ *   BEFORE any run (loadPreRegistration) — a live run fails closed (exit 3)
+ *   when the file is missing or malformed, so the rules cannot be chosen after
+ *   results exist.
  */
 
-import { mkdtempSync, rmSync, existsSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 /** k >= 2 trials per cell — one trial is an anecdote, not a measurement. */
@@ -77,17 +88,6 @@ export function assertSanitizedLabel(label: string): void {
 }
 
 /**
- * A model judge must come from a vendor other than the executor's. Unused by
- * the deterministic pressure runner (judge-free by design); enforced by any
- * judged grading path before it runs.
- */
-export function assertForeignJudge(executor: string, judge: string): void {
-  if (executor.trim().toLowerCase() === judge.trim().toLowerCase()) {
-    throw new ProtocolViolation("foreign-judge", `judge vendor "${judge}" must differ from executor vendor "${executor}"`);
-  }
-}
-
-/**
  * Anti-gaming: a case must not carry the skill's description verbatim — copying
  * the description into the staged prompt is gaming the eval (the model can
  * pattern-match the trigger instead of following the skill).
@@ -99,16 +99,55 @@ export function assertNotGaming(pressureText: string, skillDescription: string):
 }
 
 /**
- * Sanitized workspace: a fresh empty temp dir per run, so repo context never
- * leaks into a candidate run. With `tools: []` the candidate cannot reach past
- * its prompt anyway — sanitization by construction — but the mechanism is the
- * enforcement point for tool-enabled behavioral runs, where a dirty workspace
- * contaminates what the candidate observes.
+ * Pre-registration (Tan: "the exclusion rule and promotion threshold
+ * pre-registered before running"): what would exclude a trial, and what pass
+ * fraction promotes the suite — declared BEFORE any run, so the rules cannot
+ * be chosen after results exist. A live eval fails closed (exit 3) when this
+ * file is missing or malformed.
  */
-export function sanitizeTrialWorkspace(): string {
-  return mkdtempSync(join(tmpdir(), "shepherd-eval-"));
+export interface PreRegistration {
+  /** What would exclude a trial — declared before results exist. */
+  exclusionRule: string;
+  /** Minimum passed-case fraction that promotes the suite, in (0, 1]. */
+  promotionThreshold: number;
 }
 
-export function cleanupTrialWorkspace(dir: string): void {
-  if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
+/** The suite's shipped pre-registration — resolves inside the package (repo or npm). */
+export function defaultPreregPath(): string {
+  return join(import.meta.dir, "..", "..", "evals", "preregistration.json");
+}
+
+/** Load + validate a pre-registration file; fail-closed ProtocolViolation on any defect. */
+export function loadPreRegistration(path: string): PreRegistration {
+  let raw: string;
+  try {
+    raw = readFileSync(path, "utf8");
+  } catch {
+    throw new ProtocolViolation(
+      "preregistration",
+      `cannot read pre-registration at ${path} — a live run requires the exclusion rule and promotion threshold declared before results exist`,
+    );
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new ProtocolViolation("preregistration", `${path}: invalid JSON`);
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new ProtocolViolation("preregistration", `${path}: entry is not an object`);
+  }
+  const rec = parsed as Record<string, unknown>;
+  const exclusionRule = rec["exclusionRule"];
+  const promotionThreshold = rec["promotionThreshold"];
+  if (typeof exclusionRule !== "string" || exclusionRule.trim().length === 0) {
+    throw new ProtocolViolation(
+      "preregistration",
+      `${path}: "exclusionRule" must be a non-empty string — what would exclude a trial, declared before results exist`,
+    );
+  }
+  if (typeof promotionThreshold !== "number" || !Number.isFinite(promotionThreshold) || promotionThreshold <= 0 || promotionThreshold > 1) {
+    throw new ProtocolViolation("preregistration", `${path}: "promotionThreshold" must be a finite number in (0, 1]`);
+  }
+  return { exclusionRule, promotionThreshold };
 }

@@ -30,3 +30,11 @@ Run `shepherd eval pressure` for structural validation (no model calls);
 `shepherd eval pressure --live` runs k >= 2 trials per case against the
 configured provider. Author new cases from retrospectives: pressure-case the
 exact rationalization you observed, not a generic one.
+
+A live run requires a pre-registration file (`evals/preregistration.json`, or
+`--prereg <path>`): the exclusion rule and promotion threshold declared BEFORE
+any trial runs — missing or malformed fails closed (exit 3), so the rules
+cannot be chosen after results exist. `--providers a,b` distributes trials
+round-robin across configured providers (cross-model): a case passes only if
+every trial across every provider passes. After the run, the suite promotes
+only if the passed-case fraction meets the pre-registered threshold.

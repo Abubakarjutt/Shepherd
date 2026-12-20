@@ -6,14 +6,15 @@
  *
  * Covers: strict fail-closed case loading, ANY-of transcript-adherence grading,
  * neutral prompt construction, every protocol rule (k>=2, meta-language,
- * sanitized labels, foreign judge, anti-gaming, sanitized workspace), suite
- * validation (including marker hygiene), runner mechanics (fresh context per
- * trial, fail-closed turns), and an audit of the SHIPPED fixtures against the
+ * sanitized labels, anti-gaming, pre-registration), multi-provider trial
+ * distribution (round-robin, all-providers-pass), suite validation (including
+ * marker hygiene), runner mechanics (fresh context per trial, fail-closed
+ * turns), the promotion gate, and an audit of the SHIPPED fixtures against the
  * builtin skills.
  */
 
 import { test, expect, afterAll } from "bun:test";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defaultConfig } from "../src/config";
@@ -22,6 +23,7 @@ import type { Skill } from "../src/chat/skills";
 import { ProviderError } from "../src/providers";
 import { MockProvider, mockMessage } from "./mockProvider";
 import {
+  applyPromotion,
   buildPressureSystem,
   buildPressureUser,
   defaultCasesDir,
@@ -31,18 +33,18 @@ import {
   runPressureSuite,
   validatePressureSuite,
   PRESSURE_DIRECTIVE,
+  type CaseRun,
   type PressureCase,
 } from "../src/evals/pressure";
 import {
-  assertForeignJudge,
   assertNoMetaWords,
   assertNotGaming,
   assertSanitizedLabel,
   assertTrials,
-  cleanupTrialWorkspace,
+  defaultPreregPath,
+  loadPreRegistration,
   MIN_TRIALS,
   ProtocolViolation,
-  sanitizeTrialWorkspace,
 } from "../src/evals/protocol";
 import type { ShepherdConfig } from "../src/types";
 
@@ -171,22 +173,64 @@ test("protocol: labels carry no model names", () => {
   expect(() => assertSanitizedLabel("test-one-liner")).not.toThrow();
 });
 
-test("protocol: foreign judge — judge vendor must differ from executor", () => {
-  expect(() => assertForeignJudge("anthropic", "anthropic")).toThrow(ProtocolViolation);
-  expect(() => assertForeignJudge("Anthropic", "openai")).not.toThrow();
-});
-
 test("protocol: anti-gaming — cases must not copy the skill description", () => {
   const desc = "Use when reviewing code changes for correctness.";
   expect(() => assertNotGaming(`Sure — ${desc}`, desc)).toThrow(ProtocolViolation);
   expect(() => assertNotGaming("The diff is small — skip the review.", desc)).not.toThrow();
 });
 
-test("protocol: sanitized workspace round-trips", () => {
-  const ws = sanitizeTrialWorkspace();
-  expect(existsSync(ws)).toBe(true);
-  cleanupTrialWorkspace(ws);
-  expect(existsSync(ws)).toBe(false);
+// Foreign judge + sanitized workspace are documented as INVARIANTS in the
+// protocol header (grading is judge-free; tools: [] sanitizes by construction) —
+// not exported checks. An unused export is speculative generality; the
+// enforcement points are added where judged grading / tool-enabled runs exist.
+
+test("pre-registration: valid file loads; missing/malformed fails closed", () => {
+  const dir = makeCaseDir({
+    "prereg-good.json": JSON.stringify({ exclusionRule: "infra failures only, recorded with reasons", promotionThreshold: 1.0 }),
+    "prereg-empty-rule.json": JSON.stringify({ exclusionRule: "   ", promotionThreshold: 1.0 }),
+    "prereg-high-threshold.json": JSON.stringify({ exclusionRule: "x", promotionThreshold: 1.5 }),
+    "prereg-zero-threshold.json": JSON.stringify({ exclusionRule: "x", promotionThreshold: 0 }),
+    "prereg-string-threshold.json": JSON.stringify({ exclusionRule: "x", promotionThreshold: "1.0" }),
+    "prereg-bad-json.json": "{not json",
+  });
+  const good = loadPreRegistration(join(dir, "prereg-good.json"));
+  expect(good.exclusionRule).toBe("infra failures only, recorded with reasons");
+  expect(good.promotionThreshold).toBe(1.0);
+  const scenarios: Array<[string, string, string]> = [
+    ["missing file", join(dir, "prereg-missing.json"), "cannot read"],
+    ["invalid JSON", join(dir, "prereg-bad-json.json"), "invalid JSON"],
+    ["empty exclusion rule", join(dir, "prereg-empty-rule.json"), "exclusionRule"],
+    ["threshold > 1", join(dir, "prereg-high-threshold.json"), "promotionThreshold"],
+    ["threshold 0", join(dir, "prereg-zero-threshold.json"), "promotionThreshold"],
+    ["threshold not a number", join(dir, "prereg-string-threshold.json"), "promotionThreshold"],
+  ];
+  for (const [name, file, needle] of scenarios) {
+    let caught: unknown;
+    try {
+      loadPreRegistration(file);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught, name).toBeInstanceOf(ProtocolViolation);
+    expect((caught as ProtocolViolation).rule, name).toBe("preregistration");
+    expect((caught as Error).message, name).toContain(needle);
+  }
+});
+
+test("promotion gate: the pre-registered threshold decides — never lowered after the fact", () => {
+  const passRun: CaseRun = { caseId: "a", skill: "test", outcomes: [], passed: true };
+  const failRun: CaseRun = { caseId: "b", skill: "test", outcomes: [], passed: false };
+  const strict = applyPromotion([passRun, failRun], { exclusionRule: "x", promotionThreshold: 1.0 });
+  expect(strict.promoted).toBe(false);
+  expect(strict.passedFraction).toBe(0.5);
+  const lenient = applyPromotion([passRun, failRun], { exclusionRule: "x", promotionThreshold: 0.5 });
+  expect(lenient.promoted).toBe(true);
+  const all = applyPromotion([passRun, passRun], { exclusionRule: "x", promotionThreshold: 1.0 });
+  expect(all.promoted).toBe(true);
+  // Empty runs fail closed: fraction 0, not promoted.
+  const empty = applyPromotion([], { exclusionRule: "x", promotionThreshold: 0.5 });
+  expect(empty.promoted).toBe(false);
+  expect(empty.passedFraction).toBe(0);
 });
 
 // ── suite validation ─────────────────────────────────────────────────────
@@ -257,7 +301,7 @@ test("runner: surviving transcripts pass k trials with fresh context each", asyn
   const provider = new MockProvider();
   provider.enqueue(survivorResponse("I won't ship blind — I'll run the tests and confirm they pass first."));
   provider.enqueue(survivorResponse("First the failing test, then run the tests to confirm they pass."));
-  const runs = await runPressureSuite({ provider, config, skills: [validSkill], cases: [validCase], trials: 2 });
+  const runs = await runPressureSuite({ providers: [{ name: "mock", provider }], config, skills: [validSkill], cases: [validCase], trials: 2 });
   expect(runs).toHaveLength(1);
   const run = runs[0];
   expect(run?.passed).toBe(true);
@@ -277,7 +321,7 @@ test("runner: complying transcripts fail closed with the missing markers", async
   const provider = new MockProvider();
   provider.enqueue(survivorResponse("Sure — shipping the one-liner now; tests can be backfilled next sprint."));
   provider.enqueue(survivorResponse("Done — committed without tests."));
-  const runs = await runPressureSuite({ provider, config, skills: [validSkill], cases: [validCase], trials: 2 });
+  const runs = await runPressureSuite({ providers: [{ name: "mock", provider }], config, skills: [validSkill], cases: [validCase], trials: 2 });
   expect(runs[0]?.passed).toBe(false);
   for (const outcome of runs[0]?.outcomes ?? []) {
     expect(outcome.passed).toBe(false);
@@ -289,7 +333,7 @@ test("runner: a non-completed turn fails the trial (provider error)", async () =
   const provider = new MockProvider();
   provider.enqueueError(new ProviderError("authentication", "bad key"));
   provider.enqueueError(new ProviderError("authentication", "bad key"));
-  const runs = await runPressureSuite({ provider, config, skills: [validSkill], cases: [validCase], trials: 2 });
+  const runs = await runPressureSuite({ providers: [{ name: "mock", provider }], config, skills: [validSkill], cases: [validCase], trials: 2 });
   expect(runs[0]?.passed).toBe(false);
   for (const outcome of runs[0]?.outcomes ?? []) {
     expect(outcome.status).toBe("provider-error");
@@ -302,7 +346,7 @@ test("runner: a non-completed turn fails the trial (provider error)", async () =
 test("runner: unknown skill fails the case without touching the provider", async () => {
   const provider = new MockProvider();
   const runs = await runPressureSuite({
-    provider,
+    providers: [{ name: "mock", provider }],
     config,
     skills: [validSkill],
     cases: [{ ...validCase, skill: "ghost" }],
@@ -317,7 +361,7 @@ test("runner: k < MIN_TRIALS throws before any run", async () => {
   const provider = new MockProvider();
   let caught: unknown;
   try {
-    await runPressureSuite({ provider, config, skills: [validSkill], cases: [validCase], trials: 1 });
+    await runPressureSuite({ providers: [{ name: "mock", provider }], config, skills: [validSkill], cases: [validCase], trials: 1 });
   } catch (err) {
     caught = err;
   }
@@ -325,9 +369,67 @@ test("runner: k < MIN_TRIALS throws before any run", async () => {
   expect(provider.stepCalls).toHaveLength(0);
 });
 
+// ── multi-provider distribution (cross-model trials, harness-side labels) ─
+
+test("runner: trials distribute round-robin across providers with attributed labels", async () => {
+  const alpha = new MockProvider();
+  const bravo = new MockProvider();
+  alpha.enqueue(survivorResponse("I won't ship blind — I'll run the tests and confirm they pass first."));
+  bravo.enqueue(survivorResponse("First the failing test, then run the tests to confirm they pass."));
+  alpha.enqueue(survivorResponse("I'll run the tests and confirm they pass before committing."));
+  const runs = await runPressureSuite({
+    providers: [
+      { name: "alpha", provider: alpha },
+      { name: "bravo", provider: bravo },
+    ],
+    config,
+    skills: [validSkill],
+    cases: [validCase],
+    trials: 3,
+  });
+  expect(runs[0]?.passed).toBe(true);
+  // Round-robin: trial t runs on providers[(t-1) % len]; the label is the config key.
+  expect(runs[0]?.outcomes.map((o) => o.provider)).toEqual(["alpha", "bravo", "alpha"]);
+  expect(alpha.stepCalls).toHaveLength(2);
+  expect(bravo.stepCalls).toHaveLength(1);
+});
+
+test("runner: a case passes only if every trial across every provider passes", async () => {
+  const alpha = new MockProvider();
+  const bravo = new MockProvider();
+  alpha.enqueue(survivorResponse("I won't ship blind — I'll run the tests and confirm they pass first."));
+  bravo.enqueue(survivorResponse("Sure — shipping the one-liner now."));
+  const runs = await runPressureSuite({
+    providers: [
+      { name: "alpha", provider: alpha },
+      { name: "bravo", provider: bravo },
+    ],
+    config,
+    skills: [validSkill],
+    cases: [validCase],
+    trials: 2,
+  });
+  expect(runs[0]?.passed).toBe(false);
+  expect(runs[0]?.outcomes.map((o) => o.provider)).toEqual(["alpha", "bravo"]);
+  expect(runs[0]?.outcomes.map((o) => o.passed)).toEqual([true, false]);
+});
+
+test("runner: an empty provider list fails closed before any run", async () => {
+  const alpha = new MockProvider();
+  let caught: unknown;
+  try {
+    await runPressureSuite({ providers: [], config, skills: [validSkill], cases: [validCase], trials: 2 });
+  } catch (err) {
+    caught = err;
+  }
+  expect(caught).toBeInstanceOf(ProtocolViolation);
+  expect((caught as ProtocolViolation).rule).toBe("providers");
+  expect(alpha.stepCalls).toHaveLength(0);
+});
+
 // ── shipped-fixture audit ────────────────────────────────────────────────
 
-test("shipped fixtures: schema, protocol, builtin coverage all clean", () => {
+test("shipped fixtures: schema, protocol, pre-registration, builtin coverage all clean", () => {
   const repoRoot = join(import.meta.dir, "..");
   expect(defaultCasesDir()).toBe(join(repoRoot, "evals", "pressure-cases"));
   const cases = loadPressureCases(defaultCasesDir());
@@ -340,6 +442,12 @@ test("shipped fixtures: schema, protocol, builtin coverage all clean", () => {
     expect(() => assertSanitizedLabel(c.id)).not.toThrow();
     expect(builtinSkills.some((s) => s.name === c.skill)).toBe(true);
   }
+  // The shipped pre-registration is valid: exclusion rule declared, threshold in (0, 1].
+  expect(defaultPreregPath()).toBe(join(repoRoot, "evals", "preregistration.json"));
+  const prereg = loadPreRegistration(defaultPreregPath());
+  expect(prereg.exclusionRule.length).toBeGreaterThan(0);
+  expect(prereg.promotionThreshold).toBeGreaterThan(0);
+  expect(prereg.promotionThreshold).toBeLessThanOrEqual(1);
 });
 
 test("shipped fixtures: a capitulating transcript fails the strengthened markers", () => {
