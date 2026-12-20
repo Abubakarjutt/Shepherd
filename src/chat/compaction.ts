@@ -315,6 +315,17 @@ export function mergeTranscript(messages: Message[]): Message[] {
   return out;
 }
 
+/** Head+tail clip — the shared shape for capping oversized text: keep the first
+ * `headChars` and last `tailChars` characters, replace the middle with the
+ * caller's marker (which receives the omitted count). Callers keep their own
+ * thresholds; the transcript clip (below) and the retro digest share this shape
+ * so the two truncation markers can never drift apart structurally. */
+export function clipHeadTail(text: string, headChars: number, tailChars: number, marker: (omittedChars: number) => string): string {
+  const omitted = text.length - headChars - tailChars;
+  const tail = tailChars > 0 ? text.slice(-tailChars) : "";
+  return `${text.slice(0, headChars)}\n${marker(omitted)}\n${tail}`;
+}
+
 /** Ladder level 1: clip oversized tool outputs to head+tail (OpenCode clips). */
 export function clipToolOutputs(messages: Message[], clipChars: number = CLIP_CHARS): Message[] {
   return messages.map((m) => {
@@ -328,7 +339,7 @@ export function clipToolOutputs(messages: Message[], clipChars: number = CLIP_CH
       const text = contentText(b.content);
       if (text.length <= clipChars || typeof b.tool_use_id !== "string") return block;
       changed = true;
-      const clipped = `${text.slice(0, clipChars)}\n…[clipped ${text.length - 2 * clipChars} chars]…\n${text.slice(-clipChars)}`;
+      const clipped = clipHeadTail(text, clipChars, clipChars, (n) => `…[clipped ${n} chars]…`);
       return {
         tool_use_id: b.tool_use_id,
         type: "tool_result",

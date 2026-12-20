@@ -552,3 +552,21 @@ test("eval with an unknown subcommand prints usage and exits 3", async () => {
   expect(exitCode).toBe(EXIT_CONFIG_ERROR);
   expect(stderr).toContain("usage: shepherd eval pressure");
 });
+
+test("usage help lists every dispatched command (COMMANDS/HELP drift guard)", async () => {
+  // The command list is read from the live source (COMMANDS in src/index.ts),
+  // so a command dispatched without a HELP entry fails here — the two edit
+  // sites for "add a command" cannot drift.
+  const src = readFileSync(join(repoRoot, "src/index.ts"), "utf8");
+  const m = /const COMMANDS = \[([^\]]*)\] as const/.exec(src);
+  if (m === null) throw new Error("COMMANDS list not found in src/index.ts");
+  const commands = [...m[1]!.matchAll(/"([a-z-]+)"/g)].map((x) => x[1]!);
+  expect(commands.length).toBeGreaterThan(0);
+
+  // Unknown command → usage path (exit 3, HELP on stderr; stdin is not a TTY).
+  const { exitCode, stderr } = await runCli(["not-a-command"]);
+  expect(exitCode).toBe(EXIT_CONFIG_ERROR);
+  for (const cmd of commands) {
+    expect(stderr, `HELP is missing "shepherd ${cmd}"`).toContain(`shepherd ${cmd}`);
+  }
+});

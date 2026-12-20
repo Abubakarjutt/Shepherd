@@ -25,11 +25,10 @@ import {
   loadPressureCases,
   runPressureSuite,
   validatePressureSuite,
-  MIN_TRIALS,
   type CaseRun,
   type PressureCase,
 } from "./evals/pressure";
-import { assertTrials, ProtocolViolation } from "./evals/protocol";
+import { assertTrials, MIN_TRIALS, ProtocolViolation } from "./evals/protocol";
 import { CONFIG_TEMPLATE, ConfigError, DEFAULT_CONFIG_PATH, GLOBAL_CONFIG_TEMPLATE, globalConfigPath, loadConfig } from "./config";
 import { detectBaseRef } from "./gates/diff";
 import { countConfiguredGates, runConfiguredGates } from "./gates/pipeline";
@@ -59,8 +58,14 @@ import type {
   Verdict,
 } from "./types";
 
+/** Every command the CLI dispatches — the single source of truth: the CliOptions
+ * cmd union, parseArgs, and the runner table all key off this list, so adding a
+ * command is one edit here (the `Command` type then forces the runner entry). */
+const COMMANDS = ["gate", "init", "override", "audit", "chat", "index", "lint-skills", "retro", "ablate", "eval"] as const;
+type Command = (typeof COMMANDS)[number];
+
 interface CliOptions {
-  cmd: "gate" | "init" | "override" | "audit" | "chat" | "index" | "lint-skills" | "retro" | "ablate" | "eval" | "help";
+  cmd: Command | "help";
   config?: string;
   sandbox?: "docker" | "local";
   image?: string;
@@ -212,12 +217,28 @@ function log(msg: string): void {
 
 // ── Arg parsing ──────────────────────────────────────────────────────────
 
+/** Flag → CliOptions field. Value flags consume the next argv token (or the
+ * `--flag=value` form); boolean flags are presence-only. A new flag is one row
+ * here, not a new if-branch in parseArgs. `sandbox` is handled separately —
+ * it validates its value. */
+const VALUE_FLAGS = {
+  config: "config",
+  cwd: "cwd",
+  "json-out": "jsonOut",
+  image: "image",
+  approver: "approver",
+  run: "run",
+  print: "print",
+  resume: "resume",
+  session: "session",
+  cases: "cases",
+  trials: "trials",
+} as const;
+const BOOL_FLAGS = { "no-fix": "noFix", global: "global", latest: "latest", apply: "apply", live: "live" } as const;
+
 function parseArgs(argv: string[]): CliOptions {
   const first = argv[0];
-  const cmd =
-    first === "gate" || first === "init" || first === "override" || first === "audit" || first === "chat" || first === "index" || first === "lint-skills" || first === "retro" || first === "ablate" || first === "eval"
-      ? first
-      : "help";
+  const cmd = COMMANDS.find((c) => c === first) ?? "help";
   const opts: CliOptions = { cmd, positional: [] };
 
   const flags = new Map<string, string>();
@@ -243,22 +264,12 @@ function parseArgs(argv: string[]): CliOptions {
     }
   }
 
-  if (flags.has("config")) opts.config = flags.get("config");
-  if (flags.has("cwd")) opts.cwd = flags.get("cwd");
-  if (flags.has("json-out")) opts.jsonOut = flags.get("json-out");
-  if (flags.has("no-fix")) opts.noFix = true;
-  if (flags.has("global")) opts.global = true;
-  if (flags.has("image")) opts.image = flags.get("image");
-  if (flags.has("approver")) opts.approver = flags.get("approver");
-  if (flags.has("run")) opts.run = flags.get("run");
-  if (flags.has("latest")) opts.latest = true;
-  if (flags.has("print")) opts.print = flags.get("print");
-  if (flags.has("resume")) opts.resume = flags.get("resume");
-  if (flags.has("session")) opts.session = flags.get("session");
-  if (flags.has("apply")) opts.apply = true;
-  if (flags.has("cases")) opts.cases = flags.get("cases");
-  if (flags.has("trials")) opts.trials = flags.get("trials");
-  if (flags.has("live")) opts.live = true;
+  for (const [flag, field] of Object.entries(VALUE_FLAGS)) {
+    if (flags.has(flag)) opts[field] = flags.get(flag);
+  }
+  for (const [flag, field] of Object.entries(BOOL_FLAGS)) {
+    if (flags.has(flag)) opts[field] = true;
+  }
   if (flags.has("sandbox")) {
     const v = flags.get("sandbox");
     if (v !== "docker" && v !== "local") {
@@ -1388,50 +1399,35 @@ async function cmdEval(opts: CliOptions): Promise<void> {
 
 // ── main ─────────────────────────────────────────────────────────────────
 
+/** Command → runner. Record<Command, …> is exhaustively typed: a command in
+ * COMMANDS without a runner here is a compile error, so the dispatch table and
+ * the command list cannot drift apart. */
+const RUNNERS: Record<Command, (opts: CliOptions) => Promise<void> | void> = {
+  gate: cmdGate,
+  init: cmdInit,
+  override: (opts) => cmdOverride(opts, opts.positional ?? []),
+  audit: cmdAudit,
+  index: (opts) => cmdIndex(opts, opts.positional ?? []),
+  "lint-skills": cmdLintSkills,
+  retro: cmdRetro,
+  ablate: cmdAblate,
+  eval: cmdEval,
+  chat: (opts) => (opts.print !== undefined ? cmdChatPrint(opts) : cmdChat(opts)),
+};
+
 async function main(): Promise<void> {
   const opts = parseArgs(process.argv.slice(2));
-  switch (opts.cmd) {
-    case "gate":
-      await cmdGate(opts);
-      break;
-    case "init":
-      cmdInit(opts);
-      break;
-    case "override":
-      cmdOverride(opts, opts.positional ?? []);
-      break;
-    case "audit":
-      cmdAudit(opts);
-      break;
-    case "index":
-      await cmdIndex(opts, opts.positional ?? []);
-      break;
-    case "lint-skills":
-      cmdLintSkills(opts);
-      break;
-    case "retro":
-      await cmdRetro(opts);
-      break;
-    case "ablate":
-      cmdAblate(opts);
-      break;
-    case "eval":
-      await cmdEval(opts);
-      break;
-    case "chat":
-      if (opts.print !== undefined) await cmdChatPrint(opts);
-      else await cmdChat(opts);
-      break;
-    default:
-      // Bare invocation on a TTY starts the interactive harness; otherwise print usage.
-      if (process.argv.slice(2).length === 0 && process.stdin.isTTY && process.stdout.isTTY) {
-        await cmdChat(opts);
-      } else {
-        log(HELP);
-        process.exit(EXIT_CONFIG_ERROR);
-      }
-      break;
+  if (opts.cmd === "help") {
+    // Bare invocation on a TTY starts the interactive harness; otherwise print usage.
+    if (process.argv.slice(2).length === 0 && process.stdin.isTTY && process.stdout.isTTY) {
+      await cmdChat(opts);
+    } else {
+      log(HELP);
+      process.exit(EXIT_CONFIG_ERROR);
+    }
+    return;
   }
+  await RUNNERS[opts.cmd](opts);
 }
 
 main().catch((err) => {

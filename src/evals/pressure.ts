@@ -49,7 +49,6 @@ import {
   assertNotGaming,
   assertSanitizedLabel,
   assertTrials,
-  MIN_TRIALS,
   ProtocolViolation,
 } from "./protocol";
 
@@ -301,5 +300,3 @@ export function validatePressureSuite(cases: PressureCase[], skills: Skill[]): {
   const uncovered = skills.filter((s) => !covered.has(s.name)).map((s) => s.name);
   return { violations, uncovered };
 }
-
-export { MIN_TRIALS };

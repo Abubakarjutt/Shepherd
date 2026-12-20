@@ -45,12 +45,21 @@ export interface AblationReport {
   candidates: SectionReport[];
 }
 
-/** A line carries a directive: code, a list/step marker, or an imperative verb. */
-const ACTIONABLE_LINE =
-  /`|^\s*[-*+]\s+\S|^\s*\d+[.)]\s|Never|Always|MUST|STOP|Do not|Don't|Run\b|Check\b|Verify\b|Fix\b|Write\b|Use\b|Prefer\b|Avoid\b|Capture\b|Record\b|Stop\b|Ask\b|Report\b|exit code/i;
+/** The strong-prohibition vocabulary — written once, shared by both scorers:
+ * a prohibition line IS a directive (actionable), and a section carrying one
+ * is never an ablation candidate (safe). */
+const PROHIBITIONS = "Never|Always|MUST|STOP|Do not|Don't";
+
+/** A line carries a directive: code, a list/step marker, an imperative verb, or a prohibition. */
+const ACTIONABLE_LINE = new RegExp(
+  "`|^\\s*[-*+]\\s+\\S|^\\s*\\d+[.)]\\s|" +
+    PROHIBITIONS +
+    "|Run\\b|Check\\b|Verify\\b|Fix\\b|Write\\b|Use\\b|Prefer\\b|Avoid\\b|Capture\\b|Record\\b|Stop\\b|Ask\\b|Report\\b|exit code",
+  "i",
+);
 
 /** Strong markers — a section containing any of these is never a candidate. */
-const STRONG_MARKERS = /`|Never|Always|MUST|STOP|Do not|Don't/i;
+const STRONG_MARKERS = new RegExp("`|" + PROHIBITIONS, "i");
 
 interface RawSection {
   heading: string;
@@ -107,17 +116,25 @@ export function findCandidates(content: string): SectionReport[] {
 }
 
 /** Delete candidate sections in place. Returns the new content + removed headings.
- * Only pure-narrative sections are ever removed (see findCandidates). */
-export function applyAblation(content: string): { content: string; removed: string[] } {
+ * Only pure-narrative sections are ever removed (see findCandidates).
+ * `precomputed` — the scoreSections output for the SAME content — lets callers
+ * that already scored (ablateFile) skip a second scoring pass; a list whose
+ * length doesn't match the content's sections falls back to scoring internally
+ * rather than misaligning headings with line ranges. */
+export function applyAblation(content: string, precomputed?: SectionReport[]): { content: string; removed: string[] } {
   const lines = content.split("\n");
   const sections = splitSections(content);
+  const reports =
+    precomputed !== undefined && precomputed.length === sections.length
+      ? precomputed
+      : sections.map((s) => scoreSection(content, s));
   const removed: string[] = [];
   const drop = new Set<number>(); // line indices to remove
-  for (const s of sections) {
-    const report = scoreSection(content, s);
-    if (report.candidate) {
+  for (const [i, s] of sections.entries()) {
+    const report = reports[i];
+    if (report?.candidate === true) {
       removed.push(report.heading);
-      for (let i = s.startLine; i < s.endLine; i++) drop.add(i);
+      for (let j = s.startLine; j < s.endLine; j++) drop.add(j);
     }
   }
   if (removed.length === 0) return { content, removed };
@@ -137,7 +154,8 @@ export function ablateFile(filePath: string, apply: boolean): AblationReport {
   const sections = scoreSections(content);
   const candidates = sections.filter((s) => s.candidate);
   if (apply && candidates.length > 0) {
-    const { content: next } = applyAblation(content);
+    // Score once — the reports above drive the removal (no second scoring pass).
+    const { content: next } = applyAblation(content, sections);
     fs.writeFileSync(filePath, next, "utf8");
   }
   return { file: filePath, sections, candidates };

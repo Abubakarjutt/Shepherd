@@ -24,6 +24,7 @@ import type Anthropic from "@anthropic-ai/sdk";
 import type { SessionEvent, ShepherdConfig } from "../types";
 import type { Provider } from "../providers";
 import { loadSession, listSessions, type LoadedSession } from "../chat/persistence";
+import { clipHeadTail } from "../chat/compaction";
 import { LoopGuards } from "./guards";
 import { runAgentTurn } from "./step";
 import * as history from "./history";
@@ -111,8 +112,8 @@ export function buildDigest(messages: Anthropic.Beta.BetaMessageParam[]): string
   const lines = messages.map(digestMessage);
   const full = lines.join("\n");
   if (full.length <= DIGEST_MAX_CHARS) return full;
-  const tail = DIGEST_MAX_CHARS - DIGEST_HEAD_CHARS;
-  return `${full.slice(0, DIGEST_HEAD_CHARS)}\n…[digest truncated — ${full.length - DIGEST_MAX_CHARS} chars omitted]…\n${full.slice(-tail)}`;
+  // Shared head+tail clip shape — the transcript clip in chat/compaction uses the same helper.
+  return clipHeadTail(full, DIGEST_HEAD_CHARS, DIGEST_MAX_CHARS - DIGEST_HEAD_CHARS, (n) => `…[digest truncated — ${n} chars omitted]…`);
 }
 
 function buildRetroPrompt(session: LoadedSession, digest: string): string {
