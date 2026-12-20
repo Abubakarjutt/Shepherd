@@ -42,6 +42,31 @@ gates:
                            # (spec compliance is appended when a change spec is loaded)
       - "correctness"
       - "security"
+  # runtime:               # G5 — runtime verification: launch/drive/observe the
+  #   enabled: false        # REAL app (thesis: passing tests are evidence, not proof).
+  #                         # Requires sandbox.mode local — this example's docker
+  #                         # throwaway container cannot reach a launched app, and
+  #                         # the stage fails closed (error → needs-human) otherwise.
+  #   launch: "bun run serve"      # background process (own process group; reaped
+  #                                # after verification: SIGTERM → 2s grace → SIGKILL)
+  #   ready:                         # readiness probe — REQUIRED when enabled
+  #     type: http           # http | log
+  #     url: "http://localhost:3000/health"
+  #     expectStatus: 200    # default 200; log type takes { pattern: <regex> }
+  #   probes:                # behavioral probes — drive the running app;
+  #                          # fail-fast: the first failure fails the gate
+  #     - name: "health responds"
+  #       type: http
+  #       url: "http://localhost:3000/health"
+  #       expectBodyContains: "ok"
+  #     - name: "cli smoke"
+  #       type: command
+  #       command: "bun run check:smoke"
+  #       expectExitCode: 0        # default 0; also expectOutputContains
+  #   forbiddenLogPatterns:  # regexes that must NOT appear in app output during
+  #     - "UncaughtException"     # verification; any match → fail
+  #   timeoutMs: 120000      # overall budget (launch + readiness + probes)
+  #   readyTimeoutMs: 30000  # readiness deadline (default 30s; ready.timeoutMs wins)
 
 enforcement: report-only  # report-only posts the check; enforce fails the workflow
 

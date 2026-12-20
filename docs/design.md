@@ -51,7 +51,7 @@ Shepherd inverts this: **the model proposes; the verifier decides.** Gates are s
                 │
 ┌───────────────▼──────────────────────────────────────┐
 │ Gate Engine (separate from the agent loop)           │
-│  G0 ingest → G1 tests/lint/typecheck                │
+│  G0 ingest → G1 tests/lint/typecheck → G5 runtime   │
 │  → G2 security → G3 coverage → G4 AI review         │
 │  verdict: pass | fail | needs-human                 │
 └───────────────┬──────────────────────────────────────┘
@@ -79,7 +79,7 @@ shepherd/
     config/           # .shepherd.yaml schema + loader (gates, approvals, overrides)
     gates/            # gate engine: stages, verdict assembly
       runner.ts       #   sandboxed command execution (pre-authorized rules)
-      stages/         #   tests, lint, security, coverage, ai-review
+      stages/         #   tests, lint, runtime, security, coverage, ai-review
     loop/             # thin agent loop: step.ts, history.ts, guards.ts
     chat/             # interactive surface (M5/M6): persona prompt, ChatSession
                       #   (compaction, persistence, skills context), ink TUI,
@@ -99,13 +99,14 @@ shepherd/
 
 ## 4. Gate pipeline & verdict semantics
 
-All four gate categories selected by the user:
+All five gate categories selected by the user:
 
 - **G0 ingest** — PR diff + changed files as git objects (PRGate approach); language/stack detection; `.shepherd.yaml` config; optional change-spec (`Spec: <id>` line) acceptance criteria.
 - **G1 tests + lint + typecheck** — pre-authorized commands (`test`, `lint`, `typecheck`, `build`) run sandboxed. Per-gate `pass | fail | error | skip` + evidence (exit code, truncated output, duration).
 - **G2 security** — secret detection (PRGate patterns: AWS key IDs, `sk_live_`, `xoxb-`, private-key bodies — never echoed in reports), SAST on the diff, dependency/CVE audit.
 - **G3 coverage** — overall + diff-coverage thresholds from config; under-tested new code fails.
 - **G4 AI review + advanced tests** — LLM review of the diff against explicit criteria (correctness, maintainability, spec compliance); fuzz/property/mutation testing where the stack supports it.
+- **G5 runtime** — launch the real app, wait for readiness (http or log marker), drive behavior probes (http status/body, command exit/output), scan captured output for forbidden patterns, reap the process tree. Thesis implication 1: *passing tests are evidence, not proof*. Deterministic — no LLM in the verification itself. Failures (never-ready / crash / probe / forbidden output) → fail; could-not-run (non-local sandbox, spawn error, overall timeout) → error → needs-human. v1 requires `sandbox.mode: local` — the docker throwaway container cannot reach a launched app.
 
 **Verdict assembly:**
 - `pass` — all gates pass (or config-skipped with recorded reason) → merge allowed.

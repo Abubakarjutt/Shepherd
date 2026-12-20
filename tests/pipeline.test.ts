@@ -67,8 +67,8 @@ test("zero configured gates → zero configured, skip evidence for every mandate
   expect(result.configuredGates).toBe(0);
   // Every mandated gate category contributes skip evidence — the verdict shows
   // each was considered, and "verified nothing" stays distinguishable.
-  expect(result.evidence.length).toBe(3);
-  expect(result.evidence.map((e) => e.stage)).toEqual(["security", "coverage", "ai-review"]);
+  expect(result.evidence.length).toBe(4);
+  expect(result.evidence.map((e) => e.stage)).toEqual(["runtime", "security", "coverage", "ai-review"]);
   for (const ev of result.evidence) {
     expect(ev.status).toBe("skip");
     expect(ev.details?.reason).toContain("not enabled");
@@ -158,4 +158,48 @@ test("countConfiguredGates counts command stages and enabled mandated gates only
   // Disabled stages never count; hooks are not a mandated category.
   expect(countConfiguredGates(configWith({}))).toBe(0);
   expect(countConfiguredGates(configWith({ security: { enabled: false } }))).toBe(0);
+});
+
+// ── A2: runtime verification wiring ─────────────────────────────────────
+
+test("runtime disabled → skip evidence; not counted as configured", async () => {
+  const result = await runConfiguredGates({
+    config: configWith({ runtime: { enabled: false } }),
+    sandbox,
+    cwd: cleanDir,
+    log: () => {},
+  });
+  expect(result.configuredGates).toBe(0);
+  const rt = result.evidence.find((e) => e.stage === "runtime");
+  expect(rt?.status).toBe("skip");
+  expect(rt?.details?.reason).toContain("not enabled");
+});
+
+test("runtime enabled under docker sandbox → error fail-closed (refuses rather than silently skipping)", async () => {
+  const logs: string[] = [];
+  const result = await runConfiguredGates({
+    config: configWith({
+      runtime: {
+        enabled: true,
+        launch: "bun run serve",
+        ready: { type: "http", url: "http://127.0.0.1:3000/health" },
+      },
+    }),
+    sandbox: { mode: "docker", network: "none" },
+    cwd: cleanDir,
+    log: (m) => logs.push(m),
+  });
+  expect(result.configuredGates).toBe(1);
+  const rt = result.evidence.find((e) => e.stage === "runtime");
+  expect(rt?.status).toBe("error");
+  expect(String(rt?.details?.reason)).toContain("sandbox.mode");
+  expect(logs.some((l) => l.startsWith("▶ runtime:"))).toBe(true);
+});
+
+test("countConfiguredGates counts an enabled runtime gate", () => {
+  const config = configWith({
+    runtime: { enabled: true, launch: "x", ready: { type: "http", url: "http://127.0.0.1:1/" } },
+  });
+  expect(countConfiguredGates(config)).toBe(1);
+  expect(countConfiguredGates(configWith({ runtime: { enabled: false } }))).toBe(0);
 });

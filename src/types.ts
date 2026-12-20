@@ -19,7 +19,8 @@ export type GateStageId =
   | "security"
   | "coverage"
   | "ai-review"
-  | "advanced-tests";
+  | "advanced-tests"
+  | "runtime";
 
 export type GateStatus = "pass" | "fail" | "error" | "skip";
 
@@ -287,6 +288,49 @@ export interface McpServerConfig {
 
 // ── Config (.shepherd.yaml) ──────────────────────────────────────────────
 
+/** Readiness probe — how the runtime gate knows the launched app is up.
+ *  http: poll a URL until the expected status; log: wait for a marker in output. */
+export type RuntimeReadyProbe =
+  | { type: "http"; url: string; expectStatus?: number; timeoutMs?: number }
+  | { type: "log"; pattern: string; timeoutMs?: number };
+
+/** Behavioral probe — drives the running app and asserts observable behavior.
+ *  Probes run in order; the first failure fails the gate (fail-fast). */
+export type RuntimeProbe =
+  | {
+      name?: string;
+      type: "http";
+      url: string;
+      expectStatus?: number;
+      expectBodyContains?: string;
+    }
+  | {
+      name?: string;
+      type: "command";
+      command: string;
+      expectExitCode?: number;
+      expectOutputContains?: string;
+    };
+
+/** Runtime verification gate — launch/drive/observe the real app (thesis
+ *  implication 1: "passing tests are evidence, not proof"). Deterministic:
+ *  no LLM in the verification itself. */
+export interface RuntimeGateConfig {
+  enabled: boolean;
+  /** Command that launches the app — a background process in its own process group. REQUIRED when enabled. */
+  launch?: string;
+  /** Readiness probe — REQUIRED when enabled. */
+  ready?: RuntimeReadyProbe;
+  /** Behavioral probes; optional (readiness alone verifies the app launches and stays up). */
+  probes?: RuntimeProbe[];
+  /** Regex patterns that must NOT appear in the app's captured output during verification. */
+  forbiddenLogPatterns?: string[];
+  /** Overall timeout (launch + readiness + probes), ms. Default: sandbox timeout. */
+  timeoutMs?: number;
+  /** Readiness deadline, ms. Default 30_000. */
+  readyTimeoutMs?: number;
+}
+
 export interface ShepherdConfig {
   gates: {
     tests?: { command: string; timeoutMs?: number };
@@ -307,6 +351,8 @@ export interface ShepherdConfig {
       minDiff?: number;
     };
     aiReview?: { enabled: boolean; criteria?: string[] };
+    /** Runtime verification — launch the real app, drive probes, observe output (thesis implication 1). */
+    runtime?: RuntimeGateConfig;
   };
   /** Run-level hooks (M4): pre-gate can block the run, post-gate annotates.
    *  Tool-level hooks (Claude Code-compatible): preToolUse gates every agent

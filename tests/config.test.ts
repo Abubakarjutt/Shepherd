@@ -3,6 +3,7 @@ import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CONFIG_TEMPLATE, ConfigError, globalConfigPath, loadConfig, validateConfig } from "../src/config";
+import type { RuntimeProbe } from "../src/types";
 
 const dir = await mkdtemp(join(tmpdir(), "shepherd-config-test-"));
 afterAll(() => rm(dir, { recursive: true, force: true }));
@@ -173,6 +174,112 @@ test("unknown coverage/aiReview keys → ConfigError", () => {
     ConfigError,
   );
   expect(() => validateConfig({ gates: { aiReview: { enabled: true, prompt: "x" } } })).toThrow(ConfigError);
+});
+
+// ── A2: runtime gate config ─────────────────────────────────────────────
+
+test("runtime gate full shape validated", () => {
+  const c = validateConfig({
+    gates: {
+      runtime: {
+        enabled: true,
+        launch: "bun run serve",
+        ready: { type: "http", url: "http://127.0.0.1:3000/health", expectStatus: 200 },
+        probes: [
+          { type: "http", url: "http://127.0.0.1:3000/api", expectBodyContains: "ok" },
+          { name: "db-check", type: "command", command: "pg_isready", expectExitCode: 0 },
+        ],
+        forbiddenLogPatterns: ["UncaughtException"],
+        timeoutMs: 120000,
+        readyTimeoutMs: 30000,
+      },
+    },
+  });
+  const rt = c.gates.runtime;
+  expect(rt?.enabled).toBe(true);
+  expect(rt?.launch).toBe("bun run serve");
+  expect(rt?.ready).toEqual({ type: "http", url: "http://127.0.0.1:3000/health", expectStatus: 200 });
+  expect(rt?.probes).toHaveLength(2);
+  expect(rt?.probes?.[1]?.name).toBe("db-check");
+  expect(rt?.forbiddenLogPatterns).toEqual(["UncaughtException"]);
+  expect(rt?.timeoutMs).toBe(120000);
+  expect(rt?.readyTimeoutMs).toBe(30000);
+});
+
+test("runtime enabled requires launch and ready (strict: a gate that verifies nothing)", () => {
+  expect(() => validateConfig({ gates: { runtime: { enabled: true } } })).toThrow(
+    /launch: expected a non-empty string/,
+  );
+  expect(() => validateConfig({ gates: { runtime: { enabled: true, launch: "x" } } })).toThrow(
+    /ready: required when runtime is enabled/,
+  );
+  // Disabled → both optional (the gate is skipped, not run).
+  const off = validateConfig({ gates: { runtime: { enabled: false } } });
+  expect(off.gates.runtime?.launch).toBeUndefined();
+  expect(off.gates.runtime?.ready).toBeUndefined();
+});
+
+test("runtime ready/probe types strictly validated", () => {
+  expect(() =>
+    validateConfig({ gates: { runtime: { enabled: false, ready: { type: "ws", url: "x" } } } }),
+  ).toThrow(/expected "http" or "log"/);
+  expect(() =>
+    validateConfig({ gates: { runtime: { enabled: false, probes: [{ type: "grpc", command: "x" }] } } }),
+  ).toThrow(/expected "http" or "command"/);
+});
+
+test("runtime regexes must compile at validation time", () => {
+  expect(() =>
+    validateConfig({ gates: { runtime: { enabled: false, ready: { type: "log", pattern: "([" } } } }),
+  ).toThrow(/invalid regex/);
+  expect(() =>
+    validateConfig({ gates: { runtime: { enabled: false, forbiddenLogPatterns: ["[bad"] } } }),
+  ).toThrow(/invalid regex/);
+});
+
+test("expectExitCode accepts 0, rejects negatives", () => {
+  const ok = validateConfig({
+    gates: { runtime: { enabled: false, probes: [{ type: "command", command: "x", expectExitCode: 0 }] } },
+  });
+  const probe = ok.gates.runtime?.probes?.[0] as Extract<RuntimeProbe, { type: "command" }> | undefined;
+  expect(probe?.expectExitCode).toBe(0);
+  expect(() =>
+    validateConfig({
+      gates: { runtime: { enabled: false, probes: [{ type: "command", command: "x", expectExitCode: -1 }] } },
+    }),
+  ).toThrow(/non-negative/);
+});
+
+test("runtime unknown keys / non-boolean enabled → ConfigError", () => {
+  expect(() =>
+    validateConfig({
+      gates: { runtime: { enabled: true, launch: "x", ready: { type: "http", url: "u" }, launchCmd: "y" } },
+    }),
+  ).toThrow(ConfigError);
+  expect(() => validateConfig({ gates: { runtime: { enabled: "yes" } } })).toThrow(/expected a boolean/);
+});
+
+test("runtime loads from a workspace config file", async () => {
+  const p = await writeConfig(
+    "runtime.yaml",
+    `gates:
+  runtime:
+    enabled: true
+    launch: "bun run serve"
+    ready:
+      type: "http"
+      url: "http://127.0.0.1:3000/health"
+    probes:
+      - type: "command"
+        command: "pg_isready"
+        expectExitCode: 0
+`,
+  );
+  const c = loadConfig(p);
+  expect(c.gates.runtime?.enabled).toBe(true);
+  expect(c.gates.runtime?.launch).toBe("bun run serve");
+  expect(c.gates.runtime?.ready).toEqual({ type: "http", url: "http://127.0.0.1:3000/health" });
+  expect(c.gates.runtime?.probes?.[0]?.type).toBe("command");
 });
 
 test("security allowlist parsed", async () => {

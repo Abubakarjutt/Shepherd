@@ -8,7 +8,15 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { COMMAND_ACTION, isBannedRuleResource } from "../permissions/policy";
-import type { HookEntry, McpServerConfig, PermissionRule, ProviderEntryConfig, ShepherdConfig } from "../types";
+import type {
+  HookEntry,
+  McpServerConfig,
+  PermissionRule,
+  ProviderEntryConfig,
+  RuntimeProbe,
+  RuntimeReadyProbe,
+  ShepherdConfig,
+} from "../types";
 
 export const DEFAULT_CONFIG_PATH = ".shepherd.yaml";
 
@@ -46,11 +54,16 @@ const TOP_LEVEL_KEYS = new Set([
   "defaultModel",
   "mcpServers",
 ]);
-const GATE_KEYS = new Set(["tests", "lint", "typecheck", "build", "advanced", "security", "coverage", "aiReview"]);
+const GATE_KEYS = new Set(["tests", "lint", "typecheck", "build", "advanced", "security", "coverage", "aiReview", "runtime"]);
 const COMMAND_GATE_KEYS = new Set(["command", "timeoutMs"]);
 const SECURITY_KEYS = new Set(["enabled", "sast", "allowlist"]);
 const COVERAGE_KEYS = new Set(["enabled", "command", "timeoutMs", "minOverall", "minDiff"]);
 const AIREVIEW_KEYS = new Set(["enabled", "criteria"]);
+const RUNTIME_KEYS = new Set(["enabled", "launch", "ready", "probes", "forbiddenLogPatterns", "timeoutMs", "readyTimeoutMs"]);
+const READY_HTTP_KEYS = new Set(["type", "url", "expectStatus", "timeoutMs"]);
+const READY_LOG_KEYS = new Set(["type", "pattern", "timeoutMs"]);
+const PROBE_HTTP_KEYS = new Set(["name", "type", "url", "expectStatus", "expectBodyContains"]);
+const PROBE_COMMAND_KEYS = new Set(["name", "type", "command", "expectExitCode", "expectOutputContains"]);
 const HOOKS_KEYS = new Set(["preGate", "postGate", "preToolUse", "postToolUse"]);
 const HOOK_ENTRY_KEYS = new Set(["command", "timeoutMs"]);
 const SANDBOX_KEYS = new Set(["mode", "image", "network", "timeoutMs"]);
@@ -105,6 +118,84 @@ function optPercent(obj: Record<string, unknown>, key: string, path: string): nu
     throw new ConfigError(`${path}.${key}: expected a number between 0 and 100`);
   }
   return v;
+}
+
+/** Exit codes are non-negative — 0 is valid and the default expectation. */
+function optExitCode(obj: Record<string, unknown>, key: string, path: string): number | undefined {
+  const v = obj[key];
+  if (v === undefined) return undefined;
+  if (typeof v !== "number" || !Number.isFinite(v) || v < 0) {
+    throw new ConfigError(`${path}.${key}: expected a non-negative number`);
+  }
+  return v;
+}
+
+/** Regex strings must compile — an invalid pattern is a config error, not a runtime surprise. */
+function validateRegex(source: string, path: string): void {
+  try {
+    new RegExp(source);
+  } catch (err) {
+    throw new ConfigError(`${path}: invalid regex "${source}" (${err instanceof Error ? err.message : String(err)})`);
+  }
+}
+
+/** Readiness probe — http (poll a URL until expected status) or log (wait for a marker). */
+function parseReadyProbe(value: unknown, path: string): RuntimeReadyProbe {
+  const rec = asMapping(value, path);
+  if (rec.type === "http") {
+    assertKeys(rec, READY_HTTP_KEYS, path);
+    const url = reqString(rec, "url", path);
+    const expectStatus = optNumber(rec, "expectStatus", path);
+    const timeoutMs = optNumber(rec, "timeoutMs", path);
+    return {
+      type: "http",
+      url,
+      ...(expectStatus !== undefined ? { expectStatus } : {}),
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    };
+  }
+  if (rec.type === "log") {
+    assertKeys(rec, READY_LOG_KEYS, path);
+    const pattern = reqString(rec, "pattern", path);
+    validateRegex(pattern, `${path}.pattern`);
+    const timeoutMs = optNumber(rec, "timeoutMs", path);
+    return { type: "log", pattern, ...(timeoutMs !== undefined ? { timeoutMs } : {}) };
+  }
+  throw new ConfigError(`${path}.type: expected "http" or "log"`);
+}
+
+/** Behavioral probe — http (drive + assert status/body) or command (drive + assert exit/output). */
+function parseRuntimeProbe(value: unknown, path: string): RuntimeProbe {
+  const rec = asMapping(value, path);
+  if (rec.type === "http") {
+    assertKeys(rec, PROBE_HTTP_KEYS, path);
+    const name = optString(rec, "name", path);
+    const url = reqString(rec, "url", path);
+    const expectStatus = optNumber(rec, "expectStatus", path);
+    const expectBodyContains = optString(rec, "expectBodyContains", path);
+    return {
+      ...(name !== undefined ? { name } : {}),
+      type: "http",
+      url,
+      ...(expectStatus !== undefined ? { expectStatus } : {}),
+      ...(expectBodyContains !== undefined ? { expectBodyContains } : {}),
+    };
+  }
+  if (rec.type === "command") {
+    assertKeys(rec, PROBE_COMMAND_KEYS, path);
+    const name = optString(rec, "name", path);
+    const command = reqString(rec, "command", path);
+    const expectExitCode = optExitCode(rec, "expectExitCode", path);
+    const expectOutputContains = optString(rec, "expectOutputContains", path);
+    return {
+      ...(name !== undefined ? { name } : {}),
+      type: "command",
+      command,
+      ...(expectExitCode !== undefined ? { expectExitCode } : {}),
+      ...(expectOutputContains !== undefined ? { expectOutputContains } : {}),
+    };
+  }
+  throw new ConfigError(`${path}.type: expected "http" or "command"`);
 }
 
 function reqStringArray(obj: Record<string, unknown>, key: string, path: string): string[] {
@@ -293,6 +384,58 @@ export function validateConfig(raw: Record<string, unknown>, path = "<config>"):
       config.gates.aiReview = {
         enabled: rec.enabled,
         ...(criteria !== undefined ? { criteria } : {}),
+      };
+    }
+
+    if (gates.runtime !== undefined) {
+      const rec = asMapping(gates.runtime, `${path}:gates.runtime`);
+      assertKeys(rec, RUNTIME_KEYS, `${path}:gates.runtime`);
+      if (typeof rec.enabled !== "boolean") {
+        throw new ConfigError(`${path}:gates.runtime.enabled: expected a boolean`);
+      }
+      const enabled = rec.enabled;
+      // Strict: an enabled runtime gate with no launch/ready verifies nothing —
+      // reject at validation time instead of producing a confusing runtime error.
+      let launch: string | undefined;
+      let ready: RuntimeReadyProbe | undefined;
+      if (enabled) {
+        launch = reqString(rec, "launch", `${path}:gates.runtime`);
+        if (rec.ready === undefined) {
+          throw new ConfigError(`${path}:gates.runtime.ready: required when runtime is enabled`);
+        }
+        ready = parseReadyProbe(rec.ready, `${path}:gates.runtime.ready`);
+      } else {
+        launch = optString(rec, "launch", `${path}:gates.runtime`);
+        if (rec.ready !== undefined) {
+          ready = parseReadyProbe(rec.ready, `${path}:gates.runtime.ready`);
+        }
+      }
+      let probes: RuntimeProbe[] | undefined;
+      if (rec.probes !== undefined) {
+        if (!Array.isArray(rec.probes)) {
+          throw new ConfigError(`${path}:gates.runtime.probes: expected an array`);
+        }
+        probes = rec.probes.map((p, i) => parseRuntimeProbe(p, `${path}:gates.runtime.probes[${i}]`));
+      }
+      const forbiddenLogPatterns =
+        rec.forbiddenLogPatterns !== undefined
+          ? reqStringArray(rec, "forbiddenLogPatterns", `${path}:gates.runtime`)
+          : undefined;
+      if (forbiddenLogPatterns !== undefined) {
+        for (const [i, pattern] of forbiddenLogPatterns.entries()) {
+          validateRegex(pattern, `${path}:gates.runtime.forbiddenLogPatterns[${i}]`);
+        }
+      }
+      const timeoutMs = optNumber(rec, "timeoutMs", `${path}:gates.runtime`);
+      const readyTimeoutMs = optNumber(rec, "readyTimeoutMs", `${path}:gates.runtime`);
+      config.gates.runtime = {
+        enabled,
+        ...(launch !== undefined ? { launch } : {}),
+        ...(ready !== undefined ? { ready } : {}),
+        ...(probes !== undefined ? { probes } : {}),
+        ...(forbiddenLogPatterns !== undefined ? { forbiddenLogPatterns } : {}),
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        ...(readyTimeoutMs !== undefined ? { readyTimeoutMs } : {}),
       };
     }
   }
@@ -540,6 +683,26 @@ gates:
   #     - "correctness"
   #     - "maintainability"
   #     - "security"
+  # runtime:           # G5 — runtime verification: launch/drive/observe the REAL app
+  #   enabled: true     # (thesis: passing tests are evidence, not proof). Requires sandbox.mode local.
+  #   launch: "bun run serve"       # background process (own process group; reaped after verification)
+  #   ready:                         # readiness probe — REQUIRED when enabled
+  #     type: http           # http | log
+  #     url: "http://localhost:3000/health"
+  #     expectStatus: 200
+  #   probes:                # behavioral probes — drive the running app (fail-fast, first failure fails)
+  #     - name: "health responds"
+  #       type: http
+  #       url: "http://localhost:3000/health"
+  #       expectBodyContains: "ok"
+  #     - name: "cli smoke"
+  #       type: command
+  #       command: "bun run check:smoke"
+  #       expectExitCode: 0
+  #   forbiddenLogPatterns:  # regexes that must NOT appear in app output during verification
+  #     - "UncaughtException"
+  #   timeoutMs: 120000      # overall budget (launch + readiness + probes)
+  #   readyTimeoutMs: 30000  # readiness deadline
 
 # hooks:               # run-level + tool-level hooks — Claude Code-compatible protocol:
 #   preGate:             # JSON context on stdin; exit 0 allow · 2 deny (blocks) · 49 halt · other = error

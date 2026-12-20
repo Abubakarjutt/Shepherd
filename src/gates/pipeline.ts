@@ -1,9 +1,9 @@
 /**
- * The configured-gate pipeline — command stages + security + coverage +
- * AI review from `.shepherd.yaml`. Used both by the initial gate run (cmdGate)
- * and by the fix loop's re-runs (design §12 decision 5: fixes are verified on
- * the same runner). The ingest evidence stays with cmdGate; this module owns
- * the configured stages only.
+ * The configured-gate pipeline — command stages + runtime verification +
+ * security + coverage + AI review from `.shepherd.yaml`. Used both by the
+ * initial gate run (cmdGate) and by the fix loop's re-runs (design §12
+ * decision 5: fixes are verified on the same runner). The ingest evidence
+ * stays with cmdGate; this module owns the configured stages only.
  *
  * A gate category that is not enabled still contributes skip evidence — the
  * verdict shows every mandated category was considered, and "verified nothing"
@@ -13,6 +13,7 @@
 import { aiReviewStage } from "./stages/aireview";
 import { commandStage } from "./stages/command";
 import { coverageStage } from "./stages/coverage";
+import { runtimeStage } from "./stages/runtime";
 import { securityStage } from "./stages/security";
 import type { Spec } from "../specs/parser";
 import type { Evidence, GateStageId, SandboxConfig, ShepherdConfig } from "../types";
@@ -46,7 +47,8 @@ export function countConfiguredGates(config: ShepherdConfig): number {
     [g.tests, g.lint, g.typecheck, g.build, g.advanced].filter((s) => s?.command).length +
     (g.security?.enabled ? 1 : 0) +
     (g.coverage?.enabled ? 1 : 0) +
-    (g.aiReview?.enabled ? 1 : 0)
+    (g.aiReview?.enabled ? 1 : 0) +
+    (g.runtime?.enabled ? 1 : 0)
   );
 }
 
@@ -72,6 +74,33 @@ export async function runConfiguredGates(options: PipelineOptions): Promise<Pipe
     evidence.push(ev);
     const code = ev.exitCode !== undefined ? ` (exit ${ev.exitCode})` : "";
     log(`  ${ev.status}${code} · ${ev.durationMs}ms`);
+  }
+
+  // Runtime verification — launch/drive/observe the real app (thesis
+  // implication 1: passing tests are evidence, not proof). Runs on the runner
+  // after the command stages; v1 requires sandbox.mode "local" (the stage
+  // fails closed otherwise — see stages/runtime.ts).
+  const rt = g.runtime;
+  if (rt?.enabled) {
+    log(`▶ runtime: ${rt.launch ?? "(no launch command)"}`);
+    const ev = await runtimeStage({
+      config: rt,
+      sandbox,
+      cwd,
+      timeoutMs: rt.timeoutMs ?? defaultTimeout,
+      ...(rt.readyTimeoutMs !== undefined ? { readyTimeoutMs: rt.readyTimeoutMs } : {}),
+    });
+    evidence.push(ev);
+    const probeCount = Array.isArray(ev.details?.probes) ? ev.details.probes.length : 0;
+    const reason = typeof ev.details?.reason === "string" ? ` · ${ev.details.reason}` : "";
+    log(`  ${ev.status} · ${probeCount} probe(s) · ${ev.durationMs}ms${reason}`);
+  } else {
+    evidence.push({
+      stage: "runtime",
+      status: "skip",
+      durationMs: 0,
+      details: { reason: "runtime gate not enabled in config" },
+    });
   }
 
   const sec = g.security;
