@@ -34,7 +34,14 @@ jobs:
       # Change specs (G0): a `Spec: <id>` line in the PR description names the
       # spec at .shepherd/specs/<id>.md that this PR is reviewed against. With
       # SHEPHERD_BASE_SHA set, Shepherd reads the spec from the BASE ref (git
-      # show), so the PR branch cannot tamper with the spec it is judged by.
+      # show), so the PR branch cannot tamper with the spec it is judged by,
+      # and the spec-conformance gate judges the changed files against it.
+      #
+      # OPTIONAL: GitHub Actions sets GITHUB_EVENT_PATH automatically, so
+      # Shepherd extracts the `Spec:` line from the PR description natively
+      # when SHEPHERD_SPEC is unset. This step is kept for explicitness (and
+      # as a documented pattern for non-Actions runners) — it can be dropped.
+      # SHEPHERD_SPEC always takes precedence when set.
       - name: detect change spec
         id: spec
         run: |
@@ -50,8 +57,10 @@ jobs:
       # whole chain auditable.
       - uses: your-org/shepherd@main
         env:
-          # Blank/absent → no spec review (the gate still runs); a named but
-          # missing/unparseable spec errors ingest → needs-human.
+          # Explicit spec id — takes precedence over native extraction. When
+          # blank/absent, Shepherd extracts the `Spec: <id>` line from the PR
+          # description itself; a named but missing/unparseable spec errors
+          # ingest → needs-human (no silent pass either way).
           SHEPHERD_SPEC: ${{ steps.spec.outputs.spec_id }}
         with:
           config-path: ".shepherd.yaml"

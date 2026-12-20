@@ -18,6 +18,7 @@ export type GateStageId =
   | "build"
   | "security"
   | "coverage"
+  | "spec-conformance"
   | "ai-review"
   | "advanced-tests"
   | "runtime";

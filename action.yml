@@ -65,8 +65,13 @@ runs:
         #
         # Diff-dependent gates (diff coverage, AI review) need a base ref:
         #   SHEPHERD_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        # Change specs: SHEPHERD_SPEC names .shepherd/specs/<id>.md extracted
-        # from the PR description's `Spec: <id>` line (see docs/example-workflow.yml).
+        # Change specs: SHEPHERD_SPEC names .shepherd/specs/<id>.md. When it is
+        # unset, Shepherd extracts the `Spec: <id>` line from the PR description
+        # natively — GitHub Actions sets GITHUB_EVENT_PATH automatically, so no
+        # workflow plumbing is needed (see docs/example-workflow.yml). With a
+        # base ref set, the spec is read from the BASE ref (the PR branch cannot
+        # tamper with the spec it is judged by) and the spec-conformance gate
+        # judges the changed files against it mechanically.
       run: |
         args=(gate --cwd "$GITHUB_WORKSPACE" --config "$CONFIG_PATH" --sandbox "$SANDBOX_MODE" --json-out "$RUNNER_TEMP/shepherd-verdict.json")
         if [ -n "$GATE_IMAGE" ]; then args+=(--image "$GATE_IMAGE"); fi

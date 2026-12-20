@@ -17,6 +17,11 @@
  * A7: command gates refuse no-op commands and undeclared advanced-test claims
  * at runtime (fail-closed error evidence). Validated configs are already
  * rejected at load; the guard here is defense-in-depth for hand-built configs.
+ *
+ * A8: spec-conformance is spec-driven, not config-driven — it runs whenever a
+ * change spec is loaded (SHEPHERD_SPEC or a `Spec:` line extracted from the
+ * PR description), contributes no configuredGates count, and is never
+ * adaptively skipped. Without a spec it contributes skip evidence.
  */
 
 import { ADVANCED_TEST_KINDS, isTrivialCommand } from "./commands";
@@ -25,6 +30,7 @@ import { commandStage } from "./stages/command";
 import { coverageStage } from "./stages/coverage";
 import { runtimeStage } from "./stages/runtime";
 import { securityStage } from "./stages/security";
+import { specConformanceStage } from "./stages/specconformance";
 import { adaptivelySkipped, selectChangeShape } from "./selection";
 import type { Spec } from "../specs/parser";
 import type { Evidence, GateStageId, SandboxConfig, ShepherdConfig } from "../types";
@@ -37,7 +43,7 @@ export interface PipelineOptions {
   log: (msg: string) => void;
   /** Detected base ref — powers coverage minDiff and the ai-review diff. */
   baseRef?: string;
-  /** Loaded change spec (SHEPHERD_SPEC) — feeds the ai-review prompt. */
+  /** Loaded change spec — runs spec-conformance and feeds the ai-review prompt. */
   spec?: Spec | null;
 }
 
@@ -294,6 +300,36 @@ export async function runConfiguredGates(options: PipelineOptions): Promise<Pipe
       status: "skip",
       durationMs: 0,
       details: { reason: "coverage gate not enabled in config" },
+    });
+  }
+
+  // A8: deterministic spec conformance — spec-driven, not config-driven: it
+  // runs whenever a change spec is loaded, is never adaptively skipped (it
+  // runs no commands) and never counts toward configuredGates. Out-of-scope
+  // touches fail definitively; files with no mechanical link to the spec
+  // route to needs-human; a fully linked change passes. The ai-review's
+  // "spec compliance" criterion then judges the prose acceptance on top of
+  // this deterministic floor.
+  if (spec !== null && spec !== undefined) {
+    log(`▶ spec-conformance: ${spec.id}`);
+    const ev = await specConformanceStage({ cwd, spec, ...(baseRef !== undefined ? { baseRef } : {}) });
+    evidence.push(ev);
+    const linked = typeof ev.details?.linkedCount === "number" ? ev.details.linkedCount : 0;
+    const unlinked = typeof ev.details?.unlinkedCount === "number" ? ev.details.unlinkedCount : 0;
+    const violations = typeof ev.details?.violationCount === "number" ? ev.details.violationCount : 0;
+    const counts =
+      ` · ${linked} linked` +
+      (unlinked > 0 ? ` · ${unlinked} unlinked` : "") +
+      (violations > 0 ? ` · ${violations} violation(s)` : "");
+    log(`  ${ev.status}${counts} · ${ev.durationMs}ms`);
+  } else {
+    evidence.push({
+      stage: "spec-conformance",
+      status: "skip",
+      durationMs: 0,
+      details: {
+        reason: "change spec not loaded — set SHEPHERD_SPEC or add a `Spec: <id>` line to the PR description",
+      },
     });
   }
 

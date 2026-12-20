@@ -11,7 +11,7 @@
  * 3 config/internal/usage error.
  */
 
-import { existsSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type Anthropic from "@anthropic-ai/sdk";
 import { appendOverride, findOverride, isValidSha, loadOverrides } from "./ci/overrides";
@@ -63,6 +63,7 @@ import type { McpServerClient } from "./mcp/client";
 import type { ToolExecutor } from "./tools";
 import { isValidRunId, latestRunId, readRollout, Rollout, runsDir } from "./sessions/rollout";
 import { loadSpec } from "./specs/loader";
+import { specLine, SpecError } from "./specs/parser";
 import type { Spec } from "./specs/parser";
 import type {
   Evidence,
@@ -271,7 +272,10 @@ Environment:
   SHEPHERD_SPEC <id>        change-spec id to review against (.shepherd/specs/<id>.md)
   SHEPHERD_BASE_SHA <sha>   base commit for the PR diff (CI: github.event.pull_request.base.sha)
   SHEPHERD_BASE_REF <ref>   named base ref — alternative to SHEPHERD_BASE_SHA
-  SHEPHERD_PR <n>           PR number (auto-detected from GITHUB_REF refs/pull/<n>/)`;
+  SHEPHERD_PR <n>           PR number (auto-detected from GITHUB_REF refs/pull/<n>/)
+  GITHUB_EVENT_PATH <path>  GitHub Actions event JSON — when SHEPHERD_SPEC is unset,
+                           a \`Spec: <id>\` line in the PR description is extracted
+                           natively`;
 
 function now(): string {
   return new Date().toISOString();
@@ -435,13 +439,45 @@ async function cmdGate(opts: CliOptions): Promise<void> {
       : "base ref: none — coverage minDiff and ai-review will route to needs-human",
   );
 
-  // Change spec (G0): SHEPHERD_SPEC names the spec the PR is reviewed
-  // against. Loaded from the base ref when known — nothing on the PR branch
-  // can change the spec it is judged by. A missing/unparseable spec is an
-  // ingest error → needs-human (the report says why).
+  // Change spec (G0): SHEPHERD_SPEC — or, when unset, a `Spec: <id>` line
+  // extracted from the PR description (A8) — names the spec the PR is
+  // reviewed against. Loaded from the base ref when known — nothing on the PR
+  // branch can change the spec it is judged by. A missing/unparseable spec is
+  // an ingest error → needs-human (the report says why).
   let spec: Spec | null = null;
   const ingestDetails: Record<string, unknown> = { headSha, prNumber: prNumber ?? null, cwd };
-  const specId = process.env.SHEPHERD_SPEC?.trim();
+  let specId = process.env.SHEPHERD_SPEC?.trim();
+  if (specId === undefined || specId === "") {
+    // A8: native extraction — GitHub Actions sets GITHUB_EVENT_PATH for every
+    // event; a PR event carries the description, and a `Spec: <id>` line there
+    // names the spec without the workflow grepping it out. SHEPHERD_SPEC always
+    // wins when set. A malformed Spec: line is an author error → ingest error
+    // (the report shows the accepted form); an unreadable event file is an
+    // environment anomaly → warn and continue without extraction.
+    const eventPath = process.env.GITHUB_EVENT_PATH?.trim();
+    if (eventPath !== undefined && eventPath !== "") {
+      try {
+        const event = JSON.parse(readFileSync(eventPath, "utf8")) as {
+          pull_request?: { body?: string | null };
+        };
+        const fromBody = specLine(event.pull_request?.body ?? null);
+        if (fromBody !== null) {
+          specId = fromBody;
+          log(`spec id '${specId}' extracted from the PR description (Spec: line)`);
+        }
+      } catch (err) {
+        if (err instanceof SpecError) {
+          ingestDetails.specError = err.message;
+          log(`⚠ change spec: ${err.message}`);
+        } else {
+          log(
+            `⚠ GITHUB_EVENT_PATH unusable (${err instanceof Error ? err.message : String(err)}) ` +
+              "— continuing without spec extraction",
+          );
+        }
+      }
+    }
+  }
   if (specId !== undefined && specId !== "") {
     const result = await loadSpec(cwd, specId, baseRef);
     if (result.ok) {

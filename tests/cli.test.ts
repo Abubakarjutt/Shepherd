@@ -366,20 +366,184 @@ test("SHEPHERD_SPEC naming a missing spec → ingest error → needs-human (exit
   expect(JSON.stringify(ingest?.details?.specError)).toContain("not found");
 });
 
-test("SHEPHERD_SPEC with a valid worktree spec → ingest pass (exit 0)", async () => {
+test("SHEPHERD_SPEC with a valid worktree spec → ingest pass; conformance needs a base ref (needs-human)", async () => {
   const { dir, configPath } = makeRepo(`gates:\n  tests:\n    command: "bun --version"\n  security:\n    enabled: true\n`);
   const specDir = join(dir, ".shepherd", "specs");
   mkdirSync(specDir, { recursive: true });
   writeFileSync(join(specDir, "rate-limit.md"), VALID_SPEC);
   const env = { ...process.env, SHEPHERD_SPEC: "rate-limit" };
   const { exitCode, verdict } = await runGate(dir, configPath, [], env);
-  expect(exitCode).toBe(EXIT_CODES.pass);
-  expect(verdict.verdict).toBe("pass");
+  // A8: the spec loaded, but conformance cannot compute the changed files
+  // without a base ref — fail-closed to needs-human rather than silently
+  // skipping. (makeRepo is a plain dir, so no base ref is detectable.)
+  expect(exitCode).toBe(EXIT_CODES["needs-human"]);
+  expect(verdict.verdict).toBe("needs-human");
   const ingest = verdict.evidence.find((e) => e.stage === "ingest");
   expect(ingest?.status).toBe("pass");
   const spec = ingest?.details?.spec as Record<string, unknown> | undefined;
   expect(spec?.id).toBe("rate-limit");
   expect(spec?.source).toBe("worktree");
+  const conf = verdict.evidence.find((e) => e.stage === "spec-conformance");
+  expect(conf?.status).toBe("error");
+  expect(JSON.stringify(conf?.details?.reason)).toContain("base ref required");
+});
+
+// ── A8: spec conformance + native `Spec:` extraction (GITHUB_EVENT_PATH) ──
+
+/** A git repo whose BASE commit carries the config and the spec file, so
+ *  loadSpec reads the spec from the base ref (tamper-proof) and nothing
+ *  untracked pollutes the changed-file set conformance judges. The change
+ *  commit modifies app.ts. */
+async function makeSpecRepo(
+  configYaml: string,
+  specText: string,
+  specId: string,
+): Promise<{ dir: string; configPath: string; baseSha: string }> {
+  const dir = mkdtempSync(join(tmpdir(), "shepherd-cli-spec-"));
+  tempDirs.push(dir);
+  const configPath = join(dir, ".shepherd.yaml");
+  await git(dir, "init", "-b", "main");
+  await git(dir, "config", "user.email", "shepherd@test.local");
+  await git(dir, "config", "user.name", "Shepherd Test");
+  await git(dir, "config", "commit.gpgsign", "false");
+  writeFileSync(configPath, configYaml);
+  const specDir = join(dir, ".shepherd", "specs");
+  mkdirSync(specDir, { recursive: true });
+  writeFileSync(join(specDir, `${specId}.md`), specText);
+  writeFileSync(join(dir, "app.ts"), "export const a = 1;\n");
+  await git(dir, "add", ".");
+  await git(dir, "commit", "-m", "base");
+  const baseSha = (await git(dir, "rev-parse", "HEAD")).trim();
+  writeFileSync(join(dir, "app.ts"), "export const a = 2;\n");
+  await git(dir, "add", ".");
+  await git(dir, "commit", "-m", "change");
+  return { dir, configPath, baseSha };
+}
+
+/** An event JSON file OUTSIDE the repo — untracked files inside the repo
+ *  would pollute the changed set conformance judges. */
+function makeEvent(body: string | null): string {
+  const dir = mkdtempSync(join(tmpdir(), "shepherd-cli-event-"));
+  tempDirs.push(dir);
+  const path = join(dir, "event.json");
+  writeFileSync(path, JSON.stringify({ pull_request: { body } }));
+  return path;
+}
+
+const APP_SPEC = `# App change
+
+## Goal
+Bump the app constant.
+
+## Requirements
+- R1: app.ts exports a.
+
+## Out of scope
+- legacy/
+
+## Expected places
+- \`app.ts\`
+
+## Acceptance checks
+- A1: a is 2.
+
+## Risks
+None.
+`;
+
+const FORBID_SPEC = `# Forbidden
+
+## Goal
+Do not touch the app.
+
+## Requirements
+- R1: Keep the app untouched.
+
+## Out of scope
+- \`app.ts\`
+
+## Expected places
+- \`src/other.ts\`
+
+## Acceptance checks
+- A1: nothing changes.
+
+## Risks
+None.
+`;
+
+const OTHER_SPEC = `# Other work
+
+## Goal
+Work elsewhere.
+
+## Requirements
+- R1: Touch src/other.ts.
+
+## Out of scope
+- legacy/
+
+## Expected places
+- \`src/other.ts\`
+
+## Acceptance checks
+- A1: done.
+
+## Risks
+None.
+`;
+
+test("A8: `Spec: <id>` line in the PR description is extracted natively → conformance pass (exit 0)", async () => {
+  const { dir, configPath, baseSha } = await makeSpecRepo(PASS_CONFIG, APP_SPEC, "app-change");
+  const eventPath = makeEvent("Bumps the constant.\nSpec: app-change\n");
+  const env: Record<string, string | undefined> = { ...process.env, SHEPHERD_BASE_SHA: baseSha, GITHUB_EVENT_PATH: eventPath };
+  delete env["SHEPHERD_SPEC"];
+  const { exitCode, verdict } = await runGate(dir, configPath, [], env);
+  expect(exitCode).toBe(EXIT_CODES.pass);
+  const ingest = verdict.evidence.find((e) => e.stage === "ingest");
+  expect(ingest?.status).toBe("pass");
+  const spec = ingest?.details?.spec as Record<string, unknown> | undefined;
+  expect(spec?.id).toBe("app-change");
+  expect(spec?.source).toBe("base"); // read from the base ref — tamper-proof
+  const conf = verdict.evidence.find((e) => e.stage === "spec-conformance");
+  expect(conf?.status).toBe("pass"); // app.ts is an expected place → linked
+});
+
+test("A8: a malformed `Spec:` line in the PR description → ingest error → needs-human (exit 2)", async () => {
+  const { dir, configPath, baseSha } = await makeSpecRepo(PASS_CONFIG, APP_SPEC, "app-change");
+  const eventPath = makeEvent("Something.\nSpec: Bad ID\n");
+  const env: Record<string, string | undefined> = { ...process.env, SHEPHERD_BASE_SHA: baseSha, GITHUB_EVENT_PATH: eventPath };
+  delete env["SHEPHERD_SPEC"];
+  const { exitCode, verdict } = await runGate(dir, configPath, [], env);
+  expect(exitCode).toBe(EXIT_CODES["needs-human"]);
+  expect(verdict.verdict).toBe("needs-human");
+  const ingest = verdict.evidence.find((e) => e.stage === "ingest");
+  expect(ingest?.status).toBe("error");
+  // The report shows the accepted form so the author can fix the line.
+  expect(JSON.stringify(ingest?.details?.specError)).toContain("Spec: <id>");
+});
+
+test("A8: touching an out-of-scope file → spec-conformance fail → verdict fail (exit 1)", async () => {
+  const { dir, configPath, baseSha } = await makeSpecRepo(PASS_CONFIG, FORBID_SPEC, "forbid");
+  const env: Record<string, string | undefined> = { ...process.env, SHEPHERD_SPEC: "forbid", SHEPHERD_BASE_SHA: baseSha };
+  const { exitCode, verdict } = await runGate(dir, configPath, [], env);
+  expect(exitCode).toBe(EXIT_CODES.fail);
+  expect(verdict.verdict).toBe("fail");
+  const conf = verdict.evidence.find((e) => e.stage === "spec-conformance");
+  expect(conf?.status).toBe("fail");
+  expect(conf?.details?.violations).toContain("app.ts");
+  expect(verdict.reason).toContain("spec-conformance: fail");
+});
+
+test("A8: a changed file the spec does not account for → needs-human (exit 2)", async () => {
+  const { dir, configPath, baseSha } = await makeSpecRepo(PASS_CONFIG, OTHER_SPEC, "other-work");
+  const env: Record<string, string | undefined> = { ...process.env, SHEPHERD_SPEC: "other-work", SHEPHERD_BASE_SHA: baseSha };
+  const { exitCode, verdict } = await runGate(dir, configPath, [], env);
+  expect(exitCode).toBe(EXIT_CODES["needs-human"]);
+  const conf = verdict.evidence.find((e) => e.stage === "spec-conformance");
+  expect(conf?.status).toBe("error");
+  expect(conf?.details?.unlinkedCount).toBe(1);
+  expect(JSON.stringify(conf?.details?.reason)).toContain("no mechanical link");
 });
 
 // ── M4: durable rollout, audit/replay, overrides, hooks ─────────────────

@@ -67,13 +67,26 @@ test("zero configured gates → zero configured, skip evidence for every mandate
   const result = await runConfiguredGates({ config: configWith({}), sandbox, cwd: cleanDir, log: () => {} });
   expect(result.configuredGates).toBe(0);
   // Every mandated gate category contributes skip evidence — the verdict shows
-  // each was considered, and "verified nothing" stays distinguishable.
-  expect(result.evidence.length).toBe(4);
-  expect(result.evidence.map((e) => e.stage)).toEqual(["runtime", "security", "coverage", "ai-review"]);
+  // each was considered, and "verified nothing" stays distinguishable. A8:
+  // spec-conformance joins the mandated categories (spec-driven; without a
+  // spec it skips with its own reason and never counts toward configuredGates).
+  expect(result.evidence.length).toBe(5);
+  expect(result.evidence.map((e) => e.stage)).toEqual([
+    "runtime",
+    "security",
+    "coverage",
+    "spec-conformance",
+    "ai-review",
+  ]);
   for (const ev of result.evidence) {
     expect(ev.status).toBe("skip");
-    expect(ev.details?.reason).toContain("not enabled");
   }
+  for (const stage of ["runtime", "security", "coverage", "ai-review"]) {
+    const ev = result.evidence.find((e) => e.stage === stage);
+    expect(ev?.details?.reason).toContain("not enabled");
+  }
+  const conf = result.evidence.find((e) => e.stage === "spec-conformance");
+  expect(JSON.stringify(conf?.details?.reason)).toContain("change spec not loaded");
 });
 
 // ── M3: coverage + ai-review wiring ─────────────────────────────────────
