@@ -3,7 +3,7 @@
  * coverage/ai-review stages run when enabled (skip evidence otherwise),
  * configuredGates counts only real gates, and A3 task-adaptive selection
  * (docs-only shape skips code gates; tests+security are the floor). Local
- * sandbox; commands are trivial echoes/exits.
+ * sandbox; commands are real exits / `bun --version` (A7 rejects no-ops).
  */
 
 import { test, expect, afterAll } from "bun:test";
@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { checkGateFloor, countConfiguredGates, runConfiguredGates } from "../src/gates/pipeline";
 import { defaultConfig } from "../src/config";
-import type { Evidence, ShepherdConfig } from "../src/types";
+import type { AdvancedTestKind, Evidence, ShepherdConfig } from "../src/types";
 
 const cleanDir = mkdtempSync(join(tmpdir(), "shepherd-pipeline-"));
 afterAll(() => rmSync(cleanDir, { recursive: true, force: true }));
@@ -30,7 +30,7 @@ function byStage(evidence: Evidence[]): Record<string, Evidence> {
 test("command stages run and report pass/fail from exit codes", async () => {
   const logs: string[] = [];
   const result = await runConfiguredGates({
-    config: configWith({ tests: { command: "exit 3" }, typecheck: { command: "echo ok" } }),
+    config: configWith({ tests: { command: "exit 3" }, typecheck: { command: "bun --version" } }),
     sandbox,
     cwd: cleanDir,
     log: (m) => logs.push(m),
@@ -136,7 +136,7 @@ test("ai-review enabled without a base ref → error evidence (diff cannot be pr
 
 test("advanced-tests stage runs and counts as configured", async () => {
   const result = await runConfiguredGates({
-    config: configWith({ advanced: { command: "exit 5" } }),
+    config: configWith({ advanced: { command: "exit 5", kinds: ["mutation"] } }),
     sandbox,
     cwd: cleanDir,
     log: () => {},
@@ -159,6 +159,49 @@ test("countConfiguredGates counts command stages and enabled mandated gates only
   // Disabled stages never count; hooks are not a mandated category.
   expect(countConfiguredGates(configWith({}))).toBe(0);
   expect(countConfiguredGates(configWith({ security: { enabled: false } }))).toBe(0);
+});
+
+// ── A7: runtime command guards (hand-built configs) ────────────────────
+
+test("no-op command → error evidence, never runs (fail-closed guard)", async () => {
+  const logs: string[] = [];
+  const result = await runConfiguredGates({
+    config: configWith({ tests: { command: "echo ok" } }),
+    sandbox,
+    cwd: cleanDir,
+    log: (m) => logs.push(m),
+  });
+  const t = byStage(result.evidence)["tests"];
+  expect(t?.status).toBe("error");
+  expect(String(t?.details?.reason)).toContain("no-op");
+  expect(t?.exitCode).toBeUndefined(); // the command never ran
+  expect(logs.some((l) => l.includes("rejected — no-op"))).toBe(true);
+});
+
+test("advanced-tests without declared kinds → error evidence (unverifiable claim)", async () => {
+  const result = await runConfiguredGates({
+    config: configWith({ advanced: { command: "bun run test:fuzz" } }),
+    sandbox,
+    cwd: cleanDir,
+    log: () => {},
+  });
+  const adv = result.evidence.find((e) => e.stage === "advanced-tests");
+  expect(adv?.status).toBe("error");
+  expect(String(adv?.details?.reason)).toContain("kinds");
+});
+
+test("advanced-tests with an invalid kind value → error evidence (hand-built guard)", async () => {
+  const result = await runConfiguredGates({
+    config: configWith({
+      advanced: { command: "bun run test:fuzz", kinds: ["unit"] as unknown as AdvancedTestKind[] },
+    }),
+    sandbox,
+    cwd: cleanDir,
+    log: () => {},
+  });
+  const adv = result.evidence.find((e) => e.stage === "advanced-tests");
+  expect(adv?.status).toBe("error");
+  expect(String(adv?.details?.reason)).toContain("kinds");
 });
 
 // ── A2: runtime verification wiring ─────────────────────────────────────
@@ -306,11 +349,11 @@ async function makeShapeRepo(change: "docs" | "code"): Promise<{ dir: string; ba
 }
 
 const FULL_GATES: ShepherdConfig["gates"] = {
-  tests: { command: "echo ok" },
+  tests: { command: "bun --version" },
   lint: { command: "exit 9" },
   typecheck: { command: "exit 9" },
   build: { command: "exit 9" },
-  advanced: { command: "exit 9" },
+  advanced: { command: "exit 9", kinds: ["mutation"] },
   coverage: { enabled: true, command: "echo 'Lines: 10%'", minOverall: 80 },
   aiReview: { enabled: true },
   runtime: { enabled: true, launch: "bun run serve", ready: { type: "http", url: "http://127.0.0.1:3000/health" } },
@@ -349,9 +392,9 @@ test("code change: every configured gate runs — no adaptive skips", async () =
   const logs: string[] = [];
   const result = await runConfiguredGates({
     config: configWith({
-      tests: { command: "echo ok" },
+      tests: { command: "bun --version" },
       lint: { command: "exit 9" },
-      typecheck: { command: "echo tc ok" },
+      typecheck: { command: "bun --version" },
     }),
     sandbox,
     cwd: dir,
@@ -387,7 +430,7 @@ test("uncommitted code edit on top of a docs commit → shape code, gates run (w
 test("no baseRef → shape unknown: no adaptive skips (backward compatible)", async () => {
   const logs: string[] = [];
   const result = await runConfiguredGates({
-    config: configWith({ tests: { command: "echo ok" }, lint: { command: "exit 9" } }),
+    config: configWith({ tests: { command: "bun --version" }, lint: { command: "exit 9" } }),
     sandbox,
     cwd: cleanDir,
     log: (m) => logs.push(m),

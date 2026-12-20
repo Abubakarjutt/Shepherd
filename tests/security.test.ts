@@ -25,15 +25,19 @@ function findingsOf(ev: Awaited<ReturnType<typeof securityStage>>): Finding[] {
   return (ev.details?.findings ?? []) as Finding[];
 }
 
-interface SastDetails {
+interface ScannerDetails {
   exitCode?: number;
   outputExcerpt?: string;
   error?: string;
   timedOut?: boolean;
 }
 
-function sastOf(ev: Awaited<ReturnType<typeof securityStage>>): SastDetails | undefined {
-  return ev.details?.sast as SastDetails | undefined;
+function sastOf(ev: Awaited<ReturnType<typeof securityStage>>): ScannerDetails | undefined {
+  return ev.details?.sast as ScannerDetails | undefined;
+}
+
+function auditOf(ev: Awaited<ReturnType<typeof securityStage>>): ScannerDetails | undefined {
+  return ev.details?.audit as ScannerDetails | undefined;
 }
 
 test("detects secrets and reports file:line + pattern name only", async () => {
@@ -184,4 +188,95 @@ test("no sast configured → secret-scan-only behavior unchanged", async () => {
   const ev = await securityStage({ cwd: d });
   expect(ev.status).toBe("pass");
   expect(ev.details?.sast).toBeUndefined();
+});
+
+// ── A7: dependency audit slot ───────────────────────────────────────────
+
+test("audit exit 0 → security pass with the audit details recorded", async () => {
+  const d = join(dir, "audit-pass");
+  await mkdir(d, { recursive: true });
+  await writeFile(join(d, "app.ts"), "export const x = 1;\n");
+  const ev = await securityStage({
+    cwd: d,
+    audit: "echo '0 vulnerabilities'",
+    sandbox: localSandbox,
+    timeoutMs: 30_000,
+  });
+  expect(ev.status).toBe("pass");
+  expect(ev.details?.sast).toBeUndefined();
+  const audit = auditOf(ev);
+  expect(audit?.exitCode).toBe(0);
+  expect(typeof audit?.outputExcerpt).toBe("string");
+});
+
+test("audit exit ≠ 0 → security fail with the audit exit code + excerpt", async () => {
+  const d = join(dir, "audit-fail");
+  await mkdir(d, { recursive: true });
+  await writeFile(join(d, "app.ts"), "export const x = 1;\n");
+  const ev = await securityStage({
+    cwd: d,
+    audit: "echo '1 high severity advisory' && exit 2",
+    sandbox: localSandbox,
+    timeoutMs: 30_000,
+  });
+  expect(ev.status).toBe("fail");
+  const audit = auditOf(ev);
+  expect(audit?.exitCode).toBe(2);
+  expect(String(audit?.outputExcerpt)).toContain("1 high severity advisory");
+});
+
+test("audit configured without a sandbox → error (fail-closed, never a silent pass)", async () => {
+  const d = join(dir, "audit-nosandbox");
+  await mkdir(d, { recursive: true });
+  await writeFile(join(d, "app.ts"), "export const x = 1;\n");
+  const ev = await securityStage({ cwd: d, audit: "bun audit", timeoutMs: 30_000 });
+  expect(ev.status).toBe("error");
+  expect(String(auditOf(ev)?.error)).toContain("sandbox/timeout not supplied");
+});
+
+test("audit timeout → error (fail-closed)", async () => {
+  const d = join(dir, "audit-timeout");
+  await mkdir(d, { recursive: true });
+  await writeFile(join(d, "app.ts"), "export const x = 1;\n");
+  const ev = await securityStage({
+    cwd: d,
+    audit: "sleep 2",
+    sandbox: localSandbox,
+    timeoutMs: 200,
+  });
+  expect(ev.status).toBe("error");
+  expect(auditOf(ev)?.timedOut).toBe(true);
+});
+
+test("secret findings + failing audit → fail (both recorded)", async () => {
+  const d = join(dir, "audit-with-leak");
+  await mkdir(d, { recursive: true });
+  await writeFile(join(d, "leak.ts"), `const key = "${awsKey}";\n`);
+  const ev = await securityStage({
+    cwd: d,
+    audit: "exit 2",
+    sandbox: localSandbox,
+    timeoutMs: 30_000,
+  });
+  expect(ev.status).toBe("fail");
+  expect(findingsOf(ev)).toHaveLength(1);
+  expect(auditOf(ev)?.exitCode).toBe(2);
+});
+
+test("sast timeout outranks a passing audit → error (fail-closed across scanners)", async () => {
+  const d = join(dir, "sast-error-audit-pass");
+  await mkdir(d, { recursive: true });
+  await writeFile(join(d, "app.ts"), "export const x = 1;\n");
+  // runCommand shells out (`sh -c`), so a missing binary exits 127 (fail),
+  // not a spawn error — the reachable scanner-error path here is the timeout.
+  const ev = await securityStage({
+    cwd: d,
+    sast: "sleep 2",
+    audit: "exit 0",
+    sandbox: localSandbox,
+    timeoutMs: 300,
+  });
+  expect(ev.status).toBe("error");
+  expect(sastOf(ev)?.timedOut).toBe(true);
+  expect(auditOf(ev)?.exitCode).toBe(0);
 });

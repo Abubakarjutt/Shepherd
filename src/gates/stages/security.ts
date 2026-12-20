@@ -1,14 +1,15 @@
 /**
- * G2 — secret detection gate (+ optional SAST).
+ * G2 — secret detection gate (+ optional SAST / dependency audit).
  *
  * Conservative, high-signal patterns only (false positives erode trust in a
  * blocking gate). Findings report file:line + pattern NAME only — the matched
  * content is never echoed into the verdict, logs, or check output.
  *
- * When `gates.security.sast` is configured, the scanner command also runs under
- * the sandbox after the secret scan; its outcome is folded into the stage
- * verdict (exit ≠ 0 → fail; spawn error / timeout → error, fail-closed →
- * needs-human). The scanner's truncated output excerpt is recorded in details.
+ * When `gates.security.sast` or `gates.security.audit` is configured, the
+ * scanner command also runs under the sandbox after the secret scan; its
+ * outcome is folded into the stage verdict (exit ≠ 0 → fail; spawn error /
+ * timeout → error, fail-closed → needs-human). The scanner's truncated output
+ * excerpt is recorded in details (details.sast / details.audit).
  */
 
 import { readdir } from "node:fs/promises";
@@ -32,9 +33,15 @@ export interface SecurityStageOptions {
    * exit ≠ 0 → fail, spawn error / timeout → error (fail-closed → needs-human).
    */
   sast?: string;
-  /** Sandbox for the sast run — required when `sast` is set. */
+  /**
+   * Dependency audit command (A7) — same slot shape as `sast`: runs under the
+   * sandbox after the secret scan; exit ≠ 0 → fail, spawn error / timeout →
+   * error (fail-closed → needs-human). Recorded in details.audit.
+   */
+  audit?: string;
+  /** Sandbox for scanner runs — required when `sast` or `audit` is set. */
   sandbox?: SandboxConfig;
-  /** Sast timeout (ms) — required when `sast` is set. */
+  /** Scanner timeout (ms) — required when `sast` or `audit` is set. */
   timeoutMs?: number;
 }
 
@@ -104,6 +111,53 @@ function isBinary(buf: Uint8Array): boolean {
   return probe.includes(0);
 }
 
+/** Outcome of one scanner run (sast / audit) folded into the security verdict. */
+interface ScannerOutcome {
+  /** Spawn error / timeout / missing sandbox → the stage is incomplete (error, fail-closed). */
+  error: string | undefined;
+  /** Scanner ran and exited non-zero → definitive fail. */
+  failed: boolean;
+  details: Record<string, unknown> | undefined;
+}
+
+/**
+ * Run one configured scanner command under the sandbox. Fail-closed: if the
+ * scanner cannot run (spawn error / timeout, or a hand-built call missing its
+ * sandbox), that is an `error` — never a silent pass. The runner already
+ * truncates merged output to EXCERPT_LIMIT chars, so the excerpt stays bounded.
+ */
+async function runScanner(
+  name: "sast" | "audit",
+  cmd: string | undefined,
+  opts: { sandbox?: SandboxConfig; timeoutMs?: number; cwd: string },
+): Promise<ScannerOutcome> {
+  const trimmed = cmd?.trim();
+  if (trimmed === undefined || trimmed === "") return { error: undefined, failed: false, details: undefined };
+  if (opts.sandbox === undefined || opts.timeoutMs === undefined) {
+    // The pipeline always supplies sandbox + timeout when a scanner is configured;
+    // a hand-built call that omits them must fail closed rather than skip.
+    const error = `${name} configured but sandbox/timeout not supplied to the security stage`;
+    return { error, failed: false, details: { error } };
+  }
+  const res = await runCommand(trimmed, {
+    sandbox: opts.sandbox,
+    timeoutMs: opts.timeoutMs,
+    cwd: opts.cwd,
+  });
+  if (!res.ok) return { error: res.error, failed: false, details: { error: res.error } };
+  if (res.timedOut) {
+    return {
+      error: `${name} command timed out after ${opts.timeoutMs}ms`,
+      failed: false,
+      details: { timedOut: true, outputExcerpt: res.output },
+    };
+  }
+  if (res.exitCode !== 0) {
+    return { error: undefined, failed: true, details: { exitCode: res.exitCode, outputExcerpt: res.output } };
+  }
+  return { error: undefined, failed: false, details: { exitCode: 0, outputExcerpt: res.output } };
+}
+
 export async function securityStage(opts: SecurityStageOptions): Promise<Evidence> {
   const start = Date.now();
   const findings: SecretFinding[] = [];
@@ -145,47 +199,15 @@ export async function securityStage(opts: SecurityStageOptions): Promise<Evidenc
     if (truncated) break;
   }
 
-  // ── SAST (optional): run the configured scanner command under the sandbox ──
-  // Fail-closed: if the scanner cannot run (spawn error / timeout, or a
-  // misconfigured call missing its sandbox), the security stage is incomplete →
-  // error (needs-human), never a silent pass. The runner already truncates the
-  // merged output to EXCERPT_LIMIT chars, so the excerpt stays bounded.
-  let sastError: string | undefined;
-  let sastFailed = false;
-  let sastDetails: Record<string, unknown> | undefined;
-  const sastCmd = opts.sast?.trim();
-  if (sastCmd !== undefined && sastCmd !== "") {
-    if (opts.sandbox === undefined || opts.timeoutMs === undefined) {
-      // The pipeline always supplies sandbox + timeout when sast is configured;
-      // a hand-built call that omits them must fail closed rather than skip.
-      sastError = "sast configured but sandbox/timeout not supplied to the security stage";
-      sastDetails = { error: sastError };
-    } else {
-      const res = await runCommand(sastCmd, {
-        sandbox: opts.sandbox,
-        timeoutMs: opts.timeoutMs,
-        cwd: opts.cwd,
-      });
-      if (!res.ok) {
-        sastError = res.error;
-        sastDetails = { error: res.error };
-      } else if (res.timedOut) {
-        sastError = `sast command timed out after ${opts.timeoutMs}ms`;
-        sastDetails = { timedOut: true, outputExcerpt: res.output };
-      } else if (res.exitCode !== 0) {
-        sastFailed = true;
-        sastDetails = { exitCode: res.exitCode, outputExcerpt: res.output };
-      } else {
-        sastDetails = { exitCode: 0, outputExcerpt: res.output };
-      }
-    }
-  }
+  // ── Optional scanners (SAST / dependency audit) under the sandbox ──
+  const sast = await runScanner("sast", opts.sast, opts);
+  const audit = await runScanner("audit", opts.audit, opts);
 
   // Verdict: an incomplete scanner routes to needs-human (error); otherwise any
   // secret finding or a failing scanner is a definitive fail; else pass.
   let status: Evidence["status"];
-  if (sastError !== undefined) status = "error";
-  else if (findings.length > 0 || sastFailed) status = "fail";
+  if (sast.error !== undefined || audit.error !== undefined) status = "error";
+  else if (findings.length > 0 || sast.failed || audit.failed) status = "fail";
   else status = "pass";
 
   return {
@@ -197,7 +219,8 @@ export async function securityStage(opts: SecurityStageOptions): Promise<Evidenc
       patternsChecked: SECRET_PATTERNS.length,
       findings,
       truncated,
-      ...(sastDetails !== undefined ? { sast: sastDetails } : {}),
+      ...(sast.details !== undefined ? { sast: sast.details } : {}),
+      ...(audit.details !== undefined ? { audit: audit.details } : {}),
     },
   };
 }

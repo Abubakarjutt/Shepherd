@@ -8,7 +8,9 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { COMMAND_ACTION, isBannedRuleResource } from "../permissions/policy";
+import { ADVANCED_TEST_KINDS, isTrivialCommand } from "../gates/commands";
 import type {
+  AdvancedTestKind,
   HookEntry,
   McpServerConfig,
   PermissionRule,
@@ -56,7 +58,8 @@ const TOP_LEVEL_KEYS = new Set([
 ]);
 const GATE_KEYS = new Set(["tests", "lint", "typecheck", "build", "advanced", "security", "coverage", "aiReview", "runtime"]);
 const COMMAND_GATE_KEYS = new Set(["command", "timeoutMs"]);
-const SECURITY_KEYS = new Set(["enabled", "sast", "allowlist"]);
+const ADVANCED_KEYS = new Set(["command", "timeoutMs", "kinds"]);
+const SECURITY_KEYS = new Set(["enabled", "sast", "audit", "allowlist"]);
 const COVERAGE_KEYS = new Set(["enabled", "command", "timeoutMs", "minOverall", "minDiff"]);
 const AIREVIEW_KEYS = new Set(["enabled", "criteria"]);
 const RUNTIME_KEYS = new Set(["enabled", "launch", "ready", "probes", "forbiddenLogPatterns", "timeoutMs", "readyTimeoutMs"]);
@@ -108,6 +111,33 @@ function optNumber(obj: Record<string, unknown>, key: string, path: string): num
     throw new ConfigError(`${path}.${key}: expected a positive number`);
   }
   return v;
+}
+
+/**
+ * A7: advanced-testing claims must declare what they run. `kinds` is REQUIRED
+ * when the advanced section is present — a non-empty list of fuzz/property/
+ * mutation, no duplicates. An undeclared claim is unverifiable and fails closed.
+ */
+function validatedAdvancedKinds(value: unknown, path: string): AdvancedTestKind[] {
+  if (!Array.isArray(value) || value.length === 0) {
+    throw new ConfigError(
+      `${path}.kinds: required — declare at least one of ${ADVANCED_TEST_KINDS.join(", ")} (what the command runs)`,
+    );
+  }
+  const valid: AdvancedTestKind[] = [];
+  for (const k of value) {
+    const match = typeof k === "string" ? ADVANCED_TEST_KINDS.find((v) => v === k) : undefined;
+    if (match === undefined) {
+      throw new ConfigError(
+        `${path}.kinds: "${String(k)}" is not one of ${ADVANCED_TEST_KINDS.join(", ")}`,
+      );
+    }
+    if (valid.includes(match)) {
+      throw new ConfigError(`${path}.kinds: duplicate kind "${match}"`);
+    }
+    valid.push(match);
+  }
+  return valid;
 }
 
 /** Coverage thresholds are percentages: 0–100 inclusive (0 = "no minimum"). */
@@ -321,10 +351,22 @@ export function validateConfig(raw: Record<string, unknown>, path = "<config>"):
       const section = gates[name];
       if (section === undefined) continue;
       const rec = asMapping(section, `${path}:gates.${name}`);
-      assertKeys(rec, COMMAND_GATE_KEYS, `${path}:gates.${name}`);
+      assertKeys(rec, name === "advanced" ? ADVANCED_KEYS : COMMAND_GATE_KEYS, `${path}:gates.${name}`);
       const command = reqString(rec, "command", `${path}:gates.${name}`);
+      // A7: a command gate that verifies nothing is theater — `tests: "echo ok"`
+      // would formally satisfy the floor while proving nothing. Reject at load.
+      if (isTrivialCommand(command)) {
+        throw new ConfigError(
+          `${path}:gates.${name}.command: no-op command "${command}" — a command gate must actually verify something`,
+        );
+      }
       const timeoutMs = optNumber(rec, "timeoutMs", `${path}:gates.${name}`);
-      config.gates[name] = timeoutMs === undefined ? { command } : { command, timeoutMs };
+      if (name === "advanced") {
+        const kinds = validatedAdvancedKinds(rec.kinds, `${path}:gates.advanced`);
+        config.gates.advanced = timeoutMs === undefined ? { command, kinds } : { command, timeoutMs, kinds };
+      } else {
+        config.gates[name] = timeoutMs === undefined ? { command } : { command, timeoutMs };
+      }
     }
 
     if (gates.security !== undefined) {
@@ -334,11 +376,13 @@ export function validateConfig(raw: Record<string, unknown>, path = "<config>"):
         throw new ConfigError(`${path}:gates.security.enabled: expected a boolean`);
       }
       const sast = optString(rec, "sast", `${path}:gates.security`);
+      const audit = optString(rec, "audit", `${path}:gates.security`);
       const allowlist =
         rec.allowlist !== undefined ? reqStringArray(rec, "allowlist", `${path}:gates.security`) : undefined;
       config.gates.security = {
         enabled: rec.enabled,
         ...(sast !== undefined ? { sast } : {}),
+        ...(audit !== undefined ? { audit } : {}),
         ...(allowlist !== undefined ? { allowlist } : {}),
       };
     }
@@ -668,11 +712,16 @@ gates:
   #   command: "bun run build"
   # advanced:          # fuzz / property / mutation tests — where the stack supports them (M4)
   #   command: "bun run test:advanced"
+  #   kinds: ["fuzz", "property"]  # REQUIRED — declare what the command runs;
+  #                                # an undeclared claim is unverifiable (A7)
   security:
     enabled: true     # secret scan (never echoes matched content)
     # sast: "bun run lint:security"  # optional SAST command — run under the
     #                                # sandbox AFTER the secret scan; exit ≠ 0 fails
     #                                # the gate, spawn error / timeout → needs-human
+    # audit: "bun audit"            # optional dependency audit — same slot shape
+    #                                # as sast: runs under the sandbox after the
+    #                                # secret scan; exit ≠ 0 fails the gate
     # allowlist:                    # globs excluded from the secret scan
     #   - "tests/security-fixtures/**"
   # coverage:          # G3 — overall + diff-coverage thresholds

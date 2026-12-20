@@ -13,8 +13,13 @@
  * code gates (lint/typecheck/build/advanced-tests/runtime/coverage/ai-review)
  * are adaptively skipped with the same skip-evidence shape. tests + security
  * are the floor and never adaptively skip; an unknown shape skips nothing.
+ *
+ * A7: command gates refuse no-op commands and undeclared advanced-test claims
+ * at runtime (fail-closed error evidence). Validated configs are already
+ * rejected at load; the guard here is defense-in-depth for hand-built configs.
  */
 
+import { ADVANCED_TEST_KINDS, isTrivialCommand } from "./commands";
 import { aiReviewStage } from "./stages/aireview";
 import { commandStage } from "./stages/command";
 import { coverageStage } from "./stages/coverage";
@@ -155,6 +160,37 @@ export async function runConfiguredGates(options: PipelineOptions): Promise<Pipe
       evidence.push(adaptiveSkipEvidence(s.stage));
       continue;
     }
+    // A7 guard: a no-op command verifies nothing — refuse loudly (error →
+    // needs-human) rather than manufacture a pass. Conservative direction:
+    // `true && bun test` runs real work and passes this check.
+    if (isTrivialCommand(s.command)) {
+      log(`▶ ${s.stage}: rejected — no-op command`);
+      evidence.push({
+        stage: s.stage,
+        status: "error",
+        durationMs: 0,
+        details: { reason: `${s.stage} command is a no-op ("${s.command}") — refusing to verify nothing` },
+      });
+      continue;
+    }
+    // A7 guard: an advanced-testing claim must declare what it runs (fuzz/
+    // property/mutation); an undeclared claim is unverifiable → fail closed.
+    if (s.stage === "advanced-tests") {
+      const kinds = g.advanced?.kinds;
+      const kindsValid = kinds !== undefined && kinds.length > 0 && kinds.every((k) => ADVANCED_TEST_KINDS.includes(k));
+      if (!kindsValid) {
+        log(`▶ ${s.stage}: rejected — declared kinds required (${ADVANCED_TEST_KINDS.join("|")})`);
+        evidence.push({
+          stage: s.stage,
+          status: "error",
+          durationMs: 0,
+          details: {
+            reason: "advanced-tests requires declared kinds (fuzz, property, mutation) — an undeclared claim is unverifiable",
+          },
+        });
+        continue;
+      }
+    }
     log(`▶ ${s.stage}: ${s.command}`);
     const ev = await commandStage({ stage: s.stage, command: s.command, sandbox, timeoutMs: s.timeoutMs, cwd });
     evidence.push(ev);
@@ -195,13 +231,19 @@ export async function runConfiguredGates(options: PipelineOptions): Promise<Pipe
   const sec = g.security;
   if (sec?.enabled) {
     const sastCmd = sec.sast?.trim();
-    const hasSast = sastCmd !== undefined && sastCmd !== "";
-    log(hasSast ? "▶ security: secret scan + sast" : "▶ security: secret scan");
+    const auditCmd = sec.audit?.trim();
+    const parts = ["secret scan"];
+    if (sastCmd !== undefined && sastCmd !== "") parts.push("sast");
+    if (auditCmd !== undefined && auditCmd !== "") parts.push("audit");
+    log(`▶ security: ${parts.join(" + ")}`);
     const ev = await securityStage({
       cwd,
       allowlist: sec.allowlist,
       ...(sastCmd !== undefined && sastCmd !== ""
         ? { sast: sastCmd, sandbox, timeoutMs: defaultTimeout }
+        : {}),
+      ...(auditCmd !== undefined && auditCmd !== ""
+        ? { audit: auditCmd, sandbox, timeoutMs: defaultTimeout }
         : {}),
     });
     evidence.push(ev);

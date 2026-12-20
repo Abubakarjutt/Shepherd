@@ -139,28 +139,64 @@ export type ChangedFilesResult = { ok: true; files: string[] } | { ok: false; er
 
 /**
  * Everything that changed relative to the base, in three layers unioned:
- *   1. committed changes (`git diff --name-only -z <base>...HEAD`, three-dot
- *      = merge-base semantics, the same convention coverage/ai-review use),
- *   2. uncommitted worktree changes (`git diff --name-only -z HEAD` — the
+ *   1. committed changes (`git diff --name-status -M -z <base>...HEAD`,
+ *      three-dot = merge-base semantics, the same convention coverage/ai-review use),
+ *   2. uncommitted worktree changes (`git diff --name-status -M -z HEAD` — the
  *      gates run against the worktree, and the fix loop edits it in place),
  *   3. untracked files (`git ls-files --others --exclude-standard`).
  * `-z` keeps paths exact (no core.quotePath mangling of spaces/unicode).
+ *
+ * Rename detection (A7): with `-M`, git reports moves as R entries carrying
+ * BOTH the old and new path; both enter the changed set. Classification is
+ * fail-closed, so a file moved between lands is judged at both addresses —
+ * a move out of source land (src/foo.ts → docs/foo.md) keeps the shape at
+ * "code" instead of silently becoming docs-only. A pure rename (R100) changes
+ * no content: behavior preservation is enforced by the tests + security floor
+ * (never adaptively skipped) and the runtime probes when enabled.
  */
 export async function computeChangedFiles(cwd: string, baseRef: string): Promise<ChangedFilesResult> {
-  const committed = await runGitPaths(cwd, ["diff", "--name-only", "-z", `${baseRef}...HEAD`]);
+  const committed = await runGitPaths(cwd, ["diff", "--name-status", "-M", "-z", `${baseRef}...HEAD`]);
   if (!committed.ok) return { ok: false, error: committed.error };
-  const worktree = await runGitPaths(cwd, ["diff", "--name-only", "-z", "HEAD"]);
+  const worktree = await runGitPaths(cwd, ["diff", "--name-status", "-M", "-z", "HEAD"]);
   if (!worktree.ok) return { ok: false, error: worktree.error };
   const untracked = await runGitPaths(cwd, ["ls-files", "--others", "--exclude-standard", "-z"]);
   if (!untracked.ok) return { ok: false, error: untracked.error };
 
   const files = new Set<string>();
-  for (const text of [committed.text, worktree.text, untracked.text]) {
-    for (const p of text.split("\0")) {
-      if (p !== "") files.add(p);
-    }
+  for (const text of [committed.text, worktree.text]) {
+    for (const p of parseNameStatus(text)) files.add(p);
+  }
+  for (const p of untracked.text.split("\0")) {
+    if (p !== "") files.add(p);
   }
   return { ok: true, files: [...files] };
+}
+
+/**
+ * Parse `git diff --name-status -z` output: NUL-separated fields — a status
+ * token (possibly with a similarity score, e.g. "R100") followed by one path,
+ * except rename/copy (R/C), which carry the old AND new path. Returns every
+ * path (both sides of a rename), skipping empty tokens.
+ */
+function parseNameStatus(text: string): string[] {
+  const tokens = text.split("\0");
+  const paths: string[] = [];
+  let i = 0;
+  while (i < tokens.length) {
+    const status = tokens[i] ?? "";
+    if (status === "") {
+      i++;
+      continue;
+    }
+    const letter = status[0] ?? "";
+    const pathCount = letter === "R" || letter === "C" ? 2 : 1;
+    for (let p = 0; p < pathCount; p++) {
+      const t = tokens[i + 1 + p];
+      if (t !== undefined && t !== "") paths.push(t);
+    }
+    i += 1 + pathCount;
+  }
+  return paths;
 }
 
 const FAIL_CLOSED = "adaptive selection disabled — fail-closed: every configured gate runs";

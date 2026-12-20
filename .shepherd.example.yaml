@@ -20,6 +20,9 @@ gates:
   advanced:                # M4 — fuzz/property/mutation testing; any command,
                            # evidence stage "advanced-tests", same fail-closed semantics
     command: "bun run test:fuzz"
+    kinds: ["fuzz"]        # REQUIRED (A7) — declare what the command runs:
+                           # fuzz | property | mutation; an undeclared claim is
+                           # unverifiable and rejected at config load
     timeoutMs: 300000
   security:
     enabled: true

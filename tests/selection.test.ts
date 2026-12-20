@@ -7,7 +7,7 @@
  */
 
 import { test, expect, afterAll } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -206,4 +206,70 @@ test("non-git directory → unknown (git failure), never a crash", async () => {
   const selection = await selectChangeShape(dir, "main");
   expect(selection.shape).toBe("unknown");
   expect(selection.reason).toContain("change detection failed");
+});
+
+// ── A7: rename detection (git diff --name-status -M) ────────────────────
+
+test("committed rename contributes BOTH old and new paths", async () => {
+  const { dir, baseSha } = await makeRepo();
+  await git(dir, "mv", "app.ts", "lib.ts");
+  await git(dir, "commit", "-m", "move");
+  const result = await computeChangedFiles(dir, baseSha);
+  expect(result.ok).toBe(true);
+  if (!result.ok) return;
+  expect(result.files.sort()).toEqual(["app.ts", "lib.ts"]);
+  const selection = await selectChangeShape(dir, baseSha);
+  expect(selection.shape).toBe("code");
+  expect(selection.kinds.source).toBe(2);
+});
+
+test("rename into docs land keeps the shape at code (fail-closed at both addresses)", async () => {
+  const { dir, baseSha } = await makeRepo();
+  mkdirSync(join(dir, "docs"), { recursive: true });
+  await git(dir, "mv", "app.ts", "docs/app.md");
+  await git(dir, "commit", "-m", "move");
+  const selection = await selectChangeShape(dir, baseSha);
+  expect(selection.shape).toBe("code");
+  expect(selection.kinds.source).toBe(1);
+  expect(selection.kinds.docs).toBe(1);
+});
+
+test("rename with modification contributes both paths", async () => {
+  const { dir, baseSha } = await makeRepo();
+  await git(dir, "mv", "app.ts", "lib.ts");
+  writeFileSync(join(dir, "lib.ts"), "export const a = 2;\n");
+  await git(dir, "add", ".");
+  await git(dir, "commit", "-m", "move+edit");
+  const result = await computeChangedFiles(dir, baseSha);
+  expect(result.ok).toBe(true);
+  if (!result.ok) return;
+  expect(result.files.sort()).toEqual(["app.ts", "lib.ts"]);
+});
+
+test("staged (uncommitted) rename is detected in the worktree layer", async () => {
+  const { dir, baseSha } = await makeRepo();
+  await git(dir, "mv", "app.ts", "lib.ts"); // staged, not committed
+  const result = await computeChangedFiles(dir, baseSha);
+  expect(result.ok).toBe(true);
+  if (!result.ok) return;
+  expect(result.files.sort()).toEqual(["app.ts", "lib.ts"]);
+});
+
+test("pure docs rename stays docs-only (behavior preservation: floor + probes still run)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "shepherd-selection-docsrename-"));
+  repoDirs.push(dir);
+  await git(dir, "init", "-b", "main");
+  await git(dir, "config", "user.email", "shepherd@test.local");
+  await git(dir, "config", "user.name", "Shepherd Test");
+  await git(dir, "config", "commit.gpgsign", "false");
+  mkdirSync(join(dir, "docs"), { recursive: true });
+  writeFileSync(join(dir, "docs", "old.md"), "# old\n");
+  await git(dir, "add", ".");
+  await git(dir, "commit", "-m", "base");
+  const baseSha = (await git(dir, "rev-parse", "HEAD")).trim();
+  await git(dir, "mv", "docs/old.md", "docs/new.md");
+  await git(dir, "commit", "-m", "rename");
+  const selection = await selectChangeShape(dir, baseSha);
+  expect(selection.shape).toBe("docs-only");
+  expect(selection.files.sort()).toEqual(["docs/new.md", "docs/old.md"]);
 });

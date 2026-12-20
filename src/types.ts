@@ -331,15 +331,21 @@ export interface RuntimeGateConfig {
   readyTimeoutMs?: number;
 }
 
+/** What an advanced-tests command claims to run. REQUIRED at config validation
+ *  (A7): an advanced-testing claim that doesn't declare its kinds is unverifiable. */
+export type AdvancedTestKind = "fuzz" | "property" | "mutation";
+
 export interface ShepherdConfig {
   gates: {
     tests?: { command: string; timeoutMs?: number };
     lint?: { command: string; timeoutMs?: number };
     typecheck?: { command: string; timeoutMs?: number };
     build?: { command: string; timeoutMs?: number };
-    /** Advanced testing (fuzz/property/mutation) — "where the stack supports it" (design §4). */
-    advanced?: { command: string; timeoutMs?: number };
-    security?: { enabled: boolean; sast?: string; allowlist?: string[] };
+    /** Advanced testing (fuzz/property/mutation) — "where the stack supports it" (design §4).
+     *  `kinds` is required at validation; optional here so hand-built configs can be
+     *  rejected by the pipeline's runtime guard instead of crashing at the type level. */
+    advanced?: { command: string; timeoutMs?: number; kinds?: AdvancedTestKind[] };
+    security?: { enabled: boolean; sast?: string; audit?: string; allowlist?: string[] };
     coverage?: {
       enabled: boolean;
       /** Coverage command (REQUIRED when enabled): produces coverage-summary.json / lcov.info / percentage text. */

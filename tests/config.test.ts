@@ -446,12 +446,46 @@ test("approvers parsed as a string array, defaulting to empty", async () => {
 });
 
 test("advanced gate validated as a command stage", async () => {
-  const p = await writeConfig("advanced.yaml", "gates:\n  advanced:\n    command: \"bun run test:fuzz\"\n");
+  const p = await writeConfig("advanced.yaml", "gates:\n  advanced:\n    command: \"bun run test:fuzz\"\n    kinds: [\"fuzz\"]\n");
   const c = loadConfig(p);
   expect(c.gates.advanced?.command).toBe("bun run test:fuzz");
+  expect(c.gates.advanced?.kinds).toEqual(["fuzz"]);
   // Same strictness as tests/lint/typecheck: command required, unknown sub-keys rejected.
-  expect(() => validateConfig({ gates: { advanced: { command: "x", fuzzers: 2 } } })).toThrow(ConfigError);
+  expect(() => validateConfig({ gates: { advanced: { command: "x", fuzzers: 2, kinds: ["fuzz"] } } })).toThrow(ConfigError);
   expect(() => validateConfig({ gates: { advanced: {} } })).toThrow(ConfigError);
+});
+
+test("A7: command gates reject no-op commands at validation (theater guard)", async () => {
+  // `tests: "echo ok"` would formally satisfy the A4 floor while proving
+  // nothing — every command gate refuses bare no-ops at load.
+  for (const gate of ["tests", "lint", "typecheck", "build"] as const) {
+    expect(() => validateConfig({ gates: { [gate]: { command: "echo ok" } } })).toThrow(/no-op command/);
+    expect(() => validateConfig({ gates: { [gate]: { command: "true" } } })).toThrow(/no-op command/);
+    expect(() => validateConfig({ gates: { [gate]: { command: "  :  " } } })).toThrow(/no-op command/);
+  }
+  expect(() => validateConfig({ gates: { advanced: { command: "printf done", kinds: ["fuzz"] } } })).toThrow(/no-op command/);
+});
+
+test("A7: shell-structured commands are NOT trivial (conservative direction)", async () => {
+  const c = validateConfig({ gates: { tests: { command: "true && bun test" } } });
+  expect(c.gates.tests?.command).toBe("true && bun test");
+  const c2 = validateConfig({ gates: { lint: { command: "echo linting | bunx eslint ." } } });
+  expect(c2.gates.lint?.command).toBe("echo linting | bunx eslint .");
+});
+
+test("A7: advanced kinds required, validated against the known set, no duplicates", async () => {
+  expect(() => validateConfig({ gates: { advanced: { command: "bun run test:fuzz" } } })).toThrow(/kinds: required/);
+  expect(() => validateConfig({ gates: { advanced: { command: "bun run test:fuzz", kinds: [] } } })).toThrow(/kinds: required/);
+  expect(() => validateConfig({ gates: { advanced: { command: "bun run test:fuzz", kinds: ["unit"] } } })).toThrow(/not one of/);
+  expect(() => validateConfig({ gates: { advanced: { command: "bun run test:fuzz", kinds: ["fuzz", "fuzz"] } } })).toThrow(/duplicate kind/);
+  const c = validateConfig({ gates: { advanced: { command: "bun run test:adv", kinds: ["property", "mutation"] } } });
+  expect(c.gates.advanced?.kinds).toEqual(["property", "mutation"]);
+});
+
+test("A7: security audit slot validated (known key, string value)", async () => {
+  const c = validateConfig({ gates: { security: { enabled: true, audit: "bun audit" } } });
+  expect(c.gates.security?.audit).toBe("bun audit");
+  expect(() => validateConfig({ gates: { security: { enabled: true, audits: "bun audit" } } })).toThrow(ConfigError);
 });
 
 // ── M6: provider model/contextWindow + mcpServers ──────────────────────
