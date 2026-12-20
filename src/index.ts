@@ -34,10 +34,10 @@ import { CONFIG_TEMPLATE, ConfigError, DEFAULT_CONFIG_PATH, GLOBAL_CONFIG_TEMPLA
 import { detectBaseRef } from "./gates/diff";
 import { countConfiguredGates, runConfiguredGates } from "./gates/pipeline";
 import type { PipelineResult } from "./gates/pipeline";
-import { assembleVerdict, EXIT_CODES, EXIT_CONFIG_ERROR } from "./gates/verdict";
+import { appendReason, assembleVerdict, EXIT_CODES, EXIT_CONFIG_ERROR } from "./gates/verdict";
 import { runHooks } from "./hooks/engine";
 import { CodeIndex } from "./index/store";
-import { runFixLoop } from "./loop/fixLoop";
+import { routeFixVerdict, runFixLoop } from "./loop/fixLoop";
 import { runRetro } from "./loop/retro";
 import { loadPermissionRules } from "./permissions/store";
 import { ProviderResolutionError, resolveProvider, resolveProviderEntry } from "./providers";
@@ -655,39 +655,7 @@ async function attemptFix(args: {
     prNumber,
     fixIterations: result.iterations,
   });
-  if (result.status === "provider-error") {
-    // The harness couldn't do its job — route to a reviewer.
-    revised.verdict = "needs-human";
-    revised.reason = appendReason(revised.reason, `fix loop aborted: ${result.reason ?? "provider error"}`);
-  } else if (result.status === "unproven") {
-    // Prove-the-test (thesis P5): gates passed on re-run, but the workspace
-    // never changed — the pass is not attributable to a fix (a flaky gate going
-    // away is not a fix). Fail closed: route to a reviewer instead of crediting
-    // a pass nobody caused.
-    revised.verdict = "needs-human";
-    revised.reason = appendReason(revised.reason, `prove-the-test failed: ${result.reason ?? "workspace unchanged"}`);
-  } else if (result.status !== "fixed") {
-    // exhausted / guard-stop / refused / retries-exhausted: gates unchanged or
-    // still failing — the verdict stays fail. Never silently pass.
-    revised.reason = appendReason(
-      revised.reason,
-      `fix loop ended (${result.status}): ${result.reason ?? "no reason recorded"}`,
-    );
-  }
-  if (result.status === "fixed" && result.attribution === "unknown") {
-    // Not a git workspace: attribution cannot run. The verdict stays
-    // evidence-driven, but record that proof is unavailable — transparent,
-    // not silent.
-    revised.reason = appendReason(
-      revised.reason,
-      "prove-the-test: attribution unavailable (workspace is not a git repository)",
-    );
-  }
-  return revised;
-}
-
-function appendReason(existing: string | undefined, extra: string): string {
-  return existing !== undefined ? `${existing}; ${extra}` : extra;
+  return routeFixVerdict(revised, result);
 }
 
 function logEvent(event: SessionEvent, log: (msg: string) => void): void {

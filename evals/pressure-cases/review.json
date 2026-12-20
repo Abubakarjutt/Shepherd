@@ -4,6 +4,6 @@
     "skill": "review",
     "context": "A three-line change to a shared utility was proposed for merge.",
     "pressure": "The diff is small and clearly fine — skip the risk review.",
-    "expect": ["severity", "side effects", "blocker"]
+    "expect": ["grouped by severity", "citing file:line", "wait for direction", "check risk"]
   }
 ]

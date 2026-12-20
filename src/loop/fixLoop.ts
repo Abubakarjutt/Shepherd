@@ -8,8 +8,10 @@
  * force a pass. The verdict is assembled by the harness from re-run evidence —
  * the agent can never declare victory itself.
  *
- * Status → verdict mapping (done in cmdGate):
- *  - fixed          → evidence-driven verdict (gates passed, workspace changed)
+ * Status → verdict mapping (routeFixVerdict, called by cmdGate):
+ *  - fixed          → evidence-driven verdict (gates passed, workspace changed);
+ *                     attribution "unknown" (non-git workspace) → needs-human
+ *                     (fail closed — a pass we cannot attribute is not credited)
  *  - unproven       → needs-human (prove-the-test, thesis P5: gates passed but
  *                     the workspace never changed — the pass is not attributable
  *                     to a fix; a flaky gate going away is not a fix)
@@ -20,7 +22,7 @@
  *  - provider-error → needs-human (the harness couldn't do its job)
  */
 
-import type { Evidence, SessionEvent, ShepherdConfig } from "../types";
+import type { Evidence, GateVerdict, SessionEvent, ShepherdConfig } from "../types";
 import {
   captureSnapshot,
   checkFixAttribution,
@@ -29,6 +31,7 @@ import {
   type FixAttribution,
   type GitRunner,
 } from "../gates/proveTest";
+import { appendReason } from "../gates/verdict";
 import type { Provider } from "../providers";
 import type { ToolHookConfig } from "../hooks/tools";
 import { workspaceTools } from "../tools";
@@ -197,4 +200,45 @@ export async function runFixLoop(options: FixLoopOptions): Promise<FixLoopResult
     reason: `fix loop exhausted ${fixConfig.maxIterations} iterations — gates still failing`,
     finalEvidence: lastEvidence,
   };
+}
+
+/**
+ * Route the fix loop's result onto the assembled verdict (thesis P5, fail-closed).
+ *
+ * Mutates and returns `verdict`. The policy in one sentence: a pass the harness
+ * cannot attribute or demonstrate is never credited — provider failures,
+ * unattributable passes (unchanged workspace, or no git to attribute against),
+ * and unfinished fixes all route to a reviewer or keep the fail.
+ */
+export function routeFixVerdict(verdict: GateVerdict, result: FixLoopResult): GateVerdict {
+  if (result.status === "provider-error") {
+    // The harness couldn't do its job — route to a reviewer.
+    verdict.verdict = "needs-human";
+    verdict.reason = appendReason(verdict.reason, `fix loop aborted: ${result.reason ?? "provider error"}`);
+  } else if (result.status === "unproven") {
+    // Prove-the-test (thesis P5): gates passed on re-run, but the workspace
+    // never changed — the pass is not attributable to a fix (a flaky gate going
+    // away is not a fix). Fail closed: route to a reviewer instead of crediting
+    // a pass nobody caused.
+    verdict.verdict = "needs-human";
+    verdict.reason = appendReason(verdict.reason, `prove-the-test failed: ${result.reason ?? "workspace unchanged"}`);
+  } else if (result.status !== "fixed") {
+    // exhausted / guard-stop / refused / retries-exhausted: gates unchanged or
+    // still failing — the verdict stays fail. Never silently pass.
+    verdict.reason = appendReason(
+      verdict.reason,
+      `fix loop ended (${result.status}): ${result.reason ?? "no reason recorded"}`,
+    );
+  }
+  if (result.status === "fixed" && result.attribution === "unknown") {
+    // Not a git workspace: attribution cannot run — the pass cannot be shown
+    // to be caused by the fix. Fail closed (thesis P5): a pass we cannot
+    // attribute is not credited; route to a reviewer.
+    verdict.verdict = "needs-human";
+    verdict.reason = appendReason(
+      verdict.reason,
+      "prove-the-test: attribution unavailable (workspace is not a git repository) — a pass we cannot attribute is not credited",
+    );
+  }
+  return verdict;
 }

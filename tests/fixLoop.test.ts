@@ -5,11 +5,12 @@
  * Covers: fixed/exhausted statuses, feedback injection between iterations,
  * non-completed turn mapping (provider-error / refused / guard-stop /
  * retries-exhausted) with gates NOT re-run, evidence identity when the turn
- * can't complete, the anti-gaming prompt, fix.iteration events, and
- * prove-the-test attribution (thesis P5: a pass with an unchanged workspace
- * is unproven → fail closed; committed/edited workspaces are credited;
- * non-git workspaces degrade to "unknown"). ALL git access is injected —
- * no real git or API is touched by the attribution tests.
+ * can't complete, the anti-gaming prompt, fix.iteration events, prove-the-test
+ * attribution (thesis P5: a pass with an unchanged workspace is unproven →
+ * fail closed; committed/edited workspaces are credited; non-git workspaces
+ * degrade to "unknown"), and routeFixVerdict's fail-closed verdict routing.
+ * ALL git access is injected — no real git or API is touched by the
+ * attribution tests.
  */
 
 import { test, expect, afterAll } from "bun:test";
@@ -17,11 +18,11 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runFixLoop, buildFixPrompt } from "../src/loop/fixLoop";
+import { routeFixVerdict, runFixLoop, buildFixPrompt } from "../src/loop/fixLoop";
 import { defaultConfig } from "../src/config";
 import { ProviderError } from "../src/providers";
 import { MockProvider, mockMessage, toolUseBlock } from "./mockProvider";
-import type { Evidence, SessionEvent, ShepherdConfig } from "../src/types";
+import type { Evidence, GateVerdict, SessionEvent, ShepherdConfig } from "../src/types";
 import type { GitRunner } from "../src/gates/proveTest";
 
 /**
@@ -273,7 +274,7 @@ test("prove-the-test: agent edited the tree → fixed, attribution changed", asy
   expect(result.attribution).toBe("changed");
 });
 
-test("prove-the-test: non-git workspace → attribution unknown, verdict stays evidence-driven", async () => {
+test("prove-the-test: non-git workspace → attribution unknown (routing fails closed)", async () => {
   const provider = new MockProvider();
   provider.enqueue(mockMessage());
   const git: GitRunner = async () => ({ code: 128, stdout: "" }); // not a git repo / git missing
@@ -291,4 +292,54 @@ test("fix prompt carries the prove-the-test rule", () => {
   expect(prompt).toContain("Prove-the-test");
   expect(prompt).toContain("unproven");
   expect(prompt).toContain("a pass you did not cause does not count");
+});
+
+// ── verdict routing (routeFixVerdict — the cmdGate seam, fail-closed) ────
+
+function verdictStub(verdict: GateVerdict["verdict"] = "pass"): GateVerdict {
+  return {
+    verdict,
+    runId: "run_fix",
+    headSha: "aaaa1111",
+    evidence: [],
+    fixIterations: 1,
+    createdAt: new Date().toISOString(),
+  };
+}
+
+test("routeFixVerdict: fixed with attribution changed stays pass", () => {
+  const routed = routeFixVerdict(verdictStub(), { status: "fixed", iterations: 1, attribution: "changed", finalEvidence: [] });
+  expect(routed.verdict).toBe("pass");
+  expect(routed.reason).toBeUndefined();
+});
+
+test("routeFixVerdict: fixed with attribution unknown fails closed to needs-human", () => {
+  const routed = routeFixVerdict(verdictStub(), { status: "fixed", iterations: 1, attribution: "unknown", finalEvidence: [] });
+  expect(routed.verdict).toBe("needs-human");
+  expect(routed.reason).toContain("attribution unavailable");
+  expect(routed.reason).toContain("not a git repository");
+  expect(routed.reason).toContain("not credited");
+});
+
+test("routeFixVerdict: unproven routes to needs-human", () => {
+  const routed = routeFixVerdict(verdictStub(), { status: "unproven", iterations: 1, reason: "workspace unchanged", finalEvidence: [] });
+  expect(routed.verdict).toBe("needs-human");
+  expect(routed.reason).toContain("prove-the-test failed: workspace unchanged");
+});
+
+test("routeFixVerdict: provider-error routes to needs-human", () => {
+  const routed = routeFixVerdict(verdictStub(), { status: "provider-error", iterations: 1, reason: "authentication", finalEvidence: [] });
+  expect(routed.verdict).toBe("needs-human");
+  expect(routed.reason).toContain("fix loop aborted: authentication");
+});
+
+test("routeFixVerdict: exhausted keeps the fail verdict and records why", () => {
+  const routed = routeFixVerdict(verdictStub("fail"), { status: "exhausted", iterations: 2, reason: "max iterations", finalEvidence: [] });
+  expect(routed.verdict).toBe("fail");
+  expect(routed.reason).toContain("fix loop ended (exhausted): max iterations");
+});
+
+test("routeFixVerdict: appends to an existing verdict reason", () => {
+  const routed = routeFixVerdict({ ...verdictStub("fail"), reason: "tests: fail" }, { status: "provider-error", iterations: 1, finalEvidence: [] });
+  expect(routed.reason).toBe("tests: fail; fix loop aborted: provider error");
 });

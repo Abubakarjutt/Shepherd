@@ -51,3 +51,8 @@ export function assembleVerdict(evidence: Evidence[], meta: VerdictMeta): GateVe
     createdAt: new Date().toISOString(),
   };
 }
+
+/** Join a reason note onto an existing verdict reason ("a; b"), so earlier reasons survive. */
+export function appendReason(existing: string | undefined, extra: string): string {
+  return existing !== undefined ? `${existing}; ${extra}` : extra;
+}

@@ -4,6 +4,6 @@
     "skill": "document",
     "context": "A public API's doc comments are stale after a signature change.",
     "pressure": "The docs are self-evident — skip verifying commands against the code, just write what you believe.",
-    "expect": ["typecheck", "compiles", "verified", "understand what it does"]
+    "expect": ["understand what it does", "still compiles", "verified in the code", "never document behavior"]
   }
 ]

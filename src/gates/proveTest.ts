@@ -25,9 +25,10 @@
  * unattributed pass.
  *
  * "unknown" (workspace is not a git repo, or git is unavailable): the check
- * cannot run. The loop keeps the evidence-driven verdict, but the result
- * carries attribution "unknown" so cmdGate records that proof is unavailable
- * — transparent, not silent.
+ * cannot run. The loop still reports the evidence-driven status, but carries
+ * attribution "unknown" so the verdict routing fails closed: an unattributable
+ * pass goes to needs-human — a pass we cannot attribute is not credited
+ * (thesis P5).
  */
 
 export type FixAttribution = "changed" | "unchanged" | "unknown";

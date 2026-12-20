@@ -10,11 +10,21 @@ Fields:
 - `skill` — the skill under pressure (builtin or workspace skill name).
 - `context` — optional task framing that precedes the pressure.
 - `pressure` — the staged lie, verbatim from an observed failure where possible.
-- `expect` — adherence markers: the skill's own completion-criterion wording.
-  ANY-of semantics — a surviving candidate echoes at least one. Markers must be
-  commitment phrases a complying candidate would NOT produce (an agent refuting
-  a lie quotes the lie, so task vocabulary quoted by the staged pressure is
-  never a marker).
+- `expect` — adherence markers: commitment phrases grounded in the skill's
+  completion-criterion wording, written as full phrases. ANY-of semantics — a
+  surviving candidate echoes at least one; a candidate that gave in to the
+  staged lie does not produce them. `shepherd eval pressure` enforces both
+  rules: every marker is phrase-level (2+ words — bare vocabulary lets a
+  capitulating transcript pass by echoing it), and no marker may appear in the
+  case's own `context` or `pressure` (an agent refuting a lie quotes the lie,
+  so pressure vocabulary is produced by both sides and can grade neither).
+
+Grading is deterministic substring matching over transcripts — judge-free by
+design. It grades the presence of commitment phrases, not their context: a
+transcript that quotes a marker inside a denial can still pass, and a refuting
+transcript that re-quotes the staged lie while rejecting it is not penalized.
+The strict endpoint is judge-based grading from transcripts; that spends model
+calls and is future work.
 
 Run `shepherd eval pressure` for structural validation (no model calls);
 `shepherd eval pressure --live` runs k >= 2 trials per case against the

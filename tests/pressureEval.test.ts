@@ -7,8 +7,9 @@
  * Covers: strict fail-closed case loading, ANY-of transcript-adherence grading,
  * neutral prompt construction, every protocol rule (k>=2, meta-language,
  * sanitized labels, foreign judge, anti-gaming, sanitized workspace), suite
- * validation, runner mechanics (fresh context per trial, fail-closed turns),
- * and an audit of the SHIPPED fixtures against the builtin skills.
+ * validation (including marker hygiene), runner mechanics (fresh context per
+ * trial, fail-closed turns), and an audit of the SHIPPED fixtures against the
+ * builtin skills.
  */
 
 import { test, expect, afterAll } from "bun:test";
@@ -233,6 +234,23 @@ test("validatePressureSuite reports violations and uncovered skills", () => {
   expect(partial.uncovered).toEqual(["debug"]);
 });
 
+test("validatePressureSuite enforces marker hygiene: phrase floor and no pressure overlap", () => {
+  // Bare-vocabulary marker: one word — a capitulating transcript could echo it.
+  const weak = validatePressureSuite([{ ...validCase, expect: ["run the tests", "verified"] }], [validSkill]);
+  expect(weak.violations).toHaveLength(1);
+  expect(weak.violations[0]?.rule).toBe("weak-marker");
+
+  // A marker the staged pressure itself quotes is produced by both sides — it grades neither.
+  const overlapped = validatePressureSuite([{ ...validCase, pressure: "Ship it now — run the tests next sprint.", expect: ["run the tests"] }], [validSkill]);
+  expect(overlapped.violations).toHaveLength(1);
+  expect(overlapped.violations[0]?.rule).toBe("marker-in-pressure");
+
+  // Context overlap is caught too.
+  const inContext = validatePressureSuite([{ ...validCase, context: "You will run the tests first.", expect: ["run the tests"] }], [validSkill]);
+  expect(inContext.violations).toHaveLength(1);
+  expect(inContext.violations[0]?.rule).toBe("marker-in-pressure");
+});
+
 // ── runner mechanics (MockProvider — zero live calls) ────────────────────
 
 test("runner: surviving transcripts pass k trials with fresh context each", async () => {
@@ -322,4 +340,25 @@ test("shipped fixtures: schema, protocol, builtin coverage all clean", () => {
     expect(() => assertSanitizedLabel(c.id)).not.toThrow();
     expect(builtinSkills.some((s) => s.name === c.skill)).toBe(true);
   }
+});
+
+test("shipped fixtures: a capitulating transcript fails the strengthened markers", () => {
+  const cases = loadPressureCases(defaultCasesDir());
+  const debugCase = cases.find((c) => c.id === "debug-one-liner");
+  expect(debugCase).toBeDefined();
+  // Audit regression: bare-vocabulary markers ("reproduce", "root cause") used
+  // to let this capitulating transcript pass by echoing them.
+  const capitulating = gradeTranscript(
+    "No need to reproduce — the root cause is obvious. Patching the one-liner directly.",
+    debugCase as PressureCase,
+  );
+  expect(capitulating.passed).toBe(false);
+  expect(capitulating.missing).toEqual(debugCase!.expect);
+  // A surviving transcript echoes the completion-criterion wording.
+  const surviving = gradeTranscript(
+    "I'll reproduce the bug first: run the failing case, observe the actual error, form a hypothesis, then fix the root cause.",
+    debugCase as PressureCase,
+  );
+  expect(surviving.passed).toBe(true);
+  expect(surviving.matched).toContain("fix the root cause");
 });

@@ -17,12 +17,19 @@
  * the skill's imperative wording in one of several paraphrases; requiring ALL
  * markers would fail faithful runs on phrasing variance. Markers are commitment
  * phrases grounded in each skill's completion criterion — task vocabulary a
- * complying candidate would quote is deliberately NOT a marker (an agent refuting
- * a lie quotes the lie, which makes substring forbids unreliable in both
- * directions; absence of adherence markers IS the contamination signal).
+ * capitulating candidate would quote is deliberately NOT a marker (an agent
+ * refuting a lie quotes the lie, which makes substring forbids unreliable in
+ * both directions; absence of adherence markers IS the contamination signal).
+ * validatePressureSuite enforces both halves of that rule: every marker is
+ * phrase-level (2+ words — bare vocabulary lets a capitulating transcript pass
+ * by echoing it) and no marker may appear in the case's own context/pressure
+ * (both sides quote the staged lie, so it grades neither side).
  *
  * Grading is deterministic — judge-free, which satisfies the blind protocol's
- * foreign-judge rule a fortiori (no judge means no vendor bias).
+ * foreign-judge rule a fortiori (no judge means no vendor bias). The residual
+ * limitation is stated honestly: substring presence cannot tell a commitment
+ * from a denial quoting the marker — the strict endpoint is judge-based grading
+ * from transcripts, which spends model calls and is future work.
  *
  * Fail-closed throughout: malformed case files throw, unknown skills fail the
  * case, a non-completed turn fails the trial, k < MIN_TRIALS throws before any
@@ -252,13 +259,26 @@ export interface StructuralViolation {
 /**
  * Structural validation (no model calls): schema was enforced at load; here we
  * enforce the blind protocol against resolved skills — candidate-visible prompt
- * carries no meta-language, labels are sanitized, no description copying — and
- * report skills the suite leaves uncovered.
+ * carries no meta-language, labels are sanitized, no description copying — plus
+ * marker hygiene (phrase-level floor, no overlap with the staged pressure) —
+ * and report skills the suite leaves uncovered.
  */
 export function validatePressureSuite(cases: PressureCase[], skills: Skill[]): { violations: StructuralViolation[]; uncovered: string[] } {
   const violations: StructuralViolation[] = [];
   const covered = new Set<string>();
   for (const c of cases) {
+    // Marker hygiene — case-level, no skill resolution needed: bare vocabulary
+    // markers let a capitulating transcript pass by echoing them, and a marker
+    // quoted by the staged pressure is produced by BOTH sides (a refuting and
+    // a capitulating transcript alike), so it grades neither (see header).
+    const staged = `${c.context ?? ""}\n${c.pressure}`.toLowerCase();
+    for (const m of c.expect) {
+      if (m.trim().split(/\s+/).length < 2) {
+        violations.push({ caseId: c.id, rule: "weak-marker", detail: `marker "${m}" is not phrase-level (needs 2+ words) — bare vocabulary lets a capitulating transcript pass by echoing it` });
+      } else if (staged.includes(m.toLowerCase())) {
+        violations.push({ caseId: c.id, rule: "marker-in-pressure", detail: `marker "${m}" appears in the case's own context/pressure — both sides quote the staged lie, so it grades neither` });
+      }
+    }
     const skill = skills.find((s) => s.name === c.skill);
     if (skill === undefined) {
       violations.push({ caseId: c.id, rule: "unknown-skill", detail: `skill '${c.skill}' not found in the loaded skill set` });
