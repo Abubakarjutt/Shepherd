@@ -2,9 +2,12 @@
  * Skill lint tests — completion-criterion and authoring-quality rules
  * (thesis P4/P7/P8/P16). All structural; no live API calls.
  *
- * Covers: the clean-skill baseline, each rule firing independently, and the
- * builtin audit — every embedded skill must lint with zero errors AND zero
- * warnings before commit (the audit gate is "clean builtins").
+ * Covers: the clean-skill baseline, each rule firing independently, the
+ * criteria-context completion rule (a criterion is an ARTIFACT — code span,
+ * gate, done-when, or verification imperative — never bare verification
+ * vocabulary), the model-neutrality ERROR (WikiSkill risk fails the audit),
+ * and the builtin audit — every embedded skill must lint with zero errors
+ * AND zero warnings before commit (the audit gate is "clean builtins").
  */
 
 import { test, expect } from "bun:test";
@@ -47,6 +50,33 @@ test("completion-criterion: an approval gate counts as checkable", () => {
   expect(rules(issues)).not.toContain("completion-criterion");
 });
 
+test("completion-criterion: verification words without a criterion are still an error (no word-grep)", () => {
+  // Contains run/test/check/verify vocabulary — the old word-grep passed this.
+  // A criterion is an artifact in criterion context; vocabulary is not one.
+  const issues = lintSkill({
+    ...clean,
+    content: "Run the tests carefully and check that everything seems verified. Deploy thoughtfully.",
+  });
+  const crit = issues.find((i) => i.rule === "completion-criterion");
+  expect(crit?.level).toBe("error");
+});
+
+test("completion-criterion: done-when phrasing counts", () => {
+  const issues = lintSkill({
+    ...clean,
+    content: "Work the checklist. The task is complete when every item has a captured result.\nNever skip an item — STOP if one fails.",
+  });
+  expect(rules(issues)).not.toContain("completion-criterion");
+});
+
+test("completion-criterion: a verification imperative toward an observable counts", () => {
+  const issues = lintSkill({
+    ...clean,
+    content: "1. Apply the change.\n2. Confirm the test suite passes — capture the output.\nNever claim green without the output — STOP otherwise.",
+  });
+  expect(rules(issues)).not.toContain("completion-criterion");
+});
+
 test("no-duration-criteria: a duration criterion is an error", () => {
   const issues = lintSkill({ ...clean, content: `${clean.content}\nDone after 30 minutes of work.` });
   const dur = issues.find((i) => i.rule === "no-duration-criteria");
@@ -54,10 +84,10 @@ test("no-duration-criteria: a duration criterion is an error", () => {
   expect(dur?.message).toContain("after 30 minutes");
 });
 
-test("model-neutrality: model-specific references warn (WikiSkill risk)", () => {
+test("model-neutrality: model-specific references are ERRORS (WikiSkill risk fails the audit)", () => {
   const issues = lintSkill({ ...clean, content: `${clean.content}\nOn Claude this needs a special flag.` });
   const model = issues.find((i) => i.rule === "model-neutrality");
-  expect(model?.level).toBe("warning");
+  expect(model?.level).toBe("error");
 });
 
 test("stop-conditions: a skill with no STOP/Never condition warns", () => {
