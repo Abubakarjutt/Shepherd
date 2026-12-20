@@ -591,6 +591,45 @@ test("eval with an unknown subcommand prints usage and exits 3", async () => {
   expect(stderr).toContain("usage: shepherd eval pressure");
 });
 
+test("eval routing structural check passes on the shipped fixtures (deterministic, no spend)", async () => {
+  const { exitCode, stdout, stderr } = await runEvalCli(["eval", "routing"]);
+  expect(exitCode).toBe(0);
+  expect(stdout).toContain("routing: review-01");
+  expect(stderr).toContain("16/16 rank-1 (100% >= floor 95)");
+  expect(stderr).toContain("0 collision(s)");
+  expect(stderr).toContain("0 violation(s)");
+});
+
+test("eval routing rejects a non-numeric --min-rank1 before any run (exit 3)", async () => {
+  const { exitCode, stderr } = await runEvalCli(["eval", "routing", "--min-rank1", "abc"]);
+  expect(exitCode).toBe(EXIT_CONFIG_ERROR);
+  expect(stderr).toContain("must be a number in 0-100");
+  expect(stderr).toContain("never lower the floor");
+});
+
+test("eval routing rejects an out-of-range --min-rank1 (exit 3)", async () => {
+  const { exitCode, stderr } = await runEvalCli(["eval", "routing", "--min-rank1", "150"]);
+  expect(exitCode).toBe(EXIT_CONFIG_ERROR);
+  expect(stderr).toContain("must be a number in 0-100");
+});
+
+test("eval routing accepts a calibration floor and reports the real fraction", async () => {
+  const { exitCode, stdout, stderr } = await runEvalCli(["eval", "routing", "--min-rank1", "50"]);
+  expect(exitCode).toBe(0);
+  expect(stderr).toContain("100% >= floor 50");
+  expect(stdout).toContain("routing: review-01");
+});
+
+test("eval ablation structural check passes on the shipped fixtures (no spend)", async () => {
+  const { exitCode, stdout, stderr } = await runEvalCli(["eval", "ablation"]);
+  expect(exitCode).toBe(0);
+  // Per-skill condition sizes on stdout; the clean-check summary on stderr.
+  expect(stdout).toContain("eval ablation: author-a-skill — A ");
+  expect(stderr).toContain("structural check clean");
+  expect(stderr).toContain("spends money");
+  expect(stderr).not.toContain("violation");
+});
+
 test("usage help lists every dispatched command (COMMANDS/HELP drift guard)", async () => {
   // The command list is read from the live source (COMMANDS in src/index.ts),
   // so a command dispatched without a HELP entry fails here — the two edit

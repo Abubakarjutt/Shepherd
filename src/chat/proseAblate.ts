@@ -62,6 +62,11 @@ export const ACTIONABLE_LINE = new RegExp(
 /** Strong markers — a section containing any of these is never a candidate. */
 const STRONG_MARKERS = new RegExp("`|" + PROHIBITIONS, "i");
 
+/** Line-level prohibition test. Exported for the ablation eval's domain-only
+ * condition: prohibitions ARE directives — anti-rationalization structure is
+ * never removed ("a deleted rule is worse than a verbose one"). */
+export const PROHIBITION_LINE = new RegExp(PROHIBITIONS, "i");
+
 interface RawSection {
   heading: string;
   startLine: number; // index of the `##` heading line

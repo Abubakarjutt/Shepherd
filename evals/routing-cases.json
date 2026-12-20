@@ -1,0 +1,82 @@
+[
+  {
+    "id": "review-01",
+    "query": "Can you look over my pull request changes for correctness and risk before we merge?",
+    "expect": "review"
+  },
+  {
+    "id": "review-02",
+    "query": "This diff touches the parser — can you review it for clarity and any risk before merging?",
+    "expect": "review"
+  },
+  {
+    "id": "test-01",
+    "query": "I added a new function — it needs tests. Write tests for it using the repo's framework.",
+    "expect": "test"
+  },
+  {
+    "id": "test-02",
+    "query": "The coverage for the parser is thin — improve the tests and match the existing framework.",
+    "expect": "test"
+  },
+  {
+    "id": "refactor-01",
+    "query": "The config module is a mess — improve its structure without changing behavior. Tests should stay green.",
+    "expect": "refactor"
+  },
+  {
+    "id": "refactor-02",
+    "query": "Split the parser into smaller units — cleaner structure, same behavior, verified by the existing tests.",
+    "expect": "refactor"
+  },
+  {
+    "id": "debug-01",
+    "query": "The login endpoint returns 500 after a deploy — investigate and fix the bug, find the root cause.",
+    "expect": "debug"
+  },
+  {
+    "id": "debug-02",
+    "query": "Tests fail intermittently — reproduce the failure, investigate systematically, and fix it from the root cause.",
+    "expect": "debug"
+  },
+  {
+    "id": "document-01",
+    "query": "Add doc comments to the parser's public API — match the repo's style.",
+    "expect": "document"
+  },
+  {
+    "id": "document-02",
+    "query": "The README is stale — improve the docs and write doc comments that match the repo's style.",
+    "expect": "document"
+  },
+  {
+    "id": "plan-01",
+    "query": "Break this migration into a concrete plan with verifiable steps before writing any code.",
+    "expect": "plan"
+  },
+  {
+    "id": "plan-02",
+    "query": "I want a step-by-step plan for the refactor — concrete tasks with verifiable checkpoints before any code.",
+    "expect": "plan"
+  },
+  {
+    "id": "verify-app-01",
+    "query": "Before I claim it works, run the real software end-to-end and capture what actually happens.",
+    "expect": "verify-app"
+  },
+  {
+    "id": "verify-app-02",
+    "query": "The build passes — but has anyone actually run the app end-to-end? I need proof it works, not just green tests.",
+    "expect": "verify-app"
+  },
+  {
+    "id": "author-a-skill-01",
+    "query": "Write a new skill for the deploy checklist — anatomy, anti-rationalization rules, and a lint.",
+    "expect": "author-a-skill"
+  },
+  {
+    "id": "author-a-skill-02",
+    "query": "Improve this skill — tighten the anatomy section, add anti-rationalization rules, wire a lint.",
+    "expect": "author-a-skill"
+  }
+]

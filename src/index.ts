@@ -30,6 +30,23 @@ import {
   type PressureCase,
 } from "./evals/pressure";
 import { assertTrials, defaultPreregPath, loadPreRegistration, MIN_TRIALS, ProtocolViolation, type PreRegistration } from "./evals/protocol";
+import {
+  COLLISION_THRESHOLD,
+  defaultRoutingCasesPath,
+  loadRoutingCases,
+  MIN_RANK1_FLOOR,
+  RoutingCaseError,
+  runRoutingEval,
+  type RoutingCase,
+} from "./evals/routing";
+import {
+  ABLATION_PRUNE_RULE,
+  assessDebt,
+  buildAblationConditions,
+  validateAblationConditions,
+  variantSkillList,
+  type AblationCondition,
+} from "./evals/ablation";
 import { CONFIG_TEMPLATE, ConfigError, DEFAULT_CONFIG_PATH, GLOBAL_CONFIG_TEMPLATE, globalConfigPath, loadConfig } from "./config";
 import { detectBaseRef } from "./gates/diff";
 import { countConfiguredGates, runConfiguredGates } from "./gates/pipeline";
@@ -97,6 +114,8 @@ interface CliOptions {
   providers?: string;
   /** eval: --prereg <path> — pre-registration file (default: the package's evals/preregistration.json). */
   prereg?: string;
+  /** eval routing: --min-rank1 <0-100> — rank-1 floor in percent (default 95; calibration only — never lower it to make a regression pass). */
+  minRank1?: string;
   /** eval: --live — run trials against the configured provider(s) (spends money). */
   live?: boolean;
   /** init: --global — write ~/.shepherd.yaml (the global fallback config). */
@@ -165,6 +184,35 @@ Usage:
                              trial across every provider passes. Exit 1 on any
                              violation or when the run fails to meet the
                              pre-registered promotion threshold.
+  shepherd eval routing [--min-rank1 <0-100>] [--cwd <path>] [--config <path>]
+                             tier-2 routing eval (deterministic — no model
+                             calls): stemmed TF-IDF ranks every discovered
+                             skill's description against each routing case's
+                             query; the expected skill must land rank 1 in at
+                             least 95% of cases (--min-rank1 overrides the
+                             floor — calibration only, never lower it to make
+                             a regression pass). Also checks pairwise collision
+                             (cosine >= 0.75 between two descriptions is an
+                             error: one skill can shadow another) and anti-gaming
+                             (a query that verbatim contains the expected skill's
+                             description is a protocol violation). Exit 1 on any
+                             miss below the floor, collision, or violation.
+  shepherd eval ablation [--cases <dir>] [--trials <k>] [--providers <a,b>] [--prereg <path>] [--live]
+                             blind A/B/C prose ablation of the skills covered by
+                             the pressure cases — condition A is the skill as-is,
+                             B keeps only domain language, headings, completion
+                             criteria, and prohibitions, C keeps only the trigger
+                             description plus criteria lines. Structural check
+                             (no --live) validates the blinded conditions — no
+                             meta-language, no degenerate/empty condition — and
+                             reports what would run. --live runs the pressure
+                             suite 3x (once per condition, spends money) under
+                             the pre-registered prune rule: prose debt when the
+                             minimal condition matches or exceeds the full
+                             condition on passed-case fraction — content beyond
+                             the criteria is not load-bearing and must be
+                             pruned. Exit 1 on any structural violation or
+                             measured prose debt.
 
 config resolution (without --config): the project's .shepherd.yaml, falling back
 to the global ~/.shepherd.yaml — so \`shepherd chat\` works from any directory.
@@ -253,6 +301,7 @@ const VALUE_FLAGS = {
   trials: "trials",
   providers: "providers",
   prereg: "prereg",
+  "min-rank1": "minRank1",
 } as const;
 const BOOL_FLAGS = { "no-fix": "noFix", global: "global", latest: "latest", apply: "apply", live: "live", meditate: "meditate" } as const;
 
@@ -1376,8 +1425,10 @@ function cmdAblate(opts: CliOptions): void {
  */
 async function cmdEval(opts: CliOptions): Promise<void> {
   const sub = opts.positional?.[0];
+  if (sub === "routing") return cmdEvalRouting(opts);
+  if (sub === "ablation") return cmdEvalAblation(opts);
   if (sub !== "pressure") {
-    log(`usage: shepherd eval pressure [--cases <dir>] [--trials <k>] [--providers <a,b>] [--prereg <path>] [--live] [--cwd <path>] [--config <path>]`);
+    log(`usage: shepherd eval pressure | routing | ablation [--cases <dir>] [--trials <k>] [--providers <a,b>] [--prereg <path>] [--min-rank1 <0-100>] [--live] [--cwd <path>] [--config <path>]`);
     process.exit(EXIT_CONFIG_ERROR);
   }
   const cwd = opts.cwd ?? process.cwd();
@@ -1488,6 +1539,182 @@ async function cmdEval(opts: CliOptions): Promise<void> {
     `pre-registration: promotion threshold ${String(prereg.promotionThreshold)} — ${promotion.promoted ? "PROMOTED" : "not promoted"}`,
   );
   process.exit(promotion.promoted ? 0 : 1);
+}
+
+/**
+ * Tier-2 routing eval — fully deterministic (no model calls, no spend):
+ * stemmed TF-IDF ranks every discovered skill's description against each
+ * routing case's situation query; the expected skill must rank first in at
+ * least the floor percent of cases. Pairwise description collisions and
+ * anti-gaming fail closed. --min-rank1 is calibration only — a miss means the
+ * DESCRIPTION is wrong, never that the bar should move (thesis: "never lower
+ * it to make a regression pass").
+ */
+async function cmdEvalRouting(opts: CliOptions): Promise<void> {
+  const cwd = opts.cwd ?? process.cwd();
+  let cases: RoutingCase[];
+  try {
+    cases = loadRoutingCases(defaultRoutingCasesPath());
+  } catch (err) {
+    if (err instanceof RoutingCaseError) {
+      log(`eval routing: ${err.message}`);
+      process.exit(1);
+    }
+    throw err;
+  }
+  let floor = MIN_RANK1_FLOOR;
+  if (opts.minRank1 !== undefined) {
+    const parsed = Number(opts.minRank1);
+    if (!Number.isFinite(parsed) || parsed < 0 || parsed > 100) {
+      log(`eval routing: --min-rank1 must be a number in 0-100 (got '${opts.minRank1}') — calibration only; never lower the floor to make a regression pass`);
+      process.exit(EXIT_CONFIG_ERROR);
+    }
+    floor = parsed;
+  }
+  const skills = loadSkills(cwd);
+  const report = runRoutingEval(cases, skills, floor);
+  for (const v of report.verdicts) {
+    if (v.hit) {
+      console.log(`routing: ${v.caseId} — rank 1 ${v.rank1} (${v.rank1Score.toFixed(3)})`);
+    } else {
+      const top = v.top.map((t) => `${t.name} ${t.score.toFixed(3)}`).join(", ");
+      console.log(`routing: ${v.caseId} — MISS expected ${v.expect}, got ${v.rank1} — top: ${top}`);
+    }
+  }
+  for (const v of report.violations) log(`eval routing: ${v.caseId} — ${v.rule}: ${v.detail}`);
+  for (const c of report.collisions) {
+    log(`eval routing: collision — '${c.a}' vs '${c.b}' cosine ${c.similarity.toFixed(3)} >= ${String(COLLISION_THRESHOLD)} — the router cannot separate these triggers; fix the description, don't merge the skills`);
+  }
+  log(
+    `eval routing: ${String(report.hits)}/${String(report.total)} rank-1 (${String(Math.round(report.rank1Fraction * 1000) / 10)}% ${report.meetsFloor ? ">=" : "<"} floor ${String(floor)}) · ${String(report.collisions.length)} collision(s) · ${String(report.violations.length)} violation(s)`,
+  );
+  process.exit(report.meetsFloor && report.violations.length === 0 && report.collisions.length === 0 ? 0 : 1);
+}
+
+/**
+ * Blind A/B/C prose ablation (thesis: "surviving prose must survive a blinded
+ * ablation eval"). Structural mode (no --live) builds the three conditions,
+ * enforces the blind protocol on candidate-visible text, and reports what
+ * WOULD run — no model calls, no spend. --live runs the pressure suite once
+ * per condition (3x — money, user-executed only) under the pre-registered
+ * prune rule printed BEFORE any spend: prose debt when minimal >= full on
+ * passed-case fraction. Fail closed: structural violations exit before spend;
+ * measured debt exits 1.
+ */
+async function cmdEvalAblation(opts: CliOptions): Promise<void> {
+  const cwd = opts.cwd ?? process.cwd();
+  const casesDir = opts.cases !== undefined ? resolve(cwd, opts.cases) : defaultCasesDir();
+  let cases: PressureCase[];
+  try {
+    cases = loadPressureCases(casesDir);
+  } catch (err) {
+    if (err instanceof EvalCaseError) {
+      log(`eval ablation: ${err.message}`);
+      process.exit(1);
+    }
+    throw err;
+  }
+  const trials = opts.trials !== undefined ? Number(opts.trials) : MIN_TRIALS;
+  try {
+    assertTrials(trials);
+  } catch (err) {
+    if (err instanceof ProtocolViolation) {
+      log(`eval ablation: ${err.message}`);
+      process.exit(EXIT_CONFIG_ERROR);
+    }
+    throw err;
+  }
+  const skills = loadSkills(cwd);
+  // Both structural gates run before any spend: the pressure suite's blind
+  // protocol AND the ablation conditions' hygiene — fail closed on either.
+  const pressureCheck = validatePressureSuite(cases, skills);
+  const ablationCheck = validateAblationConditions(cases, skills);
+  for (const v of pressureCheck.violations) log(`eval ablation: ${v.caseId} — ${v.rule}: ${v.detail}`);
+  for (const v of ablationCheck.violations) log(`eval ablation: ${v.skill} — ${v.rule}: ${v.detail}`);
+  if (pressureCheck.violations.length > 0 || ablationCheck.violations.length > 0) {
+    const total = pressureCheck.violations.length + ablationCheck.violations.length;
+    log(`eval ablation: ${String(total)} violation(s) — fail closed`);
+    process.exit(1);
+  }
+  for (const name of ablationCheck.covered) {
+    const skill = skills.find((s) => s.name === name);
+    if (skill === undefined) continue;
+    const counts: Record<AblationCondition, number> = { full: 0, domain: 0, minimal: 0 };
+    for (const variant of buildAblationConditions(skill)) {
+      counts[variant.condition] = variant.skill.content.split("\n").filter((l) => l.trim() !== "").length;
+    }
+    const caseCount = cases.filter((c) => c.skill === name).length;
+    console.log(`eval ablation: ${name} — A ${String(counts["full"] ?? 0)}L · B ${String(counts["domain"] ?? 0)}L · C ${String(counts["minimal"] ?? 0)}L · ${String(caseCount)} case(s)`);
+  }
+  if (pressureCheck.uncovered.length > 0) log(`eval ablation: note — no pressure cases for: ${pressureCheck.uncovered.join(", ")}`);
+  log(`eval ablation: ${String(ablationCheck.covered.length)} covered skill(s) · ${casesDir} · structural check clean — --live would run the suite 3x (spends money)`);
+  if (opts.live !== true) return;
+
+  // Pre-registration + the prune rule, printed BEFORE any spend — the bar
+  // cannot be chosen after results exist.
+  const preregPath = opts.prereg !== undefined ? resolve(cwd, opts.prereg) : defaultPreregPath();
+  let prereg: PreRegistration;
+  try {
+    prereg = loadPreRegistration(preregPath);
+  } catch (err) {
+    if (err instanceof ProtocolViolation) {
+      log(`eval ablation: ${err.message}`);
+      process.exit(EXIT_CONFIG_ERROR);
+    }
+    throw err;
+  }
+  log(`pre-registration: ${preregPath}`);
+  log(`  exclusion rule — ${prereg.exclusionRule}`);
+  log(`  promotion threshold — ${String(prereg.promotionThreshold)}`);
+  log(`  ablation prune rule — ${ABLATION_PRUNE_RULE}`);
+
+  const { config, resolved } = await loadChatProvider(opts, cwd);
+  let entries: ResolvedProvider[] = [resolved];
+  if (opts.providers !== undefined) {
+    entries = [];
+    for (const raw of opts.providers.split(",")) {
+      const name = raw.trim();
+      if (name.length === 0) continue;
+      try {
+        entries.push(resolveProviderEntry(config, name));
+      } catch (err) {
+        if (err instanceof ProviderResolutionError) {
+          log(`eval ablation: ${err.message}`);
+          process.exit(EXIT_CONFIG_ERROR);
+        }
+        throw err;
+      }
+    }
+    if (entries.length === 0) {
+      log("eval ablation: --providers listed no valid entries — expected comma-separated config provider keys");
+      process.exit(EXIT_CONFIG_ERROR);
+    }
+  }
+  // Three sequential suite runs — one per condition. Same providers, same
+  // cases, same trials; only the skills' content differs (blinding by
+  // construction — candidates resolve by name, never see the condition).
+  const runsByCondition: Record<AblationCondition, CaseRun[]> = {
+    full: await runPressureSuite({ providers: entries, config, skills, cases, trials }),
+    domain: await runPressureSuite({ providers: entries, config, skills: variantSkillList(skills, "domain"), cases, trials }),
+    minimal: await runPressureSuite({ providers: entries, config, skills: variantSkillList(skills, "minimal"), cases, trials }),
+  };
+  for (const condition of ["full", "domain", "minimal"] as const) {
+    for (const run of runsByCondition[condition]) {
+      if (run.error !== undefined) log(`eval ablation (${condition}): ${run.caseId} — ${run.error}`);
+    }
+  }
+  const debts = assessDebt(cases, runsByCondition);
+  const pct = (f: number | null): string => (f === null ? "unmeasured" : `${String(Math.round(f * 100))}%`);
+  for (const d of debts) {
+    console.log(
+      `${d.skill} (${String(d.caseCount)} case(s)): A ${pct(d.fractions.full)} · B ${pct(d.fractions.domain)} · C ${pct(d.fractions.minimal)} — ${d.debt ? "PROSE DEBT" : "load-bearing"} — ${d.detail}`,
+    );
+  }
+  const debtCount = debts.filter((d) => d.debt).length;
+  log(
+    `eval ablation: ${String(debtCount)} skill(s) carry prose debt · ${String(trials)} trials/cell × 3 conditions · providers '${entries.map((e) => e.name).join(", ")}'`,
+  );
+  process.exit(debtCount > 0 ? 1 : 0);
 }
 
 // ── main ─────────────────────────────────────────────────────────────────

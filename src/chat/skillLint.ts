@@ -53,6 +53,16 @@ const DONE_WHEN = /\b(complete|done|finish|finished)\b[^.]*\bwhen\b/i;
 const VERIFY_IMPERATIVE =
   /\b(confirm|verify|verifies|observe|observes|capture|captures|report|reports)\b[^.]*\b(pass|passes|passed|fail|fails|failed|failing|failure|output|outputs|result|results|evidence|verbatim|compiles|compiled|typechecks?|broke|broken|regressions?|errors?|findings?|artifacts?)\b/i;
 
+/**
+ * Does this single line carry a completion criterion? Exposed for the
+ * ablation eval's minimal condition (C): a skill reduced to its trigger
+ * plus the lines that prove done. The regexes stay private — callers ask
+ * about a line, never pattern-match it themselves.
+ */
+export function lineCarriesCriterion(line: string): boolean {
+  return CODE_OR_GATE.test(line) || DONE_WHEN.test(line) || VERIFY_IMPERATIVE.test(line);
+}
+
 /** Durations are never completion criteria (P4). */
 const DURATION = /\bafter \d+\s*(minutes?|hours?|days?|weeks?)\b|\bnext sprint\b|\beventually\b|\bsoon\b|\bthis quarter\b/i;
 
