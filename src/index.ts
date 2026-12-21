@@ -80,7 +80,7 @@ import type {
 /** Every command the CLI dispatches — the single source of truth: the CliOptions
  * cmd union, parseArgs, and the runner table all key off this list, so adding a
  * command is one edit here (the `Command` type then forces the runner entry). */
-const COMMANDS = ["gate", "init", "override", "audit", "chat", "index", "lint-skills", "retro", "ablate", "eval"] as const;
+const COMMANDS = ["gate", "init", "override", "audit", "chat", "task", "index", "lint-skills", "retro", "ablate", "eval"] as const;
 type Command = (typeof COMMANDS)[number];
 
 interface CliOptions {
@@ -101,6 +101,9 @@ interface CliOptions {
   print?: string;
   /** chat: --resume <sessionId> — continue a saved session (.shepherd/sessions/). */
   resume?: string;
+  /** task: --no-verify — skip completion verification (the configured gates);
+   *  completion is then stated as resting on the checklist alone. */
+  noVerify?: boolean;
   /** retro: --session <id> — which session to retro (default: newest). */
   session?: string;
   /** retro: --meditate — deterministic audit/prune of recorded retros (no model call). */
@@ -137,6 +140,19 @@ Usage:
                              workspace tools + approval prompts. Bare invocation
                              on a TTY also starts chat. --print runs one turn
                              headlessly and prints the reply to stdout.
+  shepherd task    "<goal>" [--no-verify]
+                             autonomous task runner: decomposes the goal into a
+                             todo checklist, continues turns automatically while
+                             items remain incomplete, and verifies completion
+                             with the configured gates — completion is verified,
+                             not narrated. JSON result on stdout; progress on
+                             stderr. Bounds (task section of .shepherd.yaml):
+                             maxTurns, tokenBudget, wallClockTimeoutMs,
+                             stallLimit; any unresolved path exits 2
+                             (needs-human) — fail-closed, never a silent pass.
+                             --no-verify skips gate verification, stated plainly.
+                             Exit 0 completed · 1 verification failed ·
+                             2 needs-human · 3 config error.
   shepherd gate    [flags]   run mandatory quality gates, emit GateVerdict JSON
   shepherd init    [flags]   write a starter config — project .shepherd.yaml, or --global
   shepherd override <40-char-sha> <reason> --approver <name>
@@ -323,7 +339,7 @@ const VALUE_FLAGS = {
   prereg: "prereg",
   "min-rank1": "minRank1",
 } as const;
-const BOOL_FLAGS = { "no-fix": "noFix", global: "global", latest: "latest", apply: "apply", live: "live", meditate: "meditate", prune: "prune", "apply-proposals": "applyProposals" } as const;
+const BOOL_FLAGS = { "no-fix": "noFix", global: "global", latest: "latest", apply: "apply", live: "live", meditate: "meditate", prune: "prune", "apply-proposals": "applyProposals", "no-verify": "noVerify" } as const;
 
 function parseArgs(argv: string[]): CliOptions {
   const first = argv[0];
@@ -1354,6 +1370,80 @@ async function cmdChatPrint(opts: CliOptions): Promise<void> {
   process.exit(EXIT_CONFIG_ERROR);
 }
 
+// ── task ─────────────────────────────────────────────────────────────────
+
+/**
+ * Autonomous task runner — `shepherd task "<goal>"`. The runner decomposes the
+ * goal into a todo checklist, continues turns automatically while items remain
+ * incomplete (the user never re-starts the task), and verifies completion with
+ * the configured gates. JSON result on stdout (pipeable); progress goes to
+ * stderr. Exit codes match the gate: 0 completed · 1 verification failed ·
+ * 2 needs-human · 3 config error. The session is persisted, so a routed task
+ * can be resumed interactively (`shepherd chat --resume <sessionId>`).
+ */
+async function cmdTask(opts: CliOptions): Promise<void> {
+  const goal = (opts.positional ?? []).join(" ").trim();
+  if (goal === "") {
+    log("usage: shepherd task \"<goal>\" — autonomous task runner (goal on the command line)");
+    process.exit(EXIT_CONFIG_ERROR);
+  }
+  const cwd = resolve(opts.cwd ?? process.cwd());
+  const { config, resolved } = await loadChatProvider(opts, cwd);
+  const persisted = loadPersistedRules(cwd);
+  const mcp = await startMcpServers(config);
+  const toolHooks = chatToolHooks(config);
+  const skills = loadSkills(cwd);
+  const headSha = await detectHeadSha(cwd);
+  const base = await detectBaseRef(cwd);
+  // Sandbox default is "local" for the task runner: unattended work should not
+  // hard-fail on a missing docker image — docker remains an explicit opt-in.
+  const sandbox: SandboxConfig = {
+    mode: opts.sandbox ?? config.sandbox?.mode ?? "local",
+    image: opts.image ?? config.sandbox?.image,
+    network: config.sandbox?.network ?? "none",
+    ...(config.sandbox?.timeoutMs !== undefined ? { timeoutMs: config.sandbox.timeoutMs } : {}),
+  };
+  const verifying = !opts.noVerify && config.task.verify;
+  log(
+    `shepherd task · cwd ${cwd} · bounds: ${config.task.maxTurns} turns / ` +
+      `${config.task.tokenBudget} tokens / ${config.task.wallClockTimeoutMs}ms wall clock / stall limit ${config.task.stallLimit}`,
+  );
+  const { runAutonomousTask } = await import("./chat/taskRunner");
+  const result = await runAutonomousTask({
+    config,
+    provider: resolved.provider,
+    cwd,
+    goal,
+    headSha,
+    log,
+    permissions: [...config.permissions, ...persisted],
+    ...(resolved.contextWindow !== undefined ? { contextWindow: resolved.contextWindow } : {}),
+    extraTools: mcp.extraTools,
+    ...(config.fanOut?.perTurn !== undefined ? { fanOutCap: config.fanOut.perTurn } : {}),
+    ...(toolHooks !== undefined ? { toolHooks } : {}),
+    ...(skills.length > 0 ? { skills } : {}),
+    ...(verifying
+      ? {
+          verifyGates: () =>
+            runConfiguredGates({
+              config,
+              sandbox,
+              cwd,
+              log,
+              ...(base !== null ? { baseRef: base.ref } : {}),
+            }),
+        }
+      : {}),
+  });
+  await stopMcpServers(mcp.clients);
+  console.log(JSON.stringify(result, null, 2));
+  log(`task ${result.outcome}: ${result.status} · ${result.turns} turns · ${result.tokensUsed} tokens`);
+  if (result.reason !== undefined) log(`reason: ${result.reason}`);
+  if (result.outcome === "completed") process.exit(EXIT_CODES.pass);
+  if (result.outcome === "failed") process.exit(EXIT_CODES.fail);
+  process.exit(EXIT_CODES["needs-human"]);
+}
+
 // ── lint-skills ─────────────────────────────────────────────────────────
 
 /**
@@ -1849,6 +1939,7 @@ const RUNNERS: Record<Command, (opts: CliOptions) => Promise<void> | void> = {
   ablate: cmdAblate,
   eval: cmdEval,
   chat: (opts) => (opts.print !== undefined ? cmdChatPrint(opts) : cmdChat(opts)),
+  task: cmdTask,
 };
 
 async function main(): Promise<void> {

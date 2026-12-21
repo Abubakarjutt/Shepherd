@@ -49,6 +49,7 @@ const TOP_LEVEL_KEYS = new Set([
   "enforcement",
   "permissions",
   "fixLoop",
+  "task",
   "fanOut",
   "approvers",
   "providers",
@@ -71,6 +72,7 @@ const HOOKS_KEYS = new Set(["preGate", "postGate", "preToolUse", "postToolUse"])
 const HOOK_ENTRY_KEYS = new Set(["command", "timeoutMs"]);
 const SANDBOX_KEYS = new Set(["mode", "image", "network", "timeoutMs"]);
 const FIXLOOP_KEYS = new Set(["enabled", "maxIterations", "loopWindow", "loopMaxRepeats", "tokenBudget", "wallClockTimeoutMs", "mutationProbe"]);
+const TASK_KEYS = new Set(["maxTurns", "tokenBudget", "wallClockTimeoutMs", "stallLimit", "verify"]);
 const FANOUT_KEYS = new Set(["perTurn"]);
 const PERMISSION_KEYS = new Set(["action", "resource", "effect"]);
 const PROVIDER_KEYS = new Set(["apiKeyEnv", "baseUrl", "kind", "model", "contextWindow"]);
@@ -252,6 +254,7 @@ export function defaultConfig(): ShepherdConfig {
     enforcement: "report-only",
     permissions: [],
     fixLoop: { enabled: true, maxIterations: 3, loopWindow: 10, loopMaxRepeats: 5 },
+    task: { maxTurns: 12, tokenBudget: 2_000_000, wallClockTimeoutMs: 3_600_000, stallLimit: 3, verify: true },
     approvers: [],
     providers: {},
   };
@@ -577,6 +580,40 @@ export function validateConfig(raw: Record<string, unknown>, path = "<config>"):
     config.fixLoop = fl;
   }
 
+  // task (autonomous runner bounds — `shepherd task "<goal>"`: continuation
+  // turns, cumulative token budget, wall clock, stall detection, completion
+  // verification). All optional; defaults come from defaultConfig().
+  if (raw.task !== undefined) {
+    const rec = asMapping(raw.task, `${path}:task`);
+    assertKeys(rec, TASK_KEYS, `${path}:task`);
+    const tc = { ...config.task };
+    if (rec.verify !== undefined) {
+      if (typeof rec.verify !== "boolean") {
+        throw new ConfigError(`${path}:task.verify: expected a boolean`);
+      }
+      tc.verify = rec.verify;
+    }
+    const maxTurns = optNumber(rec, "maxTurns", `${path}:task`);
+    const stallLimit = optNumber(rec, "stallLimit", `${path}:task`);
+    const tokenBudget = optNumber(rec, "tokenBudget", `${path}:task`);
+    const wallClockTimeoutMs = optNumber(rec, "wallClockTimeoutMs", `${path}:task`);
+    if (maxTurns !== undefined) {
+      if (!Number.isInteger(maxTurns)) {
+        throw new ConfigError(`${path}:task.maxTurns must be an integer (got ${maxTurns})`);
+      }
+      tc.maxTurns = maxTurns;
+    }
+    if (stallLimit !== undefined) {
+      if (!Number.isInteger(stallLimit)) {
+        throw new ConfigError(`${path}:task.stallLimit must be an integer (got ${stallLimit})`);
+      }
+      tc.stallLimit = stallLimit;
+    }
+    if (tokenBudget !== undefined) tc.tokenBudget = tokenBudget;
+    if (wallClockTimeoutMs !== undefined) tc.wallClockTimeoutMs = wallClockTimeoutMs;
+    config.task = tc;
+  }
+
   // fanOut (back-pressure sizing — thesis implication 10: the constraint is
   // not how many agents can run, it is how many decisions can be pending your
   // judgment at once). Unset → the task tool's MAX_FANOUT_PER_TURN default.
@@ -779,6 +816,16 @@ fixLoop:               # bounded auto-fix loop on fail verdicts (M2) — runs on
 # mutationProbe: false  # prove-the-test full form: revert the fix, re-run gates,
                         # expect fail. Opt-in, default OFF (needs a clean checkout);
                         # probe failure routes to needs-human — see src/gates/proveTest.ts
+
+# task:                # autonomous runner bounds (\`shepherd task "<goal>"\`) —
+#                      # the runner decomposes the goal into a todo checklist and
+#                      # continues turns automatically until it is complete;
+#                      # completion is verified with the gates above, not narrated.
+#   maxTurns: 12             # hard cap on continuation turns
+#   tokenBudget: 2000000     # cumulative new-work tokens across all turns
+#   wallClockTimeoutMs: 3600000  # whole-task wall clock (1 hour)
+#   stallLimit: 3            # consecutive turns with an unchanged checklist → needs-human
+#   verify: true             # run the configured gates once at completion
 
 # fanOut:              # back-pressure sizing: cap sub-agent fan-out per turn.
 #   perTurn: 3          # The constraint is not how many agents can run, but how

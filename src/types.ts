@@ -236,6 +236,30 @@ export interface FixLoopConfig {
   mutationProbe?: boolean;
 }
 
+// ── Autonomous task runner (shepherd task) ─────────────────────────────
+
+/**
+ * Task-level bounds for the autonomous runner (`shepherd task "<goal>"`).
+ * The per-turn chat guards (CHAT_GUARD_CONFIG) still apply inside each turn;
+ * these bounds govern the whole task across turns. Every breach routes the
+ * task to needs-human — fail-closed, never a silent pass.
+ */
+export interface TaskConfig {
+  /** Hard cap on continuation turns (default 12). */
+  maxTurns: number;
+  /** Cumulative new-work token budget across all turns (default 2_000_000). */
+  tokenBudget: number;
+  /** Wall-clock cap for the whole task (default 3_600_000 = 1 hour). */
+  wallClockTimeoutMs: number;
+  /** Consecutive turns with an unchanged incomplete checklist before the task
+   *  routes to needs-human as stalled (default 3). */
+  stallLimit: number;
+  /** Run the configured gates once at completion — completion is verified,
+   *  not narrated (default true). `task.verify: false` or `--no-verify` skips
+   *  it, stated plainly in the output. */
+  verify: boolean;
+}
+
 // ── Sandbox ──────────────────────────────────────────────────────────────
 
 export type SandboxMode = "docker" | "local";
@@ -374,6 +398,8 @@ export interface ShepherdConfig {
   enforcement?: EnforcementMode;
   permissions: PermissionRule[];
   fixLoop: FixLoopConfig;
+  /** Autonomous runner bounds (`shepherd task "<goal>"`) — always present, defaults filled by defaultConfig(). */
+  task: TaskConfig;
   /**
    * Back-pressure sizing (thesis implication 10): "The constraint on a factory
    * is not how many agents can run, it is how many decisions can be pending

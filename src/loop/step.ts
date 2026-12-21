@@ -31,7 +31,7 @@ import { validateToolInput } from "../tools";
 import type { ToolHookConfig, ToolHookResult } from "../hooks/tools";
 import { runPreToolHooks, runPostToolHooks } from "../hooks/tools";
 import { decisionFeedback, evaluatePermission } from "../permissions/policy";
-import { LoopGuards, toolCallFingerprint } from "./guards";
+import { LoopGuards, toolCallFingerprint, usageTokens } from "./guards";
 import * as history from "./history";
 
 export type TurnStatus =
@@ -81,6 +81,13 @@ export interface AgentTurnResult {
    * compaction shifting history indices (TUI/print render this instead).
    */
   replyText: string;
+  /**
+   * New-work tokens this turn consumed (input + cache-creation + output;
+   * cache_read excluded — same formula as the loop guards). Counted even for
+   * the step that tripped a guard, so cross-turn budgets (task runner) see
+   * every token spent.
+   */
+  tokensUsed: number;
 }
 
 const now = (): string => new Date().toISOString();
@@ -95,6 +102,7 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
   let steps = 0;
   let toolCalls = 0;
   let consecutiveRetries = 0;
+  let turnTokens = 0;
   const replyParts: string[] = [];
   /** Append an assistant turn AND accumulate its text blocks for replyText. */
   const appendAssistant = (message: Anthropic.Beta.BetaMessage): void => {
@@ -110,6 +118,7 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
     steps,
     toolCalls,
     replyText: replyParts.join("\n\n"),
+    tokensUsed: turnTokens,
   });
 
   for (;;) {
@@ -137,6 +146,9 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
       return settle("provider-error", `provider error (${kind}): ${err instanceof Error ? err.message : String(err)}`);
     }
 
+    // Count the step's tokens BEFORE the guard check — a guard-tripping step
+    // still spent them, and cross-turn budgets must see that spend.
+    turnTokens += usageTokens(message.usage);
     const usageCheck = guards.noteUsage(message.usage);
     if (!usageCheck.ok) return settle("guard-stop", usageCheck.reason);
     onUsage?.(message.usage);

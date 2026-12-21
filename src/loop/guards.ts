@@ -11,6 +11,20 @@ export interface GuardCheck {
   reason?: string;
 }
 
+/**
+ * New-work tokens in one usage report: input + cache-creation + output.
+ * cache_read tokens are discounted re-reads and are EXCLUDED, so budgets
+ * reflect new work rather than prompt-cache churn. Shared by LoopGuards
+ * (per-turn/loop budgets) and the task runner's cross-turn accounting.
+ */
+export function usageTokens(usage: {
+  input_tokens: number;
+  output_tokens: number;
+  cache_creation_input_tokens?: number | null;
+}): number {
+  return usage.input_tokens + usage.output_tokens + (usage.cache_creation_input_tokens ?? 0);
+}
+
 export class LoopGuards {
   private readonly config: Pick<FixLoopConfig, "loopWindow" | "loopMaxRepeats" | "tokenBudget" | "wallClockTimeoutMs">;
   private readonly startedAt: number;
@@ -55,8 +69,7 @@ export class LoopGuards {
    * reflects new work rather than prompt-cache churn.
    */
   noteUsage(usage: { input_tokens: number; output_tokens: number; cache_creation_input_tokens?: number | null }): GuardCheck {
-    const added = usage.input_tokens + usage.output_tokens + (usage.cache_creation_input_tokens ?? 0);
-    this.tokensUsed += added;
+    this.tokensUsed += usageTokens(usage);
     const budget = this.config.tokenBudget;
     if (budget !== undefined && this.tokensUsed > budget) {
       return { ok: false, reason: `token budget exceeded (${this.tokensUsed} > ${budget}) — stopping fix loop` };
