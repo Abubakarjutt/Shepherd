@@ -319,6 +319,61 @@ test("fixLoop.mutationProbe is boolean-only and defaults off", () => {
   expect(() => validateConfig({ fixLoop: { mutationProbe: "yes" } })).toThrow(ConfigError);
 });
 
+test("task defaults are always present (autonomous runner bounds)", () => {
+  expect(validateConfig({}).task).toEqual({
+    maxTurns: 12,
+    tokenBudget: 2_000_000,
+    wallClockTimeoutMs: 3_600_000,
+    stallLimit: 3,
+    verify: true,
+  });
+});
+
+test("task overrides merge with defaults; unknown keys rejected", async () => {
+  const c = validateConfig({ task: { maxTurns: 5, verify: false } });
+  expect(c.task.maxTurns).toBe(5);
+  expect(c.task.verify).toBe(false);
+  expect(c.task.tokenBudget).toBe(2_000_000); // default preserved
+  expect(() => validateConfig({ task: { bogus: 1 } })).toThrow(ConfigError);
+});
+
+test("task.verify is boolean-only", () => {
+  expect(() => validateConfig({ task: { verify: "yes" } })).toThrow(ConfigError);
+});
+
+test("task.maxTurns and task.stallLimit are integer-only", () => {
+  expect(() => validateConfig({ task: { maxTurns: 2.5 } })).toThrow(ConfigError);
+  expect(() => validateConfig({ task: { stallLimit: 1.5 } })).toThrow(ConfigError);
+  expect(validateConfig({ task: { maxTurns: 4 } }).task.maxTurns).toBe(4);
+});
+
+test("task budget values are positive numbers", () => {
+  expect(() => validateConfig({ task: { tokenBudget: 0 } })).toThrow(ConfigError);
+  expect(() => validateConfig({ task: { tokenBudget: "big" } })).toThrow(ConfigError);
+  expect(() => validateConfig({ task: { wallClockTimeoutMs: -1 } })).toThrow(ConfigError);
+  expect(validateConfig({ task: { tokenBudget: 500_000 } }).task.tokenBudget).toBe(500_000);
+});
+
+test("task section loads from a YAML file end-to-end", async () => {
+  const p = await writeConfig(
+    "task.yaml",
+    `task:
+  maxTurns: 8
+  tokenBudget: 1000000
+  stallLimit: 2
+  verify: false
+`,
+  );
+  const c = loadConfig(p);
+  expect(c.task).toEqual({
+    maxTurns: 8,
+    tokenBudget: 1_000_000,
+    wallClockTimeoutMs: 3_600_000, // default preserved
+    stallLimit: 2,
+    verify: false,
+  });
+});
+
 test("blanket shell allow rules are rejected; resource prefixes are not", () => {
   expect(() => validateConfig({ permissions: [{ action: "run_command", effect: "allow" }] })).toThrow(ConfigError);
   expect(() => validateConfig({ permissions: [{ action: "*", effect: "allow" }] })).toThrow(ConfigError);

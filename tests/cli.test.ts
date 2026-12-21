@@ -921,6 +921,21 @@ test("eval ablation structural check passes on the shipped fixtures (no spend)",
   expect(stderr).not.toContain("violation");
 });
 
+test("task with no goal exits 3 with a usage message; stdout stays empty", async () => {
+  const { exitCode, stdout, stderr } = await runCli(["task"]);
+  expect(exitCode).toBe(EXIT_CONFIG_ERROR);
+  // stdout is reserved for the result JSON — usage goes to stderr only.
+  expect(stdout).toBe("");
+  expect(stderr).toContain("usage: shepherd task");
+});
+
+test("task with a goal but no configured provider exits 3 (no API call happens)", async () => {
+  const { dir, configPath } = makeRepo(`gates:\n  tests:\n    command: "exit 0"\n`);
+  const { exitCode, stderr } = await runCli(["task", "do the thing", "--cwd", dir, "--config", configPath]);
+  expect(exitCode).toBe(EXIT_CONFIG_ERROR);
+  expect(stderr).toContain("no providers configured");
+});
+
 test("usage help lists every dispatched command (COMMANDS/HELP drift guard)", async () => {
   // The command list is read from the live source (COMMANDS in src/index.ts),
   // so a command dispatched without a HELP entry fails here — the two edit
