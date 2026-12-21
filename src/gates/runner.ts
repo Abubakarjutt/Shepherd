@@ -188,7 +188,7 @@ export async function runCommand(command: string, opts: RunOptions): Promise<Run
       stderr: "",
       error:
         'sandbox.mode is "docker" but no image is configured — set sandbox.image ' +
-        "(e.g. bun:1.3, node:22, python:3.12) or use --sandbox local",
+        "(e.g. oven/bun:1.3, node:22, python:3.12) or use --sandbox local",
     };
   }
   if (!(await dockerAvailable())) {

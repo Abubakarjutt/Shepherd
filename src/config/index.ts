@@ -698,7 +698,7 @@ export const CONFIG_TEMPLATE = `# Shepherd configuration — mandatory verificat
 sandbox:
   mode: docker        # docker isolates gate runs (network off); local = run on the CI runner
   network: none
-  image: ""           # REQUIRED for docker mode — must contain your toolchain (e.g. bun:1.3, node:22, python:3.12)
+  image: ""           # REQUIRED for docker mode — must contain your toolchain (e.g. oven/bun:1.3, node:22, python:3.12)
   timeoutMs: 600000
 
 gates:
