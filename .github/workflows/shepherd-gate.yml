@@ -6,12 +6,14 @@
 #
 #   - uses: ./ — the action IS this repo (npm publish is held; once published,
 #     pin a release commit SHA instead: uses: Abubakarjutt/shepherd@<sha>).
-#   - sandbox: docker, image: oven/bun:1.3.14 — gate commands (tests,
-#     typecheck) run in a throwaway container with the workspace mounted at
-#     /workspace and the network off (--network none). Untrusted PR code gets
-#     no network. The image repo is oven/bun (Bun's Docker Hub org) pinned to
-#     the runner's exact bun version — plain `bun` (library/) does not exist
-#     on Docker Hub; verified against hub.docker.com on 2026-12-21.
+#   - sandbox: docker, image: shepherd-gate:ci — a derived image built on the
+#     networked runner: FROM oven/bun:1.3.14 (pinned to the runner's exact bun
+#     version — plain `bun` does not exist on Docker Hub; verified against
+#     hub.docker.com on 2026-12-21) plus git, because this repo's own suite
+#     spawns git for diff fixtures and the code index — no public oven/bun
+#     variant ships it. Gate commands run in a throwaway container with the
+#     workspace mounted at /workspace and the network off (--network none).
+#     Untrusted PR code gets no network.
 #   - mode: report-only — matches .shepherd.yaml's enforcement: report-only.
 #     The workflow itself never fails the job; blocking comes from branch
 #     protection on the shepherd-gate check (verdict fail → conclusion
@@ -58,10 +60,23 @@ jobs:
       - name: Install workspace dependencies
         run: bun install --frozen-lockfile --ignore-scripts
 
+      # The gate image must carry the toolchain the repo's suite needs
+      # (bun + git), so build a derived image here on the networked runner
+      # and hand its tag to the action — gate commands still run with
+      # --network none inside the container.
+      - name: Build gate image (bun + git)
+        run: |
+          mkdir -p "$RUNNER_TEMP/gate-image"
+          cat > "$RUNNER_TEMP/gate-image/Dockerfile" <<'EOF'
+          FROM oven/bun:1.3.14
+          RUN apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*
+          EOF
+          docker build -t shepherd-gate:ci "$RUNNER_TEMP/gate-image"
+
       - name: Run shepherd-gate
         uses: ./
         with:
           config-path: ".shepherd.yaml"
           sandbox: docker
-          image: "oven/bun:1.3.14"
+          image: "shepherd-gate:ci"
           mode: report-only

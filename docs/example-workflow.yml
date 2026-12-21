@@ -65,5 +65,11 @@ jobs:
         with:
           config-path: ".shepherd.yaml"
           sandbox: docker        # isolated, network off — use for untrusted PR code
-          image: oven/bun:1.3    # toolchain image matching your gate commands
+          # Toolchain image matching your gate commands. If the base image lacks
+          # a tool your suite needs (e.g. git for diff-dependent tests), build a
+          # derived image in an earlier step on the networked runner
+          # (FROM <base> + apt-get install …) and pass its tag here — gate
+          # commands still run with --network none. Shepherd's own CI does
+          # exactly this: .github/workflows/shepherd-gate.yml.
+          image: oven/bun:1.3
           mode: report-only      # stage safely; flip to enforce once trust is earned
