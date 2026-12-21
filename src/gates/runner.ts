@@ -6,6 +6,10 @@
  *   network. On timeout the docker CLI client is killed, then the container
  *   is force-removed best-effort.
  * local mode: `sh -c <cmd>` directly on the runner — development/testing only.
+ *   Spawned detached (its own process group); on timeout the whole group is
+ *   killed (SIGTERM, then SIGKILL after a grace beat) and the await is
+ *   force-resolved, so a hanging command can never stall the gate by holding
+ *   pipes open through an orphaned descendant.
  */
 
 import { resolve } from "node:path";
@@ -73,11 +77,11 @@ export function dockerAvailable(): Promise<boolean> {
 
 /** Minimal structural view of a Bun subprocess (avoids widening generics). */
 interface TrackedProc {
+  pid: number;
   stdin: unknown;
   stdout: unknown;
   stderr: unknown;
   exited: Promise<number>;
-  kill(): void;
 }
 
 /** Minimal structural view of a piped stdin sink (FileSink). */
@@ -90,11 +94,61 @@ function tail(text: string): string {
   return text.length > EXCERPT_LIMIT ? text.slice(-EXCERPT_LIMIT) : text;
 }
 
-async function readPipe(stream: unknown): Promise<string> {
-  return stream instanceof ReadableStream ? new Response(stream).text() : "";
+/** Post-timeout safety beat: after SIGTERM to the tree, SIGKILL + force-resolve
+ *  anything still alive — the gate moves on, never stalls on a hang. */
+const TIMEOUT_GRACE_MS = 1_000;
+
+/**
+ * Kill a spawned command's whole process tree: the process group first (works
+ * when the spawn was `detached` — the child is then the group leader), then
+ * the leader directly as belt-and-suspenders. Signal delivery failures mean
+ * the target is already gone; that is fine.
+ */
+export function killProcessTree(pid: number, sig: "SIGTERM" | "SIGKILL"): void {
+  try {
+    process.kill(-pid, sig); // whole process group
+  } catch {
+    /* group already gone */
+  }
+  try {
+    process.kill(pid, sig); // belt-and-suspenders for the leader itself
+  } catch {
+    /* process already gone */
+  }
 }
 
-async function spawnTracked(argv: string[], cwd: string, timeoutMs: number, stdinData?: string): Promise<RunResult> {
+/**
+ * Incremental pipe drain into caller-owned buffers. A one-shot
+ * `Response.text()` would block forever when a killed command's orphaned
+ * descendant keeps the write end open (dash forks its command and waits;
+ * bash execs it — the orphan case is shell-dependent, so never rely on it).
+ */
+function pipeDrain(stream: unknown, append: (chunk: string) => void): Promise<void> {
+  if (!(stream instanceof ReadableStream)) return Promise.resolve();
+  const reader = (stream as ReadableStream<Uint8Array>).getReader();
+  const decoder = new TextDecoder();
+  const pump = async (): Promise<void> => {
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        append(decoder.decode(value, { stream: true }));
+      }
+    } catch {
+      /* the stream closes abruptly when the process is killed — keep what was captured */
+    }
+  };
+  return pump();
+}
+
+async function spawnTracked(
+  argv: string[],
+  cwd: string,
+  timeoutMs: number,
+  stdinData?: string,
+  /** Own process group — required for whole-tree kill on timeout (local mode). */
+  detached = false,
+): Promise<RunResult> {
   const start = Date.now();
   let proc: TrackedProc;
   try {
@@ -103,6 +157,7 @@ async function spawnTracked(argv: string[], cwd: string, timeoutMs: number, stdi
       stdin: stdinData !== undefined ? "pipe" : "ignore",
       stdout: "pipe",
       stderr: "pipe",
+      detached,
     });
   } catch (err) {
     return {
@@ -132,32 +187,52 @@ async function spawnTracked(argv: string[], cwd: string, timeoutMs: number, stdi
 
   let timedOut = false;
   let finished = false;
+  let stdoutBuf = "";
+  let stderrBuf = "";
+  const stdoutDone = pipeDrain(proc.stdout, (chunk) => { stdoutBuf += chunk; });
+  const stderrDone = pipeDrain(proc.stderr, (chunk) => { stderrBuf += chunk; });
+
+  const build = (exitCode: number | null): RunResult => {
+    const output = tail([stdoutBuf, stderrBuf].filter((s) => s.length > 0).join("\n"));
+    const durationMs = Date.now() - start;
+    if (timedOut) {
+      return { ok: true, exitCode: null, timedOut: true, durationMs, output, stdout: stdoutBuf, stderr: stderrBuf };
+    }
+    return { ok: true, exitCode: exitCode ?? null, timedOut: false, durationMs, output, stdout: stdoutBuf, stderr: stderrBuf };
+  };
+
+  let graceTimer: ReturnType<typeof setTimeout> | null = null;
+  let forceResolve: ((result: RunResult) => void) | null = null;
+  // Safety net: if the tree somehow outlives the kill (detached unsupported,
+  // stubborn signal handler), escalate to SIGKILL and force-resolve with
+  // whatever was captured — the await must never hang on a killed command.
+  const grace = new Promise<RunResult>((resolve) => { forceResolve = resolve; });
+
   const timer = setTimeout(() => {
     if (!finished) {
       timedOut = true;
-      try {
-        proc.kill();
-      } catch {
-        /* already gone */
-      }
+      killProcessTree(proc.pid, "SIGTERM");
+      graceTimer = setTimeout(() => {
+        if (!finished) {
+          killProcessTree(proc.pid, "SIGKILL");
+          forceResolve?.(build(null));
+        }
+      }, TIMEOUT_GRACE_MS);
     }
   }, timeoutMs);
 
-  const [stdout, stderr, exitCode] = await Promise.all([
-    readPipe(proc.stdout),
-    readPipe(proc.stderr),
-    proc.exited,
-  ]);
+  let exitCode: number | null = null;
+  const exited = proc.exited.then((code) => {
+    exitCode = code;
+    return code;
+  });
+  const normal = Promise.all([stdoutDone, stderrDone, exited]).then(() => build(exitCode));
+
+  const result = await Promise.race([normal, grace]);
   finished = true;
   clearTimeout(timer);
-
-  const output = tail([stdout, stderr].filter((s) => s.length > 0).join("\n"));
-  const durationMs = Date.now() - start;
-
-  if (timedOut) {
-    return { ok: true, exitCode: null, timedOut: true, durationMs, output, stdout, stderr };
-  }
-  return { ok: true, exitCode: exitCode ?? null, timedOut: false, durationMs, output, stdout, stderr };
+  if (graceTimer !== null) clearTimeout(graceTimer);
+  return result;
 }
 
 // ── Public entry ─────────────────────────────────────────────────────────
@@ -172,7 +247,8 @@ export async function runCommand(command: string, opts: RunOptions): Promise<Run
   const timeoutMs = opts.timeoutMs;
 
   if (sandbox.mode === "local") {
-    return spawnTracked(["sh", "-c", command], cwd, timeoutMs, opts.stdinData);
+    // detached → own process group → timeout kills the whole tree, not just sh.
+    return spawnTracked(["sh", "-c", command], cwd, timeoutMs, opts.stdinData, true);
   }
 
   // docker mode
@@ -188,7 +264,7 @@ export async function runCommand(command: string, opts: RunOptions): Promise<Run
       stderr: "",
       error:
         'sandbox.mode is "docker" but no image is configured — set sandbox.image ' +
-        "(e.g. bun:1.3, node:22, python:3.12) or use --sandbox local",
+        "(e.g. oven/bun:1.3, node:22, python:3.12) or use --sandbox local",
     };
   }
   if (!(await dockerAvailable())) {

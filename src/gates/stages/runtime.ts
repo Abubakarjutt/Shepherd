@@ -31,7 +31,7 @@
  */
 
 import { resolve } from "node:path";
-import { EXCERPT_LIMIT, runCommand } from "../runner";
+import { EXCERPT_LIMIT, killProcessTree, runCommand } from "../runner";
 import type { RunResult } from "../runner";
 import type { Evidence, RuntimeGateConfig, RuntimeProbe, SandboxConfig } from "../../types";
 
@@ -150,20 +150,8 @@ export function launchApp(command: string, cwd: string): LaunchedApp {
 
   const stop = async (): Promise<void> => {
     if (!running) return;
-    const killTree = (sig: "SIGTERM" | "SIGKILL"): void => {
-      try {
-        process.kill(-proc.pid, sig); // whole process group
-      } catch {
-        /* group already gone */
-      }
-      try {
-        process.kill(proc.pid, sig); // belt-and-suspenders for the leader itself
-      } catch {
-        /* process already gone */
-      }
-    };
-    killTree("SIGTERM");
-    const grace = setTimeout(() => killTree("SIGKILL"), STOP_GRACE_MS);
+    killProcessTree(proc.pid, "SIGTERM");
+    const grace = setTimeout(() => killProcessTree(proc.pid, "SIGKILL"), STOP_GRACE_MS);
     await Promise.race([proc.exited, sleep(STOP_CAP_MS)]);
     clearTimeout(grace);
   };

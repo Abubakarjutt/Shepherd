@@ -4,7 +4,7 @@
 sandbox:
   mode: docker            # throwaway container; workspace mounted at /workspace
   network: none           # untrusted PR code gets no network
-  image: bun:1.3          # must contain the toolchain your gate commands need
+  image: oven/bun:1.3      # must contain the toolchain your gate commands need
   timeoutMs: 600000       # default per-gate timeout (10 min)
 
 gates:
