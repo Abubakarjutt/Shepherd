@@ -769,7 +769,11 @@ gates:
 #   postToolUse:         # advisory — runs after execution; exit 2 stderr is fed back to the model
 #     - command: "bun run checks:annotate-tool"
 
-fixLoop:               # bounded auto-fix loop on fail verdicts (M2)
+enforcement: report-only # DEFAULT — fail verdicts are reported, never auto-fixed.
+                         # "enforce" is the explicit opt-in that runs the fix loop
+                         # below on fail verdicts (and fails the CI workflow).
+fixLoop:               # bounded auto-fix loop on fail verdicts (M2) — runs only
+                       # when enforcement: enforce
   enabled: true
   maxIterations: 3
 # mutationProbe: false  # prove-the-test full form: revert the fix, re-run gates,

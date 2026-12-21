@@ -362,6 +362,8 @@ test("CONFIG_TEMPLATE validates and carries the M2 defaults", () => {
   expect(c.defaultProvider).toBe("anthropic");
   expect(c.defaultModel).toBe("claude-opus-5-5");
   expect(c.fixLoop.enabled).toBe(true);
+  // A9: the template states the default explicitly — auto-fix is enforce-only.
+  expect(c.enforcement).toBe("report-only");
   expect(c.providers.anthropic?.apiKeyEnv).toBe("ANTHROPIC_API_KEY");
 });
 

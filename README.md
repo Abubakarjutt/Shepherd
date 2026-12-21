@@ -238,9 +238,9 @@ request, the OpenAI response becomes a synthesized `BetaMessage` — so the agen
 review gate are untouched. Unsupported history block types, malformed responses, and missing
 config fail loudly as typed errors, never silently.
 
-Without a provider, or with `enforcement: report-only`, the fix loop is skipped and the verdict
-says exactly why (`auto-fix skipped: …` / `auto-fix unavailable: …`). `--no-fix` skips the block
-entirely.
+Without a provider, or with `enforcement: report-only` (the default), the fix loop is skipped
+and the verdict says exactly why (`auto-fix skipped: …` / `auto-fix unavailable: …`).
+`--no-fix` skips the block entirely.
 
 ## Verification gates (M3)
 

@@ -4,6 +4,11 @@
  * workspace, and the SAME runner re-runs the gates. Feedback injection happens
  * between iterations — the agent always sees the latest failure evidence.
  *
+ * Entry condition (A9): the loop runs ONLY under `enforcement: enforce` — the
+ * default "report-only" skips it with a stated reason (`auto-fix skipped: …`),
+ * and `--no-fix` skips it regardless. Auto-fix is an explicit opt-in; a fail
+ * verdict never triggers unattended edits by default.
+ *
  * Anti-gaming: the system prompt forbids weakening tests / gate configs to force
  * a pass, and the harness enforces it mechanically — after the agent acts, the
  * workspace is diffed against the loop-start snapshot and any changed
