@@ -706,6 +706,39 @@ test("a workspace without retros injects no learned-principles section", async (
   expect(system).not.toContain("# Learned principles");
 });
 
+const memoryRoot = mkdtempSync(join(tmpdir(), "shepherd-chat-memory-"));
+afterAll(() => rmSync(memoryRoot, { recursive: true, force: true }));
+
+test("workspace memory reaches the chat system prompt", async () => {
+  mkdirSync(join(memoryRoot, ".shepherd"), { recursive: true });
+  writeFileSync(
+    join(memoryRoot, ".shepherd", "memory.md"),
+    "- 2026-12-21: the deploy script lives in scripts/deploy.sh\n",
+    "utf8",
+  );
+  const provider = new MockProvider();
+  provider.enqueue(mockMessage());
+  const session = makeSession(provider, { cwd: memoryRoot });
+  await session.send("hi");
+  const system = provider.stepCalls[0]?.system ?? "";
+  expect(system).toContain("# Shepherd memory (.shepherd/memory.md)");
+  expect(system).toContain("the deploy script lives in scripts/deploy.sh");
+});
+
+test("a workspace without memory.md injects no memory section", async () => {
+  const bare = mkdtempSync(join(tmpdir(), "shepherd-chat-memory-empty-"));
+  try {
+    const provider = new MockProvider();
+    provider.enqueue(mockMessage());
+    const session = makeSession(provider, { cwd: bare });
+    await session.send("hi");
+    const system = provider.stepCalls[0]?.system ?? "";
+    expect(system).not.toContain("# Shepherd memory");
+  } finally {
+    rmSync(bare, { recursive: true, force: true });
+  }
+});
+
 test("resumeFrom keeps the session identity and history", async () => {
   const provider = new MockProvider();
   provider.enqueue(mockMessage());

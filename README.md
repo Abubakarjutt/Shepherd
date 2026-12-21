@@ -101,9 +101,10 @@ shepherd gate                   # runs the gates, prints the verdict
 
 Slash commands: `/help`, `/model` (list configured providers, `(current)` marked;
 `/model <name>` hot-swaps mid-session), `/resume` (list saved sessions; `/resume <n|id>`
-continues one), `/skills`, `/<skill> [args]`, `/permissions` (current mode + the effective
-rules, tagged `[config]` or `[local]`), `/clear` (reset the conversation), `/exit`.
-Ctrl+C quits.
+continues one), `/skills`, `/remember` (show or append dated workspace facts to
+`.shepherd/memory.md` — injected into every session), `/<skill> [args]`,
+`/permissions` (current mode + the effective rules, tagged `[config]` or `[local]`),
+`/clear` (reset the conversation), `/exit`. Ctrl+C quits.
 
 **Sessions are saved** to `.shepherd/sessions/<id>.jsonl` (gitignored — machine-local
 conversation state) and can be continued: `shepherd chat --resume <id>` from the CLI, or

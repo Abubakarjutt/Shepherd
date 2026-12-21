@@ -45,6 +45,7 @@ import type { ToolExecutor } from "../tools";
 import { ChatSession } from "./session";
 import { loadSkills, buildSkillMessage } from "./skills";
 import type { Skill } from "./skills";
+import { loadMemory, rememberFact, memoryFilePath, MEMORY_MAX_CHARS } from "./memory";
 import { listSessions, loadSession } from "./persistence";
 import type { SessionSummary } from "./persistence";
 import { appendPermissionRule, loadPermissionRules, permissionsFilePath, ruleForApproval } from "../permissions/store";
@@ -117,6 +118,7 @@ const BUILTIN_HINTS: ReadonlyArray<[string, string]> = [
   ["/model", "list or switch providers"],
   ["/resume", "list saved sessions"],
   ["/skills", "list available skills"],
+  ["/remember", "remember a workspace fact"],
   ["/permissions", "show mode + rules"],
   ["/mode", "cycle or set permission mode"],
   ["/compact", "summarize + compact context"],
@@ -132,6 +134,8 @@ const HELP_TEXT =
   "  /resume          list saved sessions\n" +
   "  /resume <n|id>   resume a saved session (number from /resume, or session id)\n" +
   "  /skills          list skills (builtin, workspace, Claude Code ~/.claude/skills)\n" +
+  "  /remember        show workspace memory (.shepherd/memory.md)\n" +
+  "  /remember <fact> append a dated fact — injected into every session\n" +
   "  /permissions     show permission mode + active rules\n" +
   "  /mode            cycle permission mode (same as shift+tab)\n" +
   "  /mode <name>      set directly: default, edits, or bypass\n" +
@@ -571,6 +575,37 @@ export function ChatApp({
           ),
         ]);
       }
+      return;
+    }
+
+    // /remember — writable workspace memory (B4): show the store, or append a
+    // dated fact to .shepherd/memory.md. Refusals (duplicate/full/too-long)
+    // are rendered, never thrown — the input loop stays alive.
+    if (text === "/remember" || text.startsWith("/remember ")) {
+      const arg = text.slice("/remember".length).trim();
+      if (arg === "") {
+        const memory = loadMemory(cwd);
+        setItems((prev) => [
+          ...prev,
+          nextItem(
+            "system",
+            memory === ""
+              ? "no memories yet — /remember <fact> appends a dated fact to .shepherd/memory.md (injected into every session)"
+              : `workspace memory (${memoryFilePath(cwd)}):\n${memory}`,
+          ),
+        ]);
+        return;
+      }
+      const result = rememberFact(cwd, arg);
+      setItems((prev) => [
+        ...prev,
+        nextItem(
+          "system",
+          result.status === "remembered"
+            ? `remembered: "${arg}" → ${result.detail} (${result.factCount} ${result.factCount === 1 ? "fact" : "facts"}, ${result.chars}/${MEMORY_MAX_CHARS} chars)`
+            : `${result.status}: ${result.detail}`,
+        ),
+      ]);
       return;
     }
 

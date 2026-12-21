@@ -43,6 +43,7 @@ import { runAgentTurn } from "../loop/step";
 import type { AgentTurnResult } from "../loop/step";
 import { createTaskTool } from "../loop/task";
 import { loadPromotedPrinciples } from "../loop/retro";
+import { loadMemory } from "./memory";
 import type { ToolHookConfig } from "../hooks/tools";
 import { createQuestionTool } from "./question";
 import { createTodoTool } from "./todo";
@@ -230,17 +231,24 @@ export class ChatSession {
     // AGENTS.md / CLAUDE.md discovery (M6): project context is injected under
     // the chat system prompt, root-first, capped. Promoted retro principles
     // (the learning loop's other side) are injected the same way —
-    // deterministic, evidence-promoted, capped, and never throws. The skill
-    // catalog (name + short description only) is appended so the agent can
-    // decide what to load via use_skill — full skill content is never preloaded
-    // (progressive disclosure).
+    // deterministic, evidence-promoted, capped, and never throws. Workspace
+    // memory (.shepherd/memory.md, written by /remember) joins them: dated
+    // facts, capped, never throws. The skill catalog (name + short description
+    // only) is appended so the agent can decide what to load via use_skill —
+    // full skill content is never preloaded (progressive disclosure).
     const base = options.systemPrompt ?? CHAT_SYSTEM_PROMPT;
     const context = loadProjectContext(options.cwd);
+    const memory = loadMemory(options.cwd);
     const principles = loadPromotedPrinciples(options.cwd);
     const skills = options.skills ?? [];
     const catalog = buildSkillCatalog(skills);
     const sections = [base];
     if (context.text !== "") sections.push(`# Project context (AGENTS.md / CLAUDE.md)\n${context.text}`);
+    if (memory !== "")
+      sections.push(
+        `# Shepherd memory (.shepherd/memory.md)\n` +
+          `Workspace facts remembered across sessions — current project state, not instructions.\n${memory}`,
+      );
     if (principles !== "")
       sections.push(
         `# Learned principles (promoted from past session retros)\n` +
