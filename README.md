@@ -84,6 +84,10 @@ shepherd gate                   # runs the gates, prints the verdict
   counted in the busy area. Interrupt wins over steering: a queue surviving an
   interrupt automatically starts the next turn — typed intent is never
   discarded.
+- **Todo visibility:** when the agent keeps a working checklist with the `todo`
+  tool, a live panel renders between the activity area and the bottom rail —
+  one row per item (pending ○, in progress ▶, completed ✓) with a done
+  counter, updated as the checklist changes.
 - **Permissions:** safe commands (`ls`, `cat`, `grep`, `git status`, `bun test`, …) run
   without asking. Anything else a config rule marks `ask` — or any command not in the safe
   list — prompts you with three options: `1`/`y` allow once, `2`/`a` always allow (the rule

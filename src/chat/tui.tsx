@@ -35,6 +35,14 @@
  * iteration boundary, and anything still queued when a turn settles starts
  * the next turn automatically.
  *
+ * C2 todo visibility (Claude Code parity): a live checklist panel — one row
+ * per todo (pending ○, in_progress ▶, completed ✓) plus a done counter —
+ * renders between the activity area and the bottom rail whenever the session
+ * has todos. It's a host-side view of session.getTodos(): no model-visible or
+ * persistence changes. Rows are width-truncated to exactly one terminal line
+ * each, so the panel's height is structurally computable and the caret math
+ * tracks the input line.
+ *
  * The ChatSession is built BEFORE render by a factory the TUI can call again
  * for /resume; both the approval and event seams delegate into a mutable
  * bridge that ChatApp installs on mount and nulls on unmount. Before mount
@@ -53,6 +61,7 @@ import type { ToolExecutor } from "../tools";
 import { ChatSession } from "./session";
 import { loadSkills, buildSkillMessage } from "./skills";
 import type { Skill } from "./skills";
+import type { TodoItem } from "./todo";
 import { loadMemory, rememberFact, memoryFilePath, MEMORY_MAX_CHARS } from "./memory";
 import { listSessions, loadSession } from "./persistence";
 import type { SessionSummary } from "./persistence";
@@ -256,6 +265,78 @@ export function busyBlockLines(parts: readonly string[], cols: number): number {
     total += wrapAnsi(part, innerWidth, { trim: false, hard: true }).split("\n").length;
   }
   return total;
+}
+
+/**
+ * C2: todo checklist panel status markers. Pure (exported for tests):
+ * completed ✓ (green), in_progress ▶ (cyan, bold), pending ○ (dim).
+ */
+export const TODO_MARKERS: Record<TodoItem["status"], string> = {
+  completed: "✓",
+  in_progress: "▶",
+  pending: "○",
+};
+
+/**
+ * C2: width-aware truncation for panel rows — flattens whitespace, then cuts
+ * at `maxWidth` terminal columns reserving one column for the ellipsis, so a
+ * row never exceeds one terminal line at any width. stringWidth-based (emoji /
+ * CJK count as their visual width); the private `truncate` above is
+ * char-count-based and NOT width-safe, hence this separate helper. Pure
+ * (exported for tests).
+ */
+function truncateWidth(text: string, maxWidth: number): string {
+  const oneLine = text.replace(/\s+/g, " ").trim();
+  if (maxWidth <= 0) return "";
+  if (stringWidth(oneLine) <= maxWidth) return oneLine;
+  let out = "";
+  for (const ch of oneLine) {
+    if (stringWidth(out) + stringWidth(ch) > maxWidth - 1) break;
+    out += ch;
+  }
+  return `${out}…`;
+}
+
+/** C2: one checklist row — marker glyph + one-line-truncated content. */
+export interface TodoPanelRow {
+  marker: string;
+  content: string;
+  status: TodoItem["status"];
+}
+
+/**
+ * C2: checklist rows for the panel — each row is guaranteed to occupy exactly
+ * one terminal line inside the paddingX=1 Box (inner width cols - 2): marker
+ * glyph + separating space + content truncated to the remaining budget (empty
+ * content when the budget runs out, keeping the width guarantee at
+ * pathological widths). Pure (exported for tests).
+ */
+export function todoPanelRows(todos: readonly TodoItem[], cols: number): TodoPanelRow[] {
+  const innerWidth = Math.max(1, cols - 2);
+  return todos.map((t) => {
+    const marker = TODO_MARKERS[t.status];
+    const budget = innerWidth - stringWidth(marker) - 1; // marker + separating space
+    return { marker, content: budget > 0 ? truncateWidth(t.content, budget) : "", status: t.status };
+  });
+}
+
+/**
+ * C2: panel header — done counter over total, truncated width-aware so it fits
+ * one terminal line at any width. Pure (exported for tests).
+ */
+export function todoPanelHeader(todos: readonly TodoItem[], cols: number): string {
+  const done = todos.filter((t) => t.status === "completed").length;
+  return truncateWidth(`todos (${done}/${todos.length} done)`, Math.max(1, cols - 2));
+}
+
+/**
+ * C2: terminal rows the panel occupies — 0 when the list is empty, otherwise 1
+ * header + N rows (each row is one line by construction, so there is no cols
+ * param: the count is structural). Pure (exported for tests): the caret math
+ * counts these rows the same way it counts busy-block rows.
+ */
+export function todoPanelLines(todos: readonly TodoItem[]): number {
+  return todos.length === 0 ? 0 : todos.length + 1;
 }
 
 /**
@@ -467,6 +548,13 @@ export function ChatApp({
   // Live context usage for the rail. Streaming deltas don't touch history, so
   // keying the memo on the history length keeps per-frame renders cheap.
   const usage = useMemo(() => session.contextUsage(), [session, session.messages.length]);
+
+  // C2: the session's todo checklist for the live panel — same memo pattern as
+  // the rail's context usage, so no event seam is needed: /clear empties the
+  // list (history length changes → memo recomputes → []), /resume swaps the
+  // session (identity changes → recompute), and mid-turn todo tool updates
+  // land on the next render (every event/delta re-renders).
+  const todos = useMemo(() => session.getTodos(), [session, session.messages.length]);
 
   /**
    * One agent turn: display text (what the user typed), sent text (possibly
@@ -1006,6 +1094,11 @@ export function ChatApp({
       ? `${interruptPending ? "⎋ interrupt requested — applies at the next safe point" : ""}${interruptPending && queuedCount > 0 ? " · " : ""}${queuedCount > 0 ? `⟳ ${queuedCount} message${queuedCount === 1 ? "" : "s"} queued — joins the running turn` : ""}`
       : "";
 
+  // C2: checklist panel content — computed ONCE so the caret math and the
+  // render below use identical rows/widths.
+  const todoRows = todoPanelRows(todos, cols);
+  const todoHeader = todoPanelHeader(todos, cols);
+
   // Put the hardware cursor at the insertion point. Writing the position during
   // render makes ink's useCursor insertion effect apply it in the SAME commit,
   // so the caret tracks every keystroke — a passive effect would lag one render
@@ -1014,10 +1107,12 @@ export function ChatApp({
   // restores the shell cursor automatically on unmount). C1: while a turn runs
   // the input STAYS visible (the user can interrupt or steer), so the caret
   // must account for the busy block's rows — thinking display, stream, status
-  // line, control indicator — plus the separator and rail below it. A pending
-  // question keeps its existing behavior (input visible, caret math unchanged).
+  // line, control indicator — plus the C2 checklist panel's rows and the
+  // separator and rail below them. A pending question keeps its existing
+  // behavior (input visible, caret math unchanged).
   if (pending === null) {
     let above = 2; // separator + context rail
+    above += todoPanelLines(todos); // C2: checklist panel rows — visible idle or busy
     if (busy && pendingQuestion === null) {
       above += busyBlockLines(
         [thinkingText !== "" ? tailLines(thinkingText, THINKING_MAX_LINES) : "", streamText, statusLine, controlIndicator],
@@ -1126,6 +1221,24 @@ export function ChatApp({
           </Text>
           {/* C1: interrupt-requested / queued-steering indicator. */}
           {controlIndicator !== "" && <Text dimColor>{controlIndicator}</Text>}
+        </Box>
+      )}
+      {/* C2: live todo checklist — visible idle or busy; one line per row by construction. */}
+      {todos.length > 0 && (
+        <Box flexDirection="column" paddingX={1}>
+          <Text dimColor>{todoHeader}</Text>
+          {todoRows.map((row, i) => (
+            <Text key={i}>
+              <Text
+                color={row.status === "completed" ? "green" : row.status === "in_progress" ? "cyan" : undefined}
+                dimColor={row.status === "pending"}
+                bold={row.status === "in_progress"}
+              >
+                {row.marker}
+              </Text>
+              {row.content !== "" && <Text dimColor={row.status === "completed"}> {row.content}</Text>}
+            </Text>
+          ))}
         </Box>
       )}
       <Box paddingX={1}>

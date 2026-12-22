@@ -64,6 +64,19 @@ without them:
    queued marker, counted in the busy area). After a turn settles, any remaining
    queue automatically starts the next turn.
 
+**Todo visibility (C2)** is a host-side TUI view over the existing `todo` tool
+— no loop/provider/session seam changes: `src/chat/tui.tsx` reads
+`session.getTodos()` through a memo keyed on session identity + history length
+(the rail's context-meter pattern), so /clear (list empties), /resume (new
+session) and mid-turn todo updates all reflect without an event seam. The panel
+renders between the activity area and the bottom rail whenever the list is
+non-empty: a done-counter header plus one row per item, styled by status
+(completed ✓ green, in_progress ▶ cyan bold, pending ○ dim). Rows are
+width-truncated (string-width-based, ellipsis reserving one column) so each
+occupies exactly one terminal line inside the paddingX=1 Box — the panel height
+is structurally computable (0 when empty, else header + N rows) and the caret
+math counts those rows like the busy block's.
+
 ## Decisions
 
 - **Block at the tool-policy seam, after hooks and before the permission gate** —
@@ -96,6 +109,12 @@ without them:
 - **C1: steering joins as ONE user message** — consecutive user messages are
   accepted and merged by the Anthropic API; a provider that rejects the shape
   surfaces it as provider-error rather than silently misbehaving.
+- **C2: read-through memo, not an event seam** — `getTodos()` keyed on session
+  identity + history length reflects /clear, /resume and mid-turn updates for
+  free; an event-driven mirror would need bridge wiring and risk stale state.
+- **C2: one-line rows by construction** — width-aware truncation (not wrap-
+  ansi) keeps the panel height computable without re-implementing ink's wrap
+  model, and nested single-line Text coloring stays safe.
 
 ## Risks
 
@@ -119,3 +138,9 @@ without them:
 - **C1 auto-continue chains** — a queue remaining after a settle starts the next
   turn; an interrupt plus typed steering yields the queue as the next turn, the
   non-destructive choice.
+- **Ambiguous-width markers on CJK terminals** — ✓/▶/○ may render wider than
+  string-width assumes on some terminals; cosmetic only, the same class as the
+  existing ✓/✗/▸ glyphs elsewhere in the TUI.
+- **Long items truncate** — content beyond the row budget is cut with an
+  ellipsis; the full text remains visible in the todo tool's own rendered
+  output in the transcript.
