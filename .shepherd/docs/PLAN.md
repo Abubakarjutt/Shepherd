@@ -21,6 +21,10 @@
    synthetic tool_results, "interrupted" status) → session (control state,
    flag reset per send) → TUI (busy input, thinking render, queue indicator,
    caret height math, auto-continue).
+7. **C2 todo visibility** — TUI panel only: pure helpers (`TODO_MARKERS`,
+   width-aware truncation, `todoPanelRows` / `todoPanelHeader` /
+   `todoPanelLines`), memoized `getTodos()` read, caret height math, styled
+   render between the activity area and the bottom rail.
 
 ## Test Plan
 
@@ -56,6 +60,10 @@
 - tests/tui-midturn.test.ts — `tailLines` cap, `busyBlockLines` wrap math
   (inner width cols - 2), `caretPosition` `aboveCount` (the caret tracks the
   input line while busy; the default preserves the idle geometry).
+- tests/tui-todo.test.ts — status markers, header done counter + width-aware
+  truncation, the one-line row guarantee across pathological widths,
+  emoji/wide-char visual-width truncation, whitespace flattening, structural
+  panel height.
 
 ## Completion Criteria
 
@@ -65,3 +73,5 @@
   judging the docs-driven feature itself, from the base ref.
 - The C1 PR passes the shepherd-gate check with verdict pass against spec
   mid-turn-control loaded from the base ref (acceptance checks A1–A4).
+- The C2 PR passes the shepherd-gate check with verdict pass against spec
+  todo-visibility loaded from the base ref (acceptance checks A1–A4).
