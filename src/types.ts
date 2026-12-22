@@ -21,7 +21,8 @@ export type GateStageId =
   | "spec-conformance"
   | "ai-review"
   | "advanced-tests"
-  | "runtime";
+  | "runtime"
+  | "docs-conformance";
 
 export type GateStatus = "pass" | "fail" | "error" | "skip";
 
@@ -360,6 +361,37 @@ export interface RuntimeGateConfig {
  *  (A7): an advanced-testing claim that doesn't declare its kinds is unverifiable. */
 export type AdvancedTestKind = "fuzz" | "property" | "mutation";
 
+// ── Docs-driven development ─────────────────────────────────────────────
+
+/** Closed set of docset kinds (spec docs-driven-development R1). */
+export type DocKind = "PRD" | "DESIGN" | "PLAN";
+
+/** `docs` config section: whether docs-driven enforcement is on, where the
+ *  docset lives, and which kinds it must contain. Validated strictly (R5):
+ *  `enabled` boolean, `dir` a safe relative path, `require` a non-empty
+ *  duplicate-free subset of DocKind. Defaults (defaultConfig): enabled,
+ *  ".shepherd/docs", all three kinds. */
+export interface DocsConfig {
+  enabled: boolean;
+  /** Repo-relative docset directory (validated: relative, no ".." segments). */
+  dir: string;
+  /** Required docset kinds — validated subset of DocKind, non-empty, no duplicates. */
+  require: DocKind[];
+}
+
+/**
+ * Deterministic tool policy judged inside runAgentTurn AFTER PreToolUse hooks
+ * (so a hook rewrite is judged on its final merged input/resource) and BEFORE
+ * the permission gate. `null` = allow; a string = block reason fed back to
+ * the model. Only write_file/edit_file paths are judged; writes under the
+ * docset directory are never blocked (no deadlock — the agent must be able to
+ * fix the docset); non-write tools are never judged (the docs-conformance gate
+ * catches source changes made via run_command at verification time).
+ */
+export interface ToolPolicy {
+  judge(tool: string, resource: string): string | null;
+}
+
 export interface ShepherdConfig {
   gates: {
     tests?: { command: string; timeoutMs?: number };
@@ -396,6 +428,12 @@ export interface ShepherdConfig {
   };
   sandbox?: SandboxConfig;
   enforcement?: EnforcementMode;
+  /** Docs-driven development enforcement (spec docs-driven-development):
+   *  docset validation, source/test write blocking while the docset is
+   *  incomplete, the mandated docs-conformance gate stage, docs-first prompts.
+   *  Hand-built configs may omit it (treated as not enabled); loadConfig
+   *  always fills the defaults via defaultConfig(). */
+  docs?: DocsConfig;
   permissions: PermissionRule[];
   fixLoop: FixLoopConfig;
   /** Autonomous runner bounds (`shepherd task "<goal>"`) — always present, defaults filled by defaultConfig(). */

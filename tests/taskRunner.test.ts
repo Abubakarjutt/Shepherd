@@ -455,3 +455,52 @@ test("all-complete but unsettled turn (guard-stop) gets one confirmation turn", 
   const turnTwo = JSON.stringify(provider.stepCalls[2]?.messages ?? []);
   expect(turnTwo).toContain("ended unsettled (guard-stop)");
 });
+
+// ── Docs-driven development (R8): the goal prompt carries mandate + change spec ──
+
+test("goal prompt carries the docs mandate and the goal-derived change-spec path (docs enabled)", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(mockMessage()); // single-step completion, no tools
+  const verify = verifyStub([ev("tests", "pass")], 1);
+  const result = await runAutonomousTask({
+    config: makeConfig(),
+    provider,
+    cwd: root,
+    goal: "Add rate limiting to the API",
+    headSha: "abc123",
+    log: () => {},
+    verifyGates: verify.fn,
+  });
+  expect(result.outcome).toBe("completed");
+  const firstUser = JSON.stringify(provider.stepCalls[0]?.messages ?? []);
+  expect(firstUser).toContain("GOAL: Add rate limiting to the API");
+  expect(firstUser).toContain("Docs-driven development");
+  expect(firstUser).toContain("Docs-first");
+  expect(firstUser).toContain("Test-driven");
+  // R8: the change-spec path is derived deterministically from the goal.
+  expect(firstUser).toContain(".shepherd/specs/add-rate-limiting-to-the-api.md");
+});
+
+test("goal prompt omits the docs mandate when docs enforcement is off", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(mockMessage());
+  const verify = verifyStub([ev("tests", "pass")], 1);
+  const config: ShepherdConfig = {
+    ...makeConfig(),
+    docs: { enabled: false, dir: ".shepherd/docs", require: ["PRD", "DESIGN", "PLAN"] },
+  };
+  const result = await runAutonomousTask({
+    config,
+    provider,
+    cwd: root,
+    goal: "Add rate limiting to the API",
+    headSha: "abc123",
+    log: () => {},
+    verifyGates: verify.fn,
+  });
+  expect(result.outcome).toBe("completed");
+  const firstUser = JSON.stringify(provider.stepCalls[0]?.messages ?? []);
+  expect(firstUser).toContain("GOAL: Add rate limiting to the API");
+  expect(firstUser).not.toContain("Docs-driven development");
+  expect(firstUser).not.toContain(".shepherd/specs/");
+});

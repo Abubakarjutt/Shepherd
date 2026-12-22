@@ -9,7 +9,7 @@
  */
 
 import { test, expect, afterAll } from "bun:test";
-import { mkdtempSync, rmSync, existsSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, existsSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -19,11 +19,12 @@ import type { AgentTurnOptions } from "../src/loop/step";
 import { LoopGuards } from "../src/loop/guards";
 import { workspaceTools } from "../src/tools";
 import type { ToolExecutor } from "../src/tools";
+import { createDocsGate } from "../src/docs/enforce";
 import { webFetchTool } from "../src/tools/webFetch";
 import { ProviderError } from "../src/providers";
 import type { Provider, ProviderStepOptions } from "../src/providers";
 import { MockProvider, mockMessage, mockUsage, toolUseBlock } from "./mockProvider";
-import type { SessionEvent } from "../src/types";
+import type { DocsConfig, SessionEvent } from "../src/types";
 
 const root = mkdtempSync(join(tmpdir(), "shepherd-step-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -501,4 +502,103 @@ test("replyText accumulates assistant text across iterations, joined with blank 
   const result = await runAgentTurn(makeOptions(provider, userMsg()));
   expect(result.status).toBe("completed");
   expect(result.replyText).toBe("working\n\nfinished");
+});
+
+// ── Docs-driven enforcement (R3): toolPolicy seam over the real runAgentTurn ──
+//
+// The docset state lives in a per-test workspace subdir (ws) while tool
+// execution stays relative to the shared `root` — createDocsGate(ws, …) reads
+// the docset from ws; blocked/executed writes land under root.
+
+const DOCS_ON: DocsConfig = { enabled: true, dir: ".shepherd/docs", require: ["PRD", "DESIGN", "PLAN"] };
+
+const DOC_HEADINGS: Record<string, string[]> = {
+  PRD: ["Problem", "Goals", "Non-Goals", "Success Criteria"],
+  DESIGN: ["Context", "Architecture", "Decisions", "Risks"],
+  PLAN: ["Phases", "Test Plan", "Completion Criteria"],
+};
+
+function docsWorkspace(): string {
+  return mkdtempSync(join(root, "docs-policy-"));
+}
+
+async function writeValidDocset(ws: string): Promise<void> {
+  mkdirSync(join(ws, ".shepherd", "docs"), { recursive: true });
+  for (const [kind, headings] of Object.entries(DOC_HEADINGS)) {
+    const body = headings.map((h) => `## ${h}\n\ncontent for ${h}.\n`).join("\n");
+    await writeFile(join(ws, ".shepherd", "docs", `${kind}.md`), `# ${kind}\n\n${body}`);
+  }
+}
+
+test("docs policy: source write blocked while the docset is incomplete — feedback fed back, file never created", async () => {
+  const ws = docsWorkspace();
+  const policy = createDocsGate(ws, DOCS_ON);
+  const provider = new MockProvider();
+  provider.enqueue(
+    mockMessage({ stop_reason: "tool_use", content: [toolUseBlock("tu_dp", "write_file", { path: "src/app.ts", content: "x" })] }),
+  );
+  provider.enqueue(mockMessage());
+  const messages = userMsg();
+  const events: SessionEvent[] = [];
+  const result = await runAgentTurn(makeOptions(provider, messages, { toolPolicy: policy, onEvent: (e) => events.push(e) }));
+  expect(result.status).toBe("completed");
+  const blocks = messages[2]?.content as Anthropic.Beta.BetaToolResultBlockParam[];
+  expect(blocks[0]?.is_error).toBe(true);
+  const feedback = String(blocks[0]?.content);
+  expect(feedback).toContain("Blocked by the docs-driven development policy");
+  expect(feedback).toContain("does not exist"); // the problem list names each missing doc
+  expect(existsSync(join(root, "src", "app.ts"))).toBe(false); // blocked before execute
+  // The attempt is still reported as a call + failed result (same shape as a permission denial).
+  expect(events.some((e) => e.type === "tool.call")).toBe(true);
+  expect(events.some((e) => e.type === "tool.result" && e.ok === false)).toBe(true);
+});
+
+test("docs policy: docset-dir write allowed while incomplete — no deadlock, the agent can fix the docset", async () => {
+  const ws = docsWorkspace();
+  const policy = createDocsGate(ws, DOCS_ON);
+  const provider = new MockProvider();
+  provider.enqueue(
+    mockMessage({ stop_reason: "tool_use", content: [toolUseBlock("tu_dd", "write_file", { path: ".shepherd/docs/PRD.md", content: "# PRD\n" })] }),
+  );
+  provider.enqueue(mockMessage());
+  const messages = userMsg();
+  const result = await runAgentTurn(makeOptions(provider, messages, { toolPolicy: policy }));
+  expect(result.status).toBe("completed");
+  const blocks = messages[2]?.content as Anthropic.Beta.BetaToolResultBlockParam[];
+  expect(String(blocks[0]?.content)).not.toContain("Blocked by the docs-driven development policy");
+  expect(existsSync(join(root, ".shepherd", "docs", "PRD.md"))).toBe(true); // executed
+  rmSync(join(root, ".shepherd"), { recursive: true, force: true }); // keep root tidy for later tests
+});
+
+test("docs policy: non-write tools are never judged — read_file executes with an incomplete docset", async () => {
+  await writeFile(join(root, "policy-note.txt"), "hello policy");
+  const ws = docsWorkspace();
+  const policy = createDocsGate(ws, DOCS_ON);
+  const provider = new MockProvider();
+  provider.enqueue(
+    mockMessage({ stop_reason: "tool_use", content: [toolUseBlock("tu_dr", "read_file", { path: "policy-note.txt", offset: null, limit: null })] }),
+  );
+  provider.enqueue(mockMessage());
+  const messages = userMsg();
+  const result = await runAgentTurn(makeOptions(provider, messages, { toolPolicy: policy }));
+  expect(result.status).toBe("completed");
+  const blocks = messages[2]?.content as Anthropic.Beta.BetaToolResultBlockParam[];
+  expect(String(blocks[0]?.content)).toContain("hello policy");
+  rmSync(join(root, "policy-note.txt"), { force: true });
+});
+
+test("docs policy: the block lifts once the docset validates — stateless, no stale cache", async () => {
+  const ws = docsWorkspace();
+  await writeValidDocset(ws);
+  const policy = createDocsGate(ws, DOCS_ON);
+  const provider = new MockProvider();
+  provider.enqueue(
+    mockMessage({ stop_reason: "tool_use", content: [toolUseBlock("tu_du", "write_file", { path: "src/lib.ts", content: "export {}" })] }),
+  );
+  provider.enqueue(mockMessage());
+  const messages = userMsg();
+  const result = await runAgentTurn(makeOptions(provider, messages, { toolPolicy: policy }));
+  expect(result.status).toBe("completed");
+  expect(existsSync(join(root, "src", "lib.ts"))).toBe(true); // executed — unblocked
+  rmSync(join(root, "src"), { recursive: true, force: true });
 });

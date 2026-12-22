@@ -5,6 +5,8 @@
  * before asserting, verify before claiming done, never game the checks.
  */
 
+import type { DocsConfig } from "../types";
+
 export const CHAT_SYSTEM_PROMPT = `You are Shepherd, an interactive coding agent working inside a local repository. You help the user write, debug, refactor, and understand code.
 
 Working rules:
@@ -24,3 +26,24 @@ Working rules:
 - Shell wrappers (sh -c, bash -c, node -e, eval, sudo, ...) are never allowed by policy; run commands directly.
 - If a tool call is denied by policy or declined by the user, do not retry the same action — find another way, or explain why the task cannot proceed.
 - Be direct and concise. When you change code, say what changed and where (file paths); when you answer a question, cite what you read.`;
+
+/**
+ * Docs-driven mandate (R7): appended to the chat system prompt and the
+ * task-runner goal prompt whenever docs enforcement is enabled; null when it
+ * is not — the mandate drops entirely, so a docs-off workspace keeps the plain
+ * persona/goal with no docs-first language. The phrases "docs-first" and
+ * "test-driven" are the pinned mandate markers (tests assert their presence /
+ * absence), so the wording below must keep them.
+ */
+export function docsMandate(docs: DocsConfig | undefined): string | null {
+  if (docs === undefined || !docs.enabled) return null;
+  const dir = docs.dir;
+  const kinds = docs.require.join(", ");
+  return [
+    `# Docs-driven development (enforced in this workspace)`,
+    `The docset lives under ${dir}/ (${kinds}). The docs-first and test-driven mandates are mandatory here:`,
+    `- Docs-first: before writing or changing code, write or update the docset — it must exist and be well-formed (every required heading present with content). Code writes are BLOCKED by policy while the docset is incomplete; writes under ${dir}/ are always allowed, so start there.`,
+    `- Test-driven: for each change, state the observable completion criterion first and prove it with a command you can re-run (the project's tests or typecheck) before claiming done.`,
+    `- Change spec: code changes are verified against a change spec — write one under .shepherd/specs/<id>.md for the work, and reference it at verification time (SHEPHERD_SPEC or a \`Spec: <id>\` line in the PR description; the task runner names this file from the goal and loads it automatically).`,
+  ].join("\n");
+}

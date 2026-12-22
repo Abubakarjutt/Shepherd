@@ -17,6 +17,7 @@ import {
   specLine,
 } from "../src/specs/parser";
 import { loadSpec } from "../src/specs/loader";
+import { specIdForGoal } from "../src/specs/slug";
 
 const tempDirs: string[] = [];
 afterAll(() => {
@@ -339,4 +340,32 @@ test("loader: spec missing at the base ref → error naming the ref", async () =
   expect(result.ok).toBe(false);
   if (result.ok) return;
   expect(result.error).toContain("not found in main");
+});
+
+// ── Docs-driven development (R8): deterministic goal-to-spec-id slug ──
+
+test("specIdForGoal: deterministic slug — lowercase, hyphenated, trimmed", () => {
+  expect(specIdForGoal("Add rate limiting to the API")).toBe("add-rate-limiting-to-the-api");
+  expect(specIdForGoal("Fix bug #42!!")).toBe("fix-bug-42");
+  expect(specIdForGoal("  hello   world  ")).toBe("hello-world");
+  expect(specIdForGoal("snake_case name")).toBe("snake-case-name");
+});
+
+test("specIdForGoal: capped at 64 chars with trailing-hyphen re-trim", () => {
+  // The cap can slice mid-word; a trailing hyphen left by the slice is re-trimmed.
+  expect(specIdForGoal("a".repeat(63) + " bc")).toBe("a".repeat(63));
+  const slug = specIdForGoal("word ".repeat(20).trim());
+  expect(slug.length).toBeLessThanOrEqual(64);
+  expect(slug.endsWith("-")).toBe(false);
+});
+
+test("specIdForGoal: degenerate goals fall back to 'task' — result always satisfies SPEC_ID", () => {
+  expect(specIdForGoal("hi")).toBe("task");
+  expect(specIdForGoal("")).toBe("task");
+  expect(specIdForGoal("???")).toBe("task");
+  expect(specIdForGoal("   ")).toBe("task");
+  // Whatever the goal, the output satisfies the spec parser's SPEC_ID rule.
+  for (const goal of ["Add X", "do one two", "hi", "???", "x".repeat(100), "Fix bug #42!!"]) {
+    expect(specIdForGoal(goal)).toMatch(/^[a-z0-9-]{3,64}$/);
+  }
 });
