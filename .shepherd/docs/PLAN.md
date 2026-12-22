@@ -25,6 +25,15 @@
    width-aware truncation, `todoPanelRows` / `todoPanelHeader` /
    `todoPanelLines`), memoized `getTodos()` read, caret height math, styled
    render between the activity area and the bottom rail.
+8. **C3 multimodal attachments** — src/chat/images.ts loader (path resolution
+   against cwd, 5 MiB cap, case-insensitive extension → media_type map, base64
+   encoding, `AttachmentError`, `validateImageBlocks`, `IMAGE_TOKEN_ESTIMATE`)
+   → `Session.send()` fourth-parameter seam (fail-closed validation before the
+   history push, images-ahead-of-text content) → `estimateTokens` fixed-
+   constant image accounting (payload-size independent, exact K × constant
+   delta) → TUI (`/attach`, `📎` indicator line + caret math, snapshot-consume
+   per send, `/clear` + `/resume` clearing). Persistence round-trips verbatim
+   with no changes; the OpenAI boundary rejects image blocks (existing pin).
 
 ## Test Plan
 
@@ -64,6 +73,27 @@
   truncation, the one-line row guarantee across pathological widths,
   emoji/wide-char visual-width truncation, whitespace flattening, structural
   panel height.
+- tests/images.test.ts — loader fixtures (relative/absolute paths, every
+  supported extension case-insensitively, missing/directory/oversized/empty/
+  no-extension rejections with honest errors), formatBytes bands, the
+  validator's malformed-shape table with `attachments[i]` index reporting, and
+  the never-throws contract.
+- tests/chat-images.test.ts — the send() seam: images ahead of the text in
+  queue order, the provider receives blocks intact, no/empty attachments keep
+  the plain-string content, malformed blocks fail closed (history untouched,
+  provider never called, first violation reported), and the JSONL
+  round-trip carries image blocks verbatim into the next turn.
+- tests/compaction.test.ts (C3 section) — payload-size independence, the exact
+  K × IMAGE_TOKEN_ESTIMATE delta, the JSON fast path preserved for image-free
+  messages, no threshold spike at max attachment size, and image survival
+  through the clearing pass, clip/remove, text-only, merge, verbatim tail, and
+  replacement building.
+- tests/tui-attach.test.ts — evaluateAttach outcomes (feedback + block on
+  success, honest error + null on every rejection), the one-line indicator
+  guarantee across pathological widths with ellipsis, and structural height
+  (0 empty / 1 otherwise).
+- The OpenAI image-rejection pin already exists in tests/openai-provider.test
+  .ts ("throws loudly on unsupported history block types") — no new test.
 
 ## Completion Criteria
 
@@ -75,3 +105,6 @@
   mid-turn-control loaded from the base ref (acceptance checks A1–A4).
 - The C2 PR passes the shepherd-gate check with verdict pass against spec
   todo-visibility loaded from the base ref (acceptance checks A1–A4).
+- The C3 PR passes the shepherd-gate check with verdict pass against spec
+  multimodal loaded from the base ref (acceptance checks A1–A5: full
+  `bun run test` + typecheck green, mock providers only, zero live API calls).

@@ -52,6 +52,7 @@ import type { TodoItem } from "./todo";
 import { CHAT_SYSTEM_PROMPT, docsMandate } from "./prompt";
 import { loadProjectContext } from "../context/agents";
 import { appendSessionEvent, sessionsDir } from "./persistence";
+import { validateImageBlocks } from "./images";
 import type { Skill } from "./skills";
 import { buildSkillCatalog, createUseSkillTool } from "./skills";
 import {
@@ -417,15 +418,35 @@ export class ChatSession {
    * persisted). The session also owns the C1 mid-turn control seams:
    * requestInterrupt() / queueSteering() feed the loop's `interrupted` and
    * `takeSteering` checks; hosts that never call them behave exactly as before.
+   * C3 multimodal: `attachments` carries pre-built Anthropic image blocks that
+   * ride AHEAD of the text in the user message (the order Anthropic documents);
+   * malformed blocks throw AttachmentError BEFORE history is touched — no push,
+   * no guards, no compaction. The TUI's /attach queue is the only producer:
+   * task runner, print mode, and subagents stay on the three-argument form,
+   * byte-identical behavior.
    */
-  async send(text: string, onDelta?: (text: string) => void, onThinking?: (text: string) => void): Promise<AgentTurnResult> {
+  async send(
+    text: string,
+    onDelta?: (text: string) => void,
+    onThinking?: (text: string) => void,
+    attachments?: readonly Anthropic.Beta.BetaImageBlockParam[],
+  ): Promise<AgentTurnResult> {
     // New turn: the task tool's per-turn fan-out counter resets (back-pressure
     // is measured per turn, not per session), and any interrupt request from
     // the previous turn is cleared — Esc applies to exactly one turn.
     this.fanOutReset?.();
     this.interruptRequested = false;
+    // C3 fail-closed validation BEFORE any mutation: a malformed attachment
+    // throws AttachmentError here — history, guards, and compaction untouched.
+    if (attachments !== undefined) validateImageBlocks(attachments);
     const startIdx = this.messages.length;
-    this.messages.push({ role: "user", content: text });
+    this.messages.push({
+      role: "user",
+      // Images ride ahead of the text; with no attachments the content stays
+      // the plain string — every existing call site and test is unchanged.
+      content:
+        attachments !== undefined && attachments.length > 0 ? [...attachments, { type: "text", text }] : text,
+    });
 
     // Compaction pipeline BEFORE the provider call: clear stale tool outputs,
     // summarize past the threshold with a verbatim tail, truncate as backstop.

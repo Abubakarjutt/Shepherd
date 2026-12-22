@@ -15,9 +15,11 @@ import {
   clearStaleToolResults,
   clipToolOutputs,
   CLEAR_PLACEHOLDER,
+  CLEAR_START_FRACTION,
   contentText,
   estimateTokens,
   groupStarts,
+  isImageBlock,
   isThinkingBlock,
   mergeTranscript,
   REMOVED_PLACEHOLDER,
@@ -27,6 +29,7 @@ import {
   SUMMARY_PROMPT,
   textOnlyTranscript,
 } from "../src/chat/compaction";
+import { IMAGE_TOKEN_ESTIMATE } from "../src/chat/images";
 
 type Message = Anthropic.Beta.BetaMessageParam;
 
@@ -354,4 +357,121 @@ test("buildTruncationNote: counts dropped messages; the pointer clause appears o
   expect(withPointer).toContain("— the full transcript remains in /w/.shepherd/sessions/s.jsonl");
   expect(withPointer).toContain("5 messages removed");
   expect(buildTruncationNote(0, undefined)).toContain("0 messages removed");
+});
+
+// ── C3 multimodal: image accounting + survival ─────────────────────────
+
+/** A user message carrying one base64 image block plus text — the send() shape. */
+const uImageText = (data: string, text: string): Message => ({
+  role: "user",
+  content: [
+    { type: "image", source: { type: "base64", media_type: "image/png", data } },
+    { type: "text", text },
+  ],
+});
+
+test("isImageBlock: only type === \"image\" objects qualify", () => {
+  expect(isImageBlock({ type: "image", source: {} })).toBe(true);
+  expect(isImageBlock({ type: "text", text: "x" })).toBe(false);
+  expect(isImageBlock(null)).toBe(false);
+  expect(isImageBlock("image")).toBe(false);
+});
+
+test("estimateTokens: image blocks charge the fixed constant — payload size is irrelevant", () => {
+  const small = uImageText("AAAA", "what is this?");
+  const big = uImageText("A".repeat(200_000), "what is this?");
+  expect(estimateTokens([small])).toBe(estimateTokens([big]));
+});
+
+test("estimateTokens: each image adds exactly IMAGE_TOKEN_ESTIMATE tokens", () => {
+  const text: Anthropic.Beta.BetaTextBlockParam = { type: "text", text: "compare these" };
+  const img = (data: string): Anthropic.Beta.BetaImageBlockParam => ({
+    type: "image",
+    source: { type: "base64", media_type: "image/png", data },
+  });
+  const one: Message = { role: "user", content: [img("AAAA"), text] };
+  const two: Message = { role: "user", content: [img("AAAA"), img("BBBB"), text] };
+  const three: Message = { role: "user", content: [img("AAAA"), img("BBBB"), img("CCCC"), text] };
+  // 1600 × 4 chars per image is divisible by 4 → the ceil lands on an exact delta.
+  expect(estimateTokens([two]) - estimateTokens([one])).toBe(IMAGE_TOKEN_ESTIMATE);
+  expect(estimateTokens([three]) - estimateTokens([two])).toBe(IMAGE_TOKEN_ESTIMATE);
+});
+
+test("estimateTokens: array-content messages without images keep the exact JSON fast path", () => {
+  const msg: Message = { role: "user", content: [{ type: "text", text: "hello" }] };
+  expect(estimateTokens([msg])).toBe(Math.ceil(JSON.stringify(msg).length / 4));
+});
+
+test("estimateTokens: a max-size attachment never spikes toward compaction thresholds", () => {
+  // A 5 MiB raw file → ~6.99M base64 chars. Char accounting would estimate
+  // ~1.75M tokens — past every threshold. The fixed constant keeps the meter
+  // honest: one image + small text, nowhere near the clearing start.
+  const big = uImageText("A".repeat(6_990_508), "look");
+  const est = estimateTokens([big]);
+  expect(est).toBeLessThan(2 * IMAGE_TOKEN_ESTIMATE);
+  expect(est).toBeLessThan(CLEAR_START_FRACTION * 200_000);
+});
+
+test("clearStaleToolResults: image blocks survive a clearing pass untouched", () => {
+  const imgMsg = uImageText("AAAA", "look");
+  const messages: Message[] = [
+    uText("start"),
+    aToolUse("tu_1"), uToolResult("tu_1", "A".repeat(300)),
+    aToolUse("tu_2"), uToolResult("tu_2", "B".repeat(300)),
+    aToolUse("tu_3"), uToolResult("tu_3", "C".repeat(300)),
+    aToolUse("tu_4"), uToolResult("tu_4", "D".repeat(300)),
+    imgMsg,
+  ];
+  const cleared = clearStaleToolResults(messages);
+  expect(cleared).toBe(1); // four results, newest three kept → only tu_1 cleared
+  expect(String(resultsOf(messages[2])[0]?.content)).toBe(CLEAR_PLACEHOLDER);
+  expect(messages[9]).toEqual(imgMsg); // the image message is byte-identical
+});
+
+test("clipToolOutputs / removeToolOutputs: image blocks pass through untouched", () => {
+  const imgMsg = uImageText("AAAA", "look");
+  const messages: Message[] = [imgMsg, uToolResult("tu_1", "x".repeat(5000))];
+  const clipped = clipToolOutputs(messages);
+  expect(clipped[0]).toEqual(imgMsg);
+  const removed = removeToolOutputs(clipped);
+  expect(removed[0]).toEqual(imgMsg);
+});
+
+test("selectTail: an image message in the verbatim tail survives untouched", () => {
+  const imgMsg = uImageText("AAAA", "look");
+  // Oversized front forces a mid-history cut; the image rides in the tail.
+  const messages: Message[] = [uText("x".repeat(20_000)), aText("y".repeat(20_000)), imgMsg, aText("recent")];
+  const sel = selectTail(messages);
+  expect(sel.cutIndex).toBe(2);
+  expect(sel.tail).toEqual([imgMsg, aText("recent")]);
+});
+
+test("textOnlyTranscript: images leave the text-only level; their text survives", () => {
+  const out = textOnlyTranscript([uImageText("AAAA", "look"), uText("plain")]);
+  expect(out).toEqual([
+    { role: "user", content: "look" },
+    { role: "user", content: "plain" },
+  ]);
+  // An image-only message (no text block) leaves the dialogue entirely.
+  const imgOnly: Message = {
+    role: "user",
+    content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: "AAAA" } }],
+  };
+  expect(textOnlyTranscript([imgOnly])).toEqual([]);
+});
+
+test("mergeTranscript: image+text messages contribute their text — summaries are text-only by design", () => {
+  const merged = mergeTranscript([uImageText("AAAA", "look"), uText("follow-up")]);
+  expect(merged.length).toBe(1);
+  expect(merged[0]?.content).toBe("look\n\nfollow-up");
+});
+
+test("buildReplacement: an image+text tail merges into the head message with blocks intact", () => {
+  const out = buildReplacement("HEAD", [uImageText("AAAA", "look")]);
+  expect(out.length).toBe(1);
+  const blocks = (out[0]?.content as unknown[]) ?? [];
+  expect(blocks.length).toBe(3);
+  expect(blocks[0]).toEqual({ type: "text", text: "HEAD" });
+  expect(blocks[1]).toEqual({ type: "image", source: { type: "base64", media_type: "image/png", data: "AAAA" } });
+  expect(blocks[2]).toEqual({ type: "text", text: "look" });
 });

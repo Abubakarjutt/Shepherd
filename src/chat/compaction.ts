@@ -28,15 +28,41 @@
  */
 
 import type Anthropic from "@anthropic-ai/sdk";
+import { IMAGE_TOKEN_ESTIMATE } from "./images";
 
 type Message = Anthropic.Beta.BetaMessageParam;
 type ContentBlock = Anthropic.Beta.BetaContentBlockParam;
 
-/** Rough token estimate: ~4 characters per token over the JSON-serialized history. */
+/** Anthropic image content block — the C3 token-accounting seam (spec R4). */
+export function isImageBlock(block: unknown): boolean {
+  return typeof block === "object" && block !== null && (block as { type?: unknown }).type === "image";
+}
+
+/**
+ * Rough token estimate: ~4 characters per token over the JSON-serialized
+ * history. C3 multimodal (spec R4): image blocks are EXCLUDED from character
+ * accounting and charged the fixed IMAGE_TOKEN_ESTIMATE instead — base64
+ * payload length says nothing about visual-token cost (Anthropic charges by
+ * resolution tier), and charging it would spike the context meter and
+ * spuriously trip compaction thresholds. Messages WITHOUT image blocks keep
+ * the exact JSON.stringify fast path (existing tests pin that value); each
+ * image adds exactly IMAGE_TOKEN_ESTIMATE × 4 chars — divisible by 4 — so the
+ * ceil lands on an exact K × constant delta regardless of payload size.
+ */
 export function estimateTokens(messages: Message[]): number {
   let chars = 0;
-  for (const m of messages) chars += JSON.stringify(m).length;
-  return Math.ceil(chars / 4);
+  let images = 0;
+  for (const m of messages) {
+    const content = m.content;
+    if (typeof content === "string" || !Array.isArray(content) || !content.some(isImageBlock)) {
+      chars += JSON.stringify(m).length;
+      continue;
+    }
+    images += content.filter(isImageBlock).length;
+    const rest = content.filter((b) => !isImageBlock(b));
+    chars += JSON.stringify({ role: m.role, content: rest }).length;
+  }
+  return Math.ceil((chars + images * IMAGE_TOKEN_ESTIMATE * 4) / 4);
 }
 
 /** thinking / redacted_thinking blocks — stripped from summarizer transcripts. */

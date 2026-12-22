@@ -43,6 +43,15 @@
  * each, so the panel's height is structurally computable and the caret math
  * tracks the input line.
  *
+ * C3 multimodal (Claude Code parity): /attach <path> validates an image file
+ * (png, jpg, jpeg, gif, webp — 5 MiB raw cap) and queues it; a pending-
+ * indicator line between the todo panel and the separator shows the queued
+ * count, and the next user message carries the images as Anthropic image
+ * content blocks ahead of its text. The queue is snapshot-consumed on submit
+ * (skill invocations ride too; auto-continue turns carry none), and /clear and
+ * /resume empty it. Token estimation charges a fixed per-image constant, so
+ * base64 payload size never spikes the context meter or compaction thresholds.
+ *
  * The ChatSession is built BEFORE render by a factory the TUI can call again
  * for /resume; both the approval and event seams delegate into a mutable
  * bridge that ChatApp installs on mount and nulls on unmount. Before mount
@@ -68,6 +77,7 @@ import type { SessionSummary } from "./persistence";
 import { appendPermissionRule, loadPermissionRules, permissionsFilePath, ruleForApproval } from "../permissions/store";
 import { cyclePermissionMode } from "../permissions/policy";
 import { CLEAR_START_FRACTION, SUMMARIZE_THRESHOLD_FRACTION } from "./compaction";
+import { loadImageAttachment, formatBytes } from "./images";
 
 /** Mutable bridge: the TUI installs approval/event/question handlers on mount; ChatSession delegates to them. */
 export interface ChatBridge {
@@ -136,6 +146,7 @@ const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", 
 /** Built-in slash commands for the typing hints (discovered skills are appended live). */
 const BUILTIN_HINTS: ReadonlyArray<[string, string]> = [
   ["/help", "show commands"],
+  ["/attach", "queue an image for the next message"],
   ["/model", "list or switch providers"],
   ["/resume", "list saved sessions"],
   ["/skills", "list available skills"],
@@ -150,6 +161,7 @@ const BUILTIN_HINTS: ReadonlyArray<[string, string]> = [
 const HELP_TEXT =
   "slash commands:\n" +
   "  /help            show this help\n" +
+  "  /attach <path>   queue an image (png/jpg/jpeg/gif/webp, ≤5 MiB) for the next message\n" +
   "  /model           list configured providers\n" +
   "  /model <name>    switch provider mid-conversation\n" +
   "  /resume          list saved sessions\n" +
@@ -340,6 +352,47 @@ export function todoPanelLines(todos: readonly TodoItem[]): number {
 }
 
 /**
+ * C3: the /attach outcome — pure (exported for tests): validates the path
+ * through the image loader and returns either the queued block plus feedback
+ * ("attached <name> (<size>) — rides with your next message") or null plus an
+ * honest error. The TUI queues on success and renders the error item on
+ * failure — a rejected attachment is never queued.
+ */
+export function evaluateAttach(
+  arg: string,
+  cwd: string,
+): { feedback: string; block: Anthropic.Beta.BetaImageBlockParam | null } {
+  const result = loadImageAttachment(arg, cwd);
+  if (!result.ok) return { feedback: result.error, block: null };
+  return {
+    feedback: `attached ${result.name} (${formatBytes(result.bytes)}) — rides with your next message`,
+    block: result.block,
+  };
+}
+
+/**
+ * C3: the pending-attachment indicator — one line, pluralized, width-truncated
+ * (same truncateWidth model as the todo panel rows) so it never exceeds one
+ * terminal line at any width. Pure (exported for tests).
+ */
+export function attachmentIndicator(count: number, cols: number): string {
+  const label =
+    count === 1
+      ? "📎 1 image attached — rides with your next message"
+      : `📎 ${count} images attached — ride with your next message`;
+  return truncateWidth(label, Math.max(1, cols - 2));
+}
+
+/**
+ * C3: terminal rows the indicator occupies — 0 when nothing is queued,
+ * otherwise exactly 1 (one line by construction). Pure (exported for tests):
+ * the caret math counts these rows the same way it counts todo-panel rows.
+ */
+export function attachmentIndicatorLines(count: number): number {
+  return count > 0 ? 1 : 0;
+}
+
+/**
  * Where the hardware caret sits while typing: just past the last character of
  * the input line. The input is the LAST element of the dynamic frame, so rows
  * are counted from the frame top — separator, context rail, slash hints (the
@@ -428,6 +481,10 @@ export function ChatApp({
   // "interrupt requested" marker shown while the turn hasn't reached a boundary yet.
   const [thinkingText, setThinkingText] = useState("");
   const [interruptPending, setInterruptPending] = useState(false);
+  // C3: queued image attachments — /attach validates and enqueues Anthropic
+  // image blocks; the next user message carries them ahead of its text. The
+  // queue is snapshot-consumed on submit, so auto-continue turns carry none.
+  const [attachments, setAttachments] = useState<Anthropic.Beta.BetaImageBlockParam[]>([]);
   const [pending, setPending] = useState<ApprovalRequest | null>(null);
   const [pendingQuestion, setPendingQuestion] = useState<QuestionRequest | null>(null);
   const [spin, setSpin] = useState(0);
@@ -563,7 +620,12 @@ export function ChatApp({
    * queued, so it must not echo twice.
    */
   const runTurn = useCallback(
-    async (displayText: string, sendText: string, echo = true) => {
+    async (
+      displayText: string,
+      sendText: string,
+      echo = true,
+      attachmentsToSend?: readonly Anthropic.Beta.BetaImageBlockParam[],
+    ) => {
       setBusy(true);
       setStatus("thinking…");
       setStreamText("");
@@ -577,6 +639,8 @@ export function ChatApp({
           (t) => setStreamText((prev) => prev + t),
           // C1: live thinking display — deltas accumulate for the dim, capped busy-area render.
           (t) => setThinkingText((prev) => prev + t),
+          // C3: queued image attachments ride ahead of the send text (undefined → plain string).
+          attachmentsToSend,
         );
         const additions: ViewItem[] = [];
         // Tool attempts made during the turn (call + result pairs), separated by blank lines.
@@ -650,6 +714,7 @@ export function ChatApp({
     if (text === "/clear") {
       session.reset();
       turnEvents.current = [];
+      setAttachments([]); // C3: a new conversation carries no queued images
       setItems([nextItem("system", "conversation cleared")]);
       return;
     }
@@ -721,6 +786,7 @@ export function ChatApp({
       }
       const next = makeSession({ sessionId: loaded.sessionId, messages: loaded.messages });
       setSession(next);
+      setAttachments([]); // C3: the resumed history decides — the pending queue drops
       setItems((prev) => [
         ...prev,
         nextItem("system", `resumed session ${loaded.sessionId} (${loaded.messages.length} messages)`),
@@ -876,20 +942,51 @@ export function ChatApp({
       return;
     }
 
+    // /attach — queue an image for the next message (C3 multimodal). The
+    // queue is snapshot-consumed on submit below; a rejected attachment is
+    // never queued (honest error item instead). Mid-turn /attach text is
+    // steering like every other command — the busy guard above blocks it.
+    if (text === "/attach" || text.startsWith("/attach ")) {
+      const arg = text.slice("/attach".length).trim();
+      if (arg === "") {
+        setItems((prev) => [
+          ...prev,
+          nextItem("system", "usage: /attach <path> — queue an image (png, jpg, jpeg, gif, webp) for your next message"),
+        ]);
+        return;
+      }
+      const { feedback, block } = evaluateAttach(arg, cwd);
+      if (block === null) {
+        setItems((prev) => [...prev, nextItem("error", feedback)]);
+        return;
+      }
+      setAttachments((prev) => [...prev, block]);
+      setItems((prev) => [...prev, nextItem("system", feedback)]);
+      return;
+    }
+
     if (text.startsWith("/")) {
       // Skill invocation: /<name> [args]
       const m = /^\/([a-z0-9-]+)(?:\s([\s\S]*))?$/.exec(text);
       const skill = m !== null ? skills.find((s) => s.name === m[1]) : undefined;
       if (m !== null && skill !== undefined) {
-        void runTurn(text, buildSkillMessage(skill, m[2] ?? ""));
+        // C3: snapshot-consume the queue — the skill turn rides with the
+        // queued images exactly once; clearing before the async turn drops
+        // the indicator immediately and the auto-continue effect carries none.
+        const queued = attachments;
+        setAttachments([]);
+        void runTurn(text, buildSkillMessage(skill, m[2] ?? ""), true, queued);
         return;
       }
       setItems((prev) => [...prev, nextItem("system", `unknown command "${text}" — /help for commands`)]);
       return;
     }
 
-    void runTurn(text, text);
-  }, [value, busy, pending, session, currentKey, catalog, skills, cwd, permissions, makeSession, runTurn, exit, onProviderSwitch]);
+    // C3: snapshot-consume the queue (same pattern as the skill invocation).
+    const queued = attachments;
+    setAttachments([]);
+    void runTurn(text, text, true, queued);
+  }, [value, busy, pending, session, currentKey, catalog, skills, cwd, permissions, makeSession, runTurn, exit, onProviderSwitch, attachments]);
 
   // Slash hints while typing a single-token command: built-ins + skills, prefix-matched.
   // Never during a question — the input answers the question, not commands.
@@ -1107,12 +1204,14 @@ export function ChatApp({
   // restores the shell cursor automatically on unmount). C1: while a turn runs
   // the input STAYS visible (the user can interrupt or steer), so the caret
   // must account for the busy block's rows — thinking display, stream, status
-  // line, control indicator — plus the C2 checklist panel's rows and the
-  // separator and rail below them. A pending question keeps its existing
-  // behavior (input visible, caret math unchanged).
+  // line, control indicator — plus the C2 checklist panel's rows, the C3
+  // pending-attachment indicator's rows, and the separator and rail below
+  // them. A pending question keeps its existing behavior (input visible,
+  // caret math unchanged).
   if (pending === null) {
     let above = 2; // separator + context rail
     above += todoPanelLines(todos); // C2: checklist panel rows — visible idle or busy
+    above += attachmentIndicatorLines(attachments.length); // C3: indicator rows — idle or busy
     if (busy && pendingQuestion === null) {
       above += busyBlockLines(
         [thinkingText !== "" ? tailLines(thinkingText, THINKING_MAX_LINES) : "", streamText, statusLine, controlIndicator],
@@ -1239,6 +1338,12 @@ export function ChatApp({
               {row.content !== "" && <Text dimColor={row.status === "completed"}> {row.content}</Text>}
             </Text>
           ))}
+        </Box>
+      )}
+      {/* C3: pending image attachments — one truncated line between the todo panel and the separator. */}
+      {attachments.length > 0 && (
+        <Box paddingX={1}>
+          <Text dimColor>{attachmentIndicator(attachments.length, cols)}</Text>
         </Box>
       )}
       <Box paddingX={1}>
