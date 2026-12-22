@@ -370,7 +370,26 @@ stdout JSON (`hookSpecificOutput`) that can allow/deny/ask the call, patch the t
 across hooks is `deny > ask > allow` — a rewrite never survives a deny. `hooks.postToolUse`
 is advisory: it runs after execution, exit-2 stderr is fed back to the model as a
 self-correction channel, and the outcome cannot change. Same `{command, timeoutMs}` entries
-and exit-code protocol as the gate hooks.
+and exit-code protocol as the gate hooks, plus an optional `matcher` field: a tool name or
+`|`-separated alternation, matched exactly (no regex — `read_file|edit_file` matches those
+two names, not a pattern). Undefined, empty, or `*` matches every tool. Non-matching
+entries are skipped entirely — not executed, not recorded — and an array with zero matches
+is a no-op. A `matcher` on a run-level (`preGate`/`postGate`) or `stop` entry is a config
+error.
+
+**Stop hooks (chat).** `hooks.stop` fires when the agent's turn settles as completed —
+`end_turn`/`stop_sequence`, or a text-only `max_tokens` truncation of the final response.
+Each entry receives `{hook_event_name: "Stop", session_id?, stop_hook_active, cwd}` as JSON
+on stdin and decides by exit code: **0 allow · 2 block (stderr is the reason) · 49 block
+(the halt extension — default reason "hook signalled halt (exit 49)") · anything else
+(including timeout or spawn failure) a non-blocking error, recorded but never blocking**.
+Exit-0 stdout may carry a top-level `{"decision": "block", "reason": …}` (Claude Code's Stop
+shape — not nested under `hookSpecificOutput`); malformed JSON allows. Stop hooks never run
+on refused turns, guard-stops, provider errors, exhausted retries, or mid-turn interrupts.
+When a Stop hook blocks completion, the reason is appended to history as feedback and the
+loop continues in the same turn — continuations pass `stop_hook_active: true`, capped at 3
+per turn (past the cap the turn completes anyway with an honest reason recorded).
+`hooks.stop` entries take `{command, timeoutMs}` only.
 
 **Advanced testing.** `gates.advanced` runs any fuzz/property/mutation command as an evidence
 stage (`advanced-tests`), same fail-closed semantics as the other command gates.

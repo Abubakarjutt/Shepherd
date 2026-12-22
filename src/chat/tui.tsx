@@ -124,6 +124,8 @@ export interface ChatLaunchOptions {
   mcpNotes?: string[];
   /** Per-tool hooks (PreToolUse/PostToolUse) from config — every session runs them. */
   toolHooks?: { pre?: HookEntry[]; post?: HookEntry[] };
+  /** C5 Stop hooks (hooks.stop) from config — every session the TUI builds fires them. */
+  stopHooks?: HookEntry[];
   /** Docs-driven development config (docs section): the system-prompt mandate
    *  and the write-blocking tool policy — every session the TUI builds carries
    *  them, so resumed sessions are governed identically. */
@@ -1440,6 +1442,7 @@ export function launchChat(options: ChatLaunchOptions): Instance {
       ...(options.fanOutCap !== undefined ? { fanOutCap: options.fanOutCap } : {}),
       ...(options.extraTools !== undefined ? { extraTools: options.extraTools } : {}),
       ...(options.toolHooks !== undefined ? { toolHooks: options.toolHooks } : {}),
+      ...(options.stopHooks !== undefined ? { stopHooks: options.stopHooks } : {}),
       ...(options.docs !== undefined ? { docs: options.docs } : {}),
       ...(options.jobs !== undefined ? { jobs: options.jobs } : {}),
     });

@@ -1233,6 +1233,12 @@ function chatToolHooks(config: ShepherdConfig): { pre?: HookEntry[]; post?: Hook
   return { ...(pre.length > 0 ? { pre } : {}), ...(post.length > 0 ? { post } : {}) };
 }
 
+/** C5 Stop hooks (hooks.stop) — undefined when unset or empty (the turn loop skips the stop pass). */
+function chatStopHooks(config: ShepherdConfig): HookEntry[] | undefined {
+  const stop = config.hooks?.stop ?? [];
+  return stop.length > 0 ? stop : undefined;
+}
+
 /** M6 /model catalog: every configured provider, resolution failures carried as notes. */
 function buildProviderCatalog(config: ShepherdConfig): { name: string; provider?: Provider; note?: string }[] {
   const catalog: { name: string; provider?: Provider; note?: string }[] = [];
@@ -1421,6 +1427,7 @@ async function cmdChat(opts: CliOptions): Promise<void> {
   const jobs = new BackgroundJobRegistry({ cwd, sandbox: CHAT_SANDBOX });
   const { launchChat } = await import("./chat/tui");
   const toolHooks = chatToolHooks(config);
+  const stopHooks = chatStopHooks(config);
   const instance = launchChat({
     provider: resolved.provider,
     providerName: resolved.name,
@@ -1435,6 +1442,8 @@ async function cmdChat(opts: CliOptions): Promise<void> {
     mcpNotes: mcp.notes,
     ...(config.fanOut?.perTurn !== undefined ? { fanOutCap: config.fanOut.perTurn } : {}),
     ...(toolHooks !== undefined ? { toolHooks } : {}),
+    // C5 Stop hooks: every session the TUI builds fires them at completion.
+    ...(stopHooks !== undefined ? { stopHooks } : {}),
     // Docs-driven enforcement (R3/R7): the mandate + write policy reach every
     // session the TUI builds (fresh and resumed alike).
     ...(config.docs !== undefined ? { docs: config.docs } : {}),
@@ -1461,6 +1470,7 @@ async function cmdChatPrint(opts: CliOptions): Promise<void> {
   const resumeFrom = await loadResume(opts, cwd, mcp.clients);
   const { ChatSession } = await import("./chat/session");
   const toolHooks = chatToolHooks(config);
+  const stopHooks = chatStopHooks(config);
   const session = new ChatSession({
     provider: resolved.provider,
     cwd,
@@ -1471,6 +1481,8 @@ async function cmdChatPrint(opts: CliOptions): Promise<void> {
     extraTools: mcp.extraTools,
     ...(config.fanOut?.perTurn !== undefined ? { fanOutCap: config.fanOut.perTurn } : {}),
     ...(toolHooks !== undefined ? { toolHooks } : {}),
+    // C5 Stop hooks — same config section the TUI path carries.
+    ...(stopHooks !== undefined ? { stopHooks } : {}),
     // Docs-driven enforcement (R3/R7) — same config section the TUI path carries.
     ...(config.docs !== undefined ? { docs: config.docs } : {}),
   });
@@ -1509,6 +1521,7 @@ async function cmdTask(opts: CliOptions): Promise<void> {
   const persisted = loadPersistedRules(cwd);
   const mcp = await startMcpServers(config);
   const toolHooks = chatToolHooks(config);
+  const stopHooks = chatStopHooks(config);
   const skills = loadSkills(cwd);
   const headSha = await detectHeadSha(cwd);
   const base = await detectBaseRef(cwd);
@@ -1544,6 +1557,8 @@ async function cmdTask(opts: CliOptions): Promise<void> {
     extraTools: mcp.extraTools,
     ...(config.fanOut?.perTurn !== undefined ? { fanOutCap: config.fanOut.perTurn } : {}),
     ...(toolHooks !== undefined ? { toolHooks } : {}),
+    // C5 Stop hooks: the task session fires them at each completed continuation turn.
+    ...(stopHooks !== undefined ? { stopHooks } : {}),
     ...(skills.length > 0 ? { skills } : {}),
     ...(verifying
       ? {

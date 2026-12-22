@@ -18,6 +18,11 @@
  *
  * Aggregation across multiple pre-tool-use hooks: deny > ask > allow;
  * updatedInput patches shallow-merge in hook order (later hooks override).
+ *
+ * C5 matcher: a per-tool entry may carry `matcher` — undefined/empty or `*`
+ * matches every tool; otherwise `|`-separated alternatives are exact-matched
+ * against the tool name (no regex). Non-matching entries are skipped
+ * entirely: not executed, not recorded, no SessionEvent.
  */
 
 import { runCommand } from "../gates/runner";
@@ -85,7 +90,8 @@ const MAX_HOOK_CONTEXT_CHARS = 8192;
 /** Tool output handed to post hooks stays bounded too — hooks are advisory, not a firehose. */
 const MAX_TOOL_RESPONSE_CHARS = 8192;
 
-function boundedContext(text: string): string {
+/** Shared with stop.ts (C5) — same bound, same truncation note. */
+export function boundedContext(text: string): string {
   return text.length > MAX_HOOK_CONTEXT_CHARS
     ? `${text.slice(0, MAX_HOOK_CONTEXT_CHARS)}\n[hook output truncated at ${MAX_HOOK_CONTEXT_CHARS} chars]`
     : text;
@@ -97,8 +103,8 @@ function boundedToolPayload(text: string): string {
     : text;
 }
 
-/** Parse a hook's stdout as a JSON object (null when absent / not an object). */
-function parseHookJson(stdout: string): Record<string, unknown> | null {
+/** Parse a hook's stdout as a JSON object (null when absent / not an object). Shared with stop.ts (C5). */
+export function parseHookJson(stdout: string): Record<string, unknown> | null {
   const trimmed = stdout.trim();
   if (trimmed === "") return null;
   try {
@@ -121,6 +127,17 @@ function hookSpecificOutput(
   const rec = raw as Record<string, unknown>;
   if (rec["hookEventName"] !== eventName) return null;
   return rec;
+}
+
+/**
+ * C5 matcher semantics (Claude Code-compatible subset): undefined/empty or
+ * `*` matches every tool; otherwise the pattern is split on `|` and each
+ * alternative is exact-matched against the tool name. No regex, no glob
+ * beyond `*` — a ReDoS-free scoping field for hook config.
+ */
+export function matcherMatches(matcher: string | undefined, toolName: string): boolean {
+  if (matcher === undefined || matcher === "" || matcher === "*") return true;
+  return matcher.split("|").some((alt) => alt === toolName);
 }
 
 interface PreHookEffect {
@@ -178,7 +195,9 @@ function classifyPreHook(run: RunResult): PreHookEffect {
  */
 export async function runPreToolHooks(context: PreToolHookContext, config: ToolHookConfig): Promise<PreToolUseRun> {
   const log = config.log ?? (() => {});
-  const entries = config.pre ?? [];
+  // C5 matcher: non-matching entries are skipped entirely — not executed,
+  // not recorded, no SessionEvent. Zero matches → the pass is a no-op.
+  const entries = (config.pre ?? []).filter((e) => matcherMatches(e.matcher, context.toolName));
   const stdinData = JSON.stringify({
     hook_event_name: "PreToolUse",
     tool_name: context.toolName,
@@ -254,7 +273,8 @@ export async function runPreToolHooks(context: PreToolHookContext, config: ToolH
  */
 export async function runPostToolHooks(context: PostToolHookContext, config: ToolHookConfig): Promise<PostToolUseRun> {
   const log = config.log ?? (() => {});
-  const entries = config.post ?? [];
+  // C5 matcher: same scoping as pre-tool-use — a non-matching post hook never runs.
+  const entries = (config.post ?? []).filter((e) => matcherMatches(e.matcher, context.toolName));
   const responseText =
     context.toolResponse !== undefined ? boundedToolPayload(context.toolResponse) : undefined;
   const errorText = context.toolError !== undefined ? boundedToolPayload(context.toolError) : undefined;

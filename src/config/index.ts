@@ -72,8 +72,11 @@ const READY_HTTP_KEYS = new Set(["type", "url", "expectStatus", "timeoutMs"]);
 const READY_LOG_KEYS = new Set(["type", "pattern", "timeoutMs"]);
 const PROBE_HTTP_KEYS = new Set(["name", "type", "url", "expectStatus", "expectBodyContains"]);
 const PROBE_COMMAND_KEYS = new Set(["name", "type", "command", "expectExitCode", "expectOutputContains"]);
-const HOOKS_KEYS = new Set(["preGate", "postGate", "preToolUse", "postToolUse"]);
+const HOOKS_KEYS = new Set(["preGate", "postGate", "preToolUse", "postToolUse", "stop"]);
+/** Run-level (preGate/postGate) and stop entries: command/timeoutMs only. */
 const HOOK_ENTRY_KEYS = new Set(["command", "timeoutMs"]);
+/** Per-tool entries additionally accept `matcher` (C5 — Claude Code-compatible scoping). */
+const TOOL_HOOK_ENTRY_KEYS = new Set(["command", "timeoutMs", "matcher"]);
 const SANDBOX_KEYS = new Set(["mode", "image", "network", "timeoutMs"]);
 const FIXLOOP_KEYS = new Set(["enabled", "maxIterations", "loopWindow", "loopMaxRepeats", "tokenBudget", "wallClockTimeoutMs", "mutationProbe"]);
 const TASK_KEYS = new Set(["maxTurns", "tokenBudget", "wallClockTimeoutMs", "stallLimit", "verify"]);
@@ -540,7 +543,8 @@ export function validateConfig(raw: Record<string, unknown>, path = "<config>"):
     }
   }
 
-  // hooks (M4 run-level + tool-level PreToolUse/PostToolUse — Claude Code-compatible exit-code protocol)
+  // hooks (M4 run-level + tool-level PreToolUse/PostToolUse + C5 stop — Claude
+  // Code-compatible exit-code protocol)
   if (raw.hooks !== undefined) {
     const rec = asMapping(raw.hooks, `${path}:hooks`);
     assertKeys(rec, HOOKS_KEYS, `${path}:hooks`);
@@ -549,20 +553,29 @@ export function validateConfig(raw: Record<string, unknown>, path = "<config>"):
       postGate?: HookEntry[];
       preToolUse?: HookEntry[];
       postToolUse?: HookEntry[];
+      stop?: HookEntry[];
     } = {};
-    for (const key of ["preGate", "postGate", "preToolUse", "postToolUse"] as const) {
+    for (const key of ["preGate", "postGate", "preToolUse", "postToolUse", "stop"] as const) {
       const v = rec[key];
       if (v === undefined) continue;
       if (!Array.isArray(v)) {
         throw new ConfigError(`${path}:hooks.${key}: expected an array`);
       }
+      // C5: `matcher` scopes per-tool hooks only — on run-level or stop
+      // entries it is a fail-closed ConfigError (those events have no tool
+      // context, so a scoping field would be silently meaningless).
+      const toolScoped = key === "preToolUse" || key === "postToolUse";
       hooks[key] = v.map((entry, i) => {
         const p = `${path}:hooks.${key}[${i}]`;
         const e = asMapping(entry, p);
-        assertKeys(e, HOOK_ENTRY_KEYS, p);
+        assertKeys(e, toolScoped ? TOOL_HOOK_ENTRY_KEYS : HOOK_ENTRY_KEYS, p);
         const command = reqString(e, "command", p);
         const timeoutMs = optNumber(e, "timeoutMs", p);
-        return timeoutMs === undefined ? { command } : { command, timeoutMs };
+        const matcher = toolScoped ? optString(e, "matcher", p) : undefined;
+        const out: HookEntry = { command };
+        if (timeoutMs !== undefined) out.timeoutMs = timeoutMs;
+        if (matcher !== undefined) out.matcher = matcher;
+        return out;
       });
     }
     config.hooks = hooks;

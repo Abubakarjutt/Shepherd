@@ -47,6 +47,17 @@
    chat process, `await jobs.dispose()` before MCP teardown). Jobs are process
    state: interrupts leave them running; one shared registry is visible across
    sessions.
+10. **C5 hooks matcher + Stop event** — config validation (matcher accepted
+    only on preToolUse/postToolUse entries, `hooks.stop` array with
+    `{command, timeoutMs}` entries, fail-closed ConfigError on matcher
+    elsewhere or non-string) → src/hooks/tools.ts (`matcherMatches` exact
+    alternation, entry filtering in runPreToolHooks/runPostToolHooks) →
+    src/hooks/stop.ts (`runStopHooks` stdin protocol, exit-code classification,
+    first-reason-wins block aggregation) → src/loop/step.ts (`settleCompleted`
+    at both completed points, `MAX_STOP_CONTINUATIONS` cap, feedback-append
+    continuation, generalized `emitHookEvents`) → session/tui/taskRunner/index
+    wiring (`stopHooks` option plumbed to every chat-built session; subagents,
+    fix loop, and the task tool do not forward it).
 
 ## Test Plan
 
@@ -120,6 +131,25 @@
   (action / task_id / unknown job), list + kill formatting, two sessions
   sharing one registry, mid-turn interrupt leaving jobs running, and kill
   through the tool loop.
+- tests/hooks-matcher.test.ts — config validation (matcher + timeoutMs
+  co-existence on tool hooks, matcher rejected on preGate/stop entries,
+  non-string matcher rejected, empty matcher normalizes to undefined),
+  matcherMatches semantics (undefined/empty/`*` match all, exact
+  alternation, case sensitivity, no regex interpretation), and the loop
+  integration over real sh -c hooks: non-matching entries skipped (marker file
+  proves non-execution), zero matches a no-op, matching deny blocks the tool
+  call and emits the hook event.
+- tests/hooks-stop.test.ts — the stdin protocol (hook_event_name, session_id
+  presence/absence, stop_hook_active), the exit-code matrix over real hooks
+  (0 allow, 0 JSON block, malformed JSON allow, 2 block w/ stderr, 49 block
+  w/ default reason, unexpected exit as non-blocking error), timeout
+  classification, multi-hook aggregation (first reason wins, error+block mix),
+  the loop integration (block → feedback appended → continuation with
+  stop_hook_active: true → allow; cap reached after 3 with honest reason;
+  never fires on refused/interrupted/provider-error/max_tokens-without-
+  truncation statuses except the text-only truncation), and the wiring seams
+  (ChatSession fires, empty array unset, task runner forwards, subagent
+  delegates never fire).
 
 ## Completion Criteria
 
@@ -137,3 +167,7 @@
 - The C4 PR passes the shepherd-gate check with verdict pass against spec
   background-tasks loaded from the base ref (acceptance checks A1–A6: full
   `bun run test` + typecheck green, mock providers only, zero live API calls).
+- The C5 PR passes the shepherd-gate check with verdict pass against spec
+  hooks-matcher-stop loaded from the base ref (acceptance checks A1–A6: full
+  `bun run test` + typecheck green, mock providers only, zero live API calls,
+  existing hook suites unchanged).

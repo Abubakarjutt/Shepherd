@@ -95,6 +95,8 @@ export interface TaskRunnerOptions {
   extraTools?: ToolExecutor[];
   /** Same partial shape ChatSessionOptions takes — cwd/sandbox are attached by the session. */
   toolHooks?: { pre?: HookEntry[]; post?: HookEntry[] };
+  /** C5 Stop hooks (hooks.stop) — forwarded to the task session (same partial shape). */
+  stopHooks?: HookEntry[];
   fanOutCap?: number;
   contextWindow?: number;
   /**
@@ -121,6 +123,7 @@ export async function runAutonomousTask(options: TaskRunnerOptions): Promise<Tas
     ...(options.skills !== undefined ? { skills: options.skills } : {}),
     ...(options.extraTools !== undefined ? { extraTools: options.extraTools } : {}),
     ...(options.toolHooks !== undefined ? { toolHooks: options.toolHooks } : {}),
+    ...(options.stopHooks !== undefined ? { stopHooks: options.stopHooks } : {}),
     ...(options.fanOutCap !== undefined ? { fanOutCap: options.fanOutCap } : {}),
     ...(options.contextWindow !== undefined ? { contextWindow: options.contextWindow } : {}),
     // Docs-driven enforcement (R3/R7): the session builds the ToolPolicy and
