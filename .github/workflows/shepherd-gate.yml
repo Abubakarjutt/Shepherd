@@ -39,13 +39,24 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      # Base ref for diff-dependent gates (diff coverage, AI review) and for
-      # reading change specs from the BASE ref (tamper-proof). Empty on push
-      # and dispatch events — no diff-dependent gate is configured here.
+      # Base ref for diff-dependent verification: the mandated docs-conformance
+      # stage, spec-conformance (when a spec is loaded), diff coverage, AI
+      # review, and reading change specs from the BASE ref (tamper-proof —
+      # `git show <base>:...`). Empty on push and dispatch events; the gate
+      # then probes origin/main, whose diff against the pushed commit is empty
+      # — those stages pass vacuously there.
       SHEPHERD_BASE_SHA: ${{ github.event.pull_request.base.sha }}
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # Full history: SHEPHERD_BASE_SHA must exist locally for the
+          # tamper-proof spec load (`git show <base>:...`) and for change
+          # detection (`git diff <base>...HEAD`). The default depth-1 shallow
+          # clone lacks the base sha → ingest, docs-conformance and
+          # spec-conformance all fail closed with needs-human. This repo is
+          # small; the full clone is cheap.
+          fetch-depth: 0
 
       - name: Set up Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
