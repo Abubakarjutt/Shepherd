@@ -77,6 +77,43 @@ occupies exactly one terminal line inside the paddingX=1 Box — the panel heigh
 is structurally computable (0 when empty, else header + N rows) and the caret
 math counts those rows like the busy block's.
 
+**Multimodal attachments (C3)** give the interactive chat image input through
+three seams, all in the chat surface (print mode, the task runner, and
+subagents stay single-argument — attachments are out of scope there):
+
+1. **Loader** (src/chat/images.ts) — `loadImageAttachment` is the ONLY place a
+   file becomes an Anthropic image block: path resolution against the workspace
+   cwd, regular-file check, the conservative 5 MiB raw-file cap (base64 expands
+   ~1.37×, keeping the payload well inside the API's ~10 MB limit), the
+   case-insensitive extension → media_type map (png / jpg / jpeg / gif / webp —
+   the SDK's four-literal union), and base64 encoding. It returns a result
+   object, never throws; `validateImageBlocks` re-checks queued blocks
+   fail-closed (`AttachmentError` naming the offending index) and
+   `IMAGE_TOKEN_ESTIMATE` (1,600 — the standard tier's 1,568-visual-token cap
+   rounded up) is the single token-accounting constant.
+2. **Session** (src/chat/session.ts) — `send()` gained a fourth positional
+   parameter: queued blocks are validated BEFORE the history push, so a
+   malformed attachment throws with history, guards, and compaction untouched
+   and the provider never called. On success the user message content becomes
+   `[...images, { type: "text", text }]` — images ride AHEAD of the text, the
+   order Anthropic documents; with no attachments the content stays the plain
+   string, so every existing call site is unchanged. JSONL persistence needs
+   no change: messages serialize verbatim, so image blocks round-trip through
+   resume untouched.
+3. **Estimation + TUI** (src/chat/compaction.ts, src/chat/tui.tsx) —
+   `estimateTokens` excludes image blocks from character accounting and charges
+   the fixed constant instead (base64 length says nothing about visual-token
+   cost); messages without images keep the exact JSON fast path. The TUI adds
+   `/attach <path>` (queue + `📎` indicator line between the todo panel and the
+   rail, width-truncated to one terminal line, counted by the caret math),
+   snapshot-consumes the queue at each send, and clears it on `/clear` and
+   successful `/resume`. The summarizer ladder is text-only by design —
+   `mergeTranscript` / `textOnlyTranscript` contribute the message's text and
+   drop the images — while the verbatim tail (`selectTail` / `buildReplacement`)
+   keeps image blocks byte-identical. Non-Anthropic providers fail at the
+   provider boundary: the OpenAI adapter's existing pin rejects image blocks
+   with a loud bad-request error.
+
 ## Decisions
 
 - **Block at the tool-policy seam, after hooks and before the permission gate** —
@@ -115,6 +152,19 @@ math counts those rows like the busy block's.
 - **C2: one-line rows by construction** — width-aware truncation (not wrap-
   ansi) keeps the panel height computable without re-implementing ink's wrap
   model, and nested single-line Text coloring stays safe.
+- **C3: validation fails closed BEFORE history mutation** — a malformed block
+  throws at the top of `send()` with nothing pushed: history, guards, and
+  compaction stay untouched and the provider is never called, so a bad
+  attachment can never reach the transcript or the wire.
+- **C3: images charge a fixed token constant, not base64 characters** —
+  Anthropic bills visual tokens by resolution tier (the standard tier caps at
+  1,568; rounded up to 1,600), and encoded length says nothing about that
+  cost. Charging characters would spike the context meter and spuriously trip
+  compaction thresholds; the constant × 4 chars is divisible by 4, so the
+  estimate delta is exactly K × 1,600 per queue regardless of payload size.
+- **C3: images ride ahead of the text** — the order Anthropic documents for
+  mixed image+text content; the queue is snapshot-consumed per send, so what
+  the indicator shows is exactly what the next message carries.
 
 ## Risks
 
@@ -144,3 +194,16 @@ math counts those rows like the busy block's.
 - **Long items truncate** — content beyond the row budget is cut with an
   ellipsis; the full text remains visible in the todo tool's own rendered
   output in the transcript.
+- **C3 transcript bloat** — base64 payloads expand ~1.37× in the JSONL
+  history; accepted for the interactive surface (the 5 MiB raw cap bounds it),
+  and the measured provider-usage anchor corrects the meter on the next turn.
+- **C3 high-res under-count** — the fixed 1,600 charge matches the standard
+  tier's cap; a high-resolution image costs more. Accepted until measured
+  anchors correct the estimate — the char-based alternative was worse (it
+  spiked thresholds on payload size alone).
+- **C3 summarize drops head images** — the summarizer ladder is text-only by
+  design; images older than the verbatim tail leave the summary. Accepted:
+  recent attachments survive verbatim, and the tail keeps them byte-identical.
+- **C3 non-Anthropic providers** — the OpenAI adapter rejects image blocks at
+  the provider boundary with a loud bad-request error (pinned by existing
+  tests); no silent degradation.

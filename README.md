@@ -88,6 +88,12 @@ shepherd gate                   # runs the gates, prints the verdict
   tool, a live panel renders between the activity area and the bottom rail —
   one row per item (pending ○, in progress ▶, completed ✓) with a done
   counter, updated as the checklist changes.
+- **Multimodal attachments:** `/attach <path>` queues an image (png / jpg /
+  jpeg / gif / webp, raw files up to 5 MiB) to ride with your next message —
+  a `📎` indicator line above the input shows what is pending, and the queue
+  is consumed by the next send (`/clear` and `/resume` drop it). Images are
+  sent ahead of your text, in the order Anthropic documents; a malformed
+  attachment fails closed before the history is touched.
 - **Permissions:** safe commands (`ls`, `cat`, `grep`, `git status`, `bun test`, …) run
   without asking. Anything else a config rule marks `ask` — or any command not in the safe
   list — prompts you with three options: `1`/`y` allow once, `2`/`a` always allow (the rule
