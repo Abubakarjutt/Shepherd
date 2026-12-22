@@ -1038,3 +1038,130 @@ test("chat: fan-out back-pressure resets each turn — two full-cap turns both d
   expect(secondResults.every((r) => String(r.content).includes("[subagent status: completed"))).toBe(true);
   expect(secondResults.every((r) => !String(r.content).includes("Fan-out cap"))).toBe(true);
 });
+
+// ── C1: mid-turn control — interrupt, steering queue, thinking display ──
+
+/** A provider wrapper that fires `hook` inside each step — lets tests flip
+ *  session control state exactly while a turn is running (the TUI's Esc/Enter
+ *  happen mid-send; a plain MockProvider can't interleave). */
+function hookedProvider(inner: MockProvider, hook: () => void): Provider {
+  return {
+    name: "hooked-mock",
+    model: "claude-opus-5-5",
+    async step(options) {
+      hook();
+      return inner.step(options);
+    },
+  };
+}
+
+test("requestInterrupt mid-turn settles the loop as interrupted at the next boundary", async () => {
+  writeFileSync(join(root, "interrupt-chat-note.txt"), "alpha");
+  const inner = new MockProvider();
+  inner.enqueue(
+    mockMessage({ stop_reason: "tool_use", content: [toolUseBlock("tu_i", "read_file", { path: "interrupt-chat-note.txt", offset: null, limit: null })] }),
+  );
+  const session = makeSession(new MockProvider(), { provider: hookedProvider(inner, () => session.requestInterrupt()) });
+  const result = await session.send("go");
+  expect(result.status).toBe("interrupted");
+  // The flag was set during the first provider call — the boundary before
+  // tu_1 caught it, so the tool never ran and history stayed valid.
+  expect(session.messages.at(-1)?.role).toBe("user");
+  const blocks = session.messages.at(-1)?.content as Array<{ type?: string; content?: unknown }>;
+  expect(String(blocks[0]?.content)).toContain("Interrupted by the user before execution");
+  rmSync(join(root, "interrupt-chat-note.txt"), { force: true });
+});
+
+test("send resets the interrupt flag at start — a stale request never leaks into the next turn", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(mockMessage());
+  const session = makeSession(provider);
+  session.requestInterrupt(); // stale request from a previous (ended) turn
+  const result = await session.send("hi");
+  expect(result.status).toBe("completed");
+});
+
+test("queueSteering: texts queued before send join the first step as ONE user message", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(mockMessage());
+  const session = makeSession(provider);
+  session.queueSteering("focus on tests");
+  session.queueSteering("and edge cases");
+  expect(session.queuedSteering).toBe(2);
+  const result = await session.send("go");
+  expect(result.status).toBe("completed");
+  expect(provider.stepCalls[0]?.messages.at(-1)).toEqual({ role: "user", content: "focus on tests\n\nand edge cases" });
+  expect(session.queuedSteering).toBe(0); // drained by the loop at the boundary
+});
+
+test("queued steering survives an interrupt — the queue starts the next turn instead of being lost", async () => {
+  const inner = new MockProvider();
+  inner.enqueue(
+    mockMessage({ stop_reason: "tool_use", content: [toolUseBlock("tu_q", "read_file", { path: "no-such-file.txt" })] }),
+  );
+  const session = makeSession(
+    new MockProvider(),
+    {
+      provider: hookedProvider(inner, () => {
+        session.requestInterrupt();
+        session.queueSteering("mid-turn note");
+      }),
+    },
+  );
+  const result = await session.send("go");
+  expect(result.status).toBe("interrupted");
+  // Esc wins over steering at the boundary — the drain never ran, the queue is intact.
+  expect(session.queuedSteering).toBe(1);
+  expect(session.drainSteering()).toEqual(["mid-turn note"]);
+  expect(session.queuedSteering).toBe(0);
+});
+
+test("send forwards the onThinking seam (third parameter) to the provider", async () => {
+  const thinking: string[] = [];
+  const provider: Provider = {
+    name: "thinking-mock",
+    model: "claude-opus-5-5",
+    async step(options) {
+      options.onThinking?.("let me think");
+      options.onThinking?.(" about this");
+      return { message: mockMessage() };
+    },
+  };
+  const session = makeSession(new MockProvider(), { provider });
+  const result = await session.send("hi", undefined, (t) => thinking.push(t));
+  expect(result.status).toBe("completed");
+  expect(thinking).toEqual(["let me think", " about this"]);
+  // Without the third parameter the seam stays unset — identical behavior.
+  const plain = new MockProvider();
+  plain.enqueue(mockMessage());
+  const plainSession = makeSession(plain);
+  await plainSession.send("hi");
+  expect(plain.thinkingCallbacks[0]).toBeUndefined();
+});
+
+test("thinking display is display-only — thinking deltas and blocks never reach persisted history", async () => {
+  const provider: Provider = {
+    name: "persist-thinking-mock",
+    model: "claude-opus-5-5",
+    async step(options) {
+      options.onThinking?.("pondering the problem");
+      return {
+        message: mockMessage({
+          content: [
+            { type: "thinking", thinking: "pondering the problem", signature: "sig" },
+            { type: "text", text: "the answer", citations: null },
+          ],
+        }),
+      };
+    },
+  };
+  const session = makeSession(new MockProvider(), { provider, persist: true });
+  await session.send("q");
+  const loaded = loadSession(root, session.sessionId);
+  const assistant = loaded?.messages.find((m) => m.role === "assistant");
+  const content = assistant?.content;
+  expect(Array.isArray(content)).toBe(true);
+  const types = (content as unknown[]).map((b) => (b as { type?: string }).type);
+  expect(types).not.toContain("thinking");
+  expect(types).toContain("text");
+});

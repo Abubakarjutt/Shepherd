@@ -16,6 +16,11 @@
 5. **Dogfood + land** — this docset and the change spec committed first
    (bootstrap PR), then the feature PR reviewed against the spec loaded from
    the base ref.
+6. **C1 mid-turn control** — providers (`onThinking` seam, `thinking_delta`
+   drain) → loop (`interrupted` / `takeSteering` seams, `appendSteering`,
+   synthetic tool_results, "interrupted" status) → session (control state,
+   flag reset per send) → TUI (busy input, thinking render, queue indicator,
+   caret height math, auto-continue).
 
 ## Test Plan
 
@@ -36,6 +41,21 @@
   configured gate.
 - tests/taskRunner.test.ts + tests/specs.test.ts — goal-prompt mandate phrases
   (present by default, absent when disabled) and the spec-id slug rules.
+- tests/providers.test.ts + tests/openai-provider.test.ts — `thinking_delta`
+  reaches `onThinking` alongside `text_delta`; the drain fires with only
+  `onThinking` set; iterator-less streams skip safely; the OpenAI path never
+  calls the seam (plain and streaming).
+- tests/step.test.ts — interrupt at the iteration top (provider never called),
+  interrupt between tool blocks (in-flight tool runs, the rest get synthetic
+  results, history valid), steering drains as ONE user message at the next
+  boundary, interrupt wins over steering (drain never runs), `onThinking`
+  forwarding and its absence without the seam.
+- tests/chat.test.ts — `requestInterrupt` mid-turn settles "interrupted", the
+  flag resets at `send()` start, the queue survives an interrupt and drains,
+  `queueSteering` injection, `onThinking` passthrough, thinking never persisted.
+- tests/tui-midturn.test.ts — `tailLines` cap, `busyBlockLines` wrap math
+  (inner width cols - 2), `caretPosition` `aboveCount` (the caret tracks the
+  input line while busy; the default preserves the idle geometry).
 
 ## Completion Criteria
 
@@ -43,3 +63,5 @@
 - `shepherd docs check` passes on this repo's own docset (dogfood).
 - This feature's PR passes the shepherd-gate check with verdict pass — the gate
   judging the docs-driven feature itself, from the base ref.
+- The C1 PR passes the shepherd-gate check with verdict pass against spec
+  mid-turn-control loaded from the base ref (acceptance checks A1–A4).

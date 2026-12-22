@@ -54,7 +54,11 @@ export type TaskStatus =
   | "no-checklist"
   | "provider-error"
   | "refused"
-  | "retries-exhausted";
+  | "retries-exhausted"
+  // C1 turn status: the task runner never requests interrupts, so this is
+  // unreachable at runtime — it exists so the turn-status passthrough above
+  // typechecks (fail-closed: an unknown status would map to needs-human).
+  | "interrupted";
 
 export type TaskOutcome = "completed" | "failed" | "needs-human";
 

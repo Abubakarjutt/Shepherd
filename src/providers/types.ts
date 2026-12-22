@@ -36,10 +36,19 @@ export interface ProviderStepOptions {
   /**
    * M6 live display: providers emit assistant TEXT deltas as they stream
    * (Anthropic `contentBlockDelta.text_delta`; OpenAI SSE `delta.content`).
-   * Thinking/JSON-input deltas are not surfaced — the TUI status line covers
-   * tool progress. Optional: providers must behave identically without it.
+   * JSON-input deltas are not surfaced — the TUI status line covers tool
+   * progress. Optional: providers must behave identically without it.
    */
   onDelta?: (text: string) => void;
+  /**
+   * C1 live thinking display: providers emit THINKING deltas as they stream
+   * (Anthropic `contentBlockDelta.thinking_delta`). Display-only — the TUI
+   * renders them dim in the busy area; thinking is never persisted (the
+   * session strips thinking blocks from history). The OpenAI wire protocol
+   * has no equivalent, so that adapter never calls this. Optional: providers
+   * must behave identically without it.
+   */
+  onThinking?: (text: string) => void;
 }
 
 export interface ProviderStepResult {

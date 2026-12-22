@@ -30,3 +30,14 @@ export function appendToolResults(
 export function appendFeedback(messages: Anthropic.Beta.BetaMessageParam[], feedback: string): void {
   messages.push({ role: "user", content: feedback });
 }
+
+/**
+ * C1 steering injection: texts the user typed mid-turn, drained at the next
+ * loop iteration boundary. All queued texts go into ONE user message (joined
+ * with a blank line) — same shape as tool results, so history stays valid
+ * for the next model call. Consecutive user messages are accepted by the
+ * Anthropic API (they merge), so appending after tool results is safe.
+ */
+export function appendSteering(messages: Anthropic.Beta.BetaMessageParam[], steering: readonly string[]): void {
+  messages.push({ role: "user", content: steering.join("\n\n") });
+}

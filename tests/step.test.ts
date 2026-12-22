@@ -602,3 +602,150 @@ test("docs policy: the block lifts once the docset validates — stateless, no s
   expect(existsSync(join(root, "src", "lib.ts"))).toBe(true); // executed — unblocked
   rmSync(join(root, "src"), { recursive: true, force: true });
 });
+// ── C1 mid-turn control: interrupt + steering + thinking seams ─────────
+
+test("interrupt at the iteration top settles immediately — the provider is never called", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(mockMessage()); // queued but must never be consumed
+  const messages = userMsg();
+  const result = await runAgentTurn(makeOptions(provider, messages, { interrupted: () => true }));
+  expect(result.status).toBe("interrupted");
+  expect(provider.stepCalls.length).toBe(0);
+  // History untouched — the boundary settle is always valid.
+  expect(messages.length).toBe(1);
+  expect(messages[0]?.role).toBe("user");
+});
+
+test("interrupt wins over steering — Esc at the top skips the drain entirely", async () => {
+  const provider = new MockProvider();
+  let drainCalls = 0;
+  const result = await runAgentTurn(
+    makeOptions(provider, userMsg(), {
+      interrupted: () => true,
+      takeSteering: () => {
+        drainCalls++;
+        return ["steer me"];
+      },
+    }),
+  );
+  expect(result.status).toBe("interrupted");
+  // The interrupt check runs BEFORE the steering drain — the queue survives
+  // the interrupt instead of being consumed by a turn that never starts.
+  expect(drainCalls).toBe(0);
+  expect(provider.stepCalls.length).toBe(0);
+});
+
+test("steering drained at the boundary becomes ONE user message on the next step", async () => {
+  await writeFile(join(root, "steer-note.txt"), "alpha");
+  const provider = new MockProvider();
+  provider.enqueue(
+    mockMessage({
+      stop_reason: "tool_use",
+      content: [toolUseBlock("tu_s", "read_file", { path: "steer-note.txt", offset: null, limit: null })],
+    }),
+  );
+  provider.enqueue(mockMessage());
+  let boundary = 0;
+  const result = await runAgentTurn(
+    makeOptions(provider, userMsg(), {
+      // Nothing queued for the first boundary; both texts land on the second.
+      takeSteering: () => {
+        boundary++;
+        return boundary === 1 ? [] : ["focus on tests", "and edge cases"];
+      },
+    }),
+  );
+  expect(result.status).toBe("completed");
+  expect(result.toolCalls).toBe(1);
+  const step2Messages = provider.stepCalls[1]?.messages;
+  // The queued texts join into ONE user message after the tool results —
+  // same single-message shape as tool results, never two user turns.
+  expect(step2Messages?.at(-1)).toEqual({ role: "user", content: "focus on tests\n\nand edge cases" });
+  rmSync(join(root, "steer-note.txt"), { force: true });
+});
+
+test("interrupt between tool blocks: the in-flight tool runs, the rest get synthetic results", async () => {
+  await writeFile(join(root, "interrupt-note.txt"), "alpha");
+  const provider = new MockProvider();
+  provider.enqueue(
+    mockMessage({
+      stop_reason: "tool_use",
+      content: [
+        toolUseBlock("tu_a", "read_file", { path: "interrupt-note.txt", offset: null, limit: null }),
+        toolUseBlock("tu_b", "read_file", { path: "interrupt-note.txt", offset: null, limit: null }),
+      ],
+    }),
+  );
+  let checks = 0;
+  const messages = userMsg();
+  const result = await runAgentTurn(
+    makeOptions(provider, messages, {
+      // Top of iteration 1 + before tu_a: continue. Before tu_b: interrupt.
+      interrupted: () => {
+        checks++;
+        return checks > 2;
+      },
+    }),
+  );
+  expect(result.status).toBe("interrupted");
+  expect(result.toolCalls).toBe(1); // tu_a executed; tu_b never ran
+  // Every tool_use has a matching tool_result — history stays valid.
+  expect(messages.length).toBe(3);
+  const blocks = messages[2]?.content as Anthropic.Beta.BetaToolResultBlockParam[];
+  expect(blocks.length).toBe(2);
+  expect(blocks[0]?.tool_use_id).toBe("tu_a");
+  expect(String(blocks[0]?.content)).toContain("alpha");
+  expect(blocks[1]?.tool_use_id).toBe("tu_b");
+  expect(String(blocks[1]?.content)).toContain("Interrupted by the user before execution");
+  rmSync(join(root, "interrupt-note.txt"), { force: true });
+});
+
+test("interrupt at the iteration top after tool results keeps history valid", async () => {
+  await writeFile(join(root, "interrupt2-note.txt"), "alpha");
+  const provider = new MockProvider();
+  provider.enqueue(
+    mockMessage({
+      stop_reason: "tool_use",
+      content: [toolUseBlock("tu_c", "read_file", { path: "interrupt2-note.txt", offset: null, limit: null })],
+    }),
+  );
+  let checks = 0;
+  const messages = userMsg();
+  const result = await runAgentTurn(
+    makeOptions(provider, messages, {
+      // Top of iteration 1 (check 1) and before tu_c (check 2): continue.
+      // Top of iteration 2 — after the tool results are appended (check 3): interrupt.
+      interrupted: () => {
+        checks++;
+        return checks > 2;
+      },
+    }),
+  );
+  expect(result.status).toBe("interrupted");
+  expect(result.toolCalls).toBe(1);
+  expect(messages.length).toBe(3);
+  expect(messages[1]?.role).toBe("assistant");
+  // Tool results were appended at the end of iteration 1 — no dangling tool_use.
+  const blocks = messages[2]?.content as Anthropic.Beta.BetaToolResultBlockParam[];
+  expect(String(blocks[0]?.content)).toContain("alpha");
+  rmSync(join(root, "interrupt2-note.txt"), { force: true });
+});
+
+test("onThinking is forwarded to every provider.step call", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(mockMessage());
+  const result = await runAgentTurn(makeOptions(provider, userMsg(), { onThinking: () => {} }));
+  expect(result.status).toBe("completed");
+  expect(provider.thinkingCallbacks.length).toBe(1);
+  expect(typeof provider.thinkingCallbacks[0]).toBe("function");
+});
+
+test("without the seam, provider.step receives no onThinking key", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(mockMessage());
+  const result = await runAgentTurn(makeOptions(provider, userMsg()));
+  expect(result.status).toBe("completed");
+  expect(provider.thinkingCallbacks[0]).toBeUndefined();
+  // The recorded (cloneable) options carry no thinking key at all.
+  expect("onThinking" in (provider.stepCalls[0] ?? {})).toBe(false);
+});

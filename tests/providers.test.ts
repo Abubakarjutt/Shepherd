@@ -135,6 +135,72 @@ test("stream without an async iterator skips delta iteration safely", async () =
   expect(result.message).toBe(final);
 });
 
+// ── C1 live thinking display ──────────────────────────────────────────
+
+test("onThinking: thinking_delta streams live alongside text_delta", async () => {
+  const client = new MockStreamClient();
+  client.enqueue(
+    mockMessage({ content: [{ type: "text", text: "Hello world", citations: null }] }),
+    [
+      { type: "message_start" },
+      { type: "contentBlockStart", index: 0 },
+      { type: "contentBlockDelta", delta: { type: "thinking_delta", thinking: "let me think" } },
+      { type: "contentBlockDelta", delta: { type: "text_delta", text: "Hello " } },
+      { type: "contentBlockDelta", delta: { type: "thinking_delta", thinking: " about the answer" } },
+      { type: "contentBlockDelta", delta: { type: "input_json_delta", partial_json: '{"' } },
+      { type: "contentBlockDelta", delta: { type: "text_delta", text: "world" } },
+      { type: "contentBlockStop" },
+      { type: "message_stop" },
+    ],
+  );
+  const provider = new AnthropicProvider({ client });
+  const deltas: string[] = [];
+  const thinking: string[] = [];
+  const result = await provider.step({
+    ...stepOptions,
+    onDelta: (t) => deltas.push(t),
+    onThinking: (t) => thinking.push(t),
+  });
+  expect(thinking).toEqual(["let me think", " about the answer"]);
+  // Text deltas keep flowing unchanged — thinking never steals text events.
+  expect(deltas).toEqual(["Hello ", "world"]);
+  expect(result.message.content).toEqual([{ type: "text", text: "Hello world", citations: null }]);
+});
+
+test("drain fires when only onThinking is set (no onDelta)", async () => {
+  const client = new MockStreamClient();
+  client.enqueue(
+    mockMessage(),
+    [{ type: "contentBlockDelta", delta: { type: "thinking_delta", thinking: "silent reasoning" } }],
+  );
+  const provider = new AnthropicProvider({ client });
+  const thinking: string[] = [];
+  const result = await provider.step({ ...stepOptions, onThinking: (t) => thinking.push(t) });
+  expect(thinking).toEqual(["silent reasoning"]);
+  expect(result.message.stop_reason).toBe("end_turn");
+});
+
+test("thinking seam without an async iterator skips iteration safely", async () => {
+  const final = mockMessage();
+  const client = {
+    beta: { messages: { stream: () => ({ finalMessage: async () => final }) } },
+  } as unknown as import("../src/providers/types").StreamMessagesClient;
+  const provider = new AnthropicProvider({ client });
+  const thinking: string[] = [];
+  const result = await provider.step({ ...stepOptions, onThinking: (t) => thinking.push(t) });
+  expect(thinking).toEqual([]);
+  expect(result.message).toBe(final);
+});
+
+test("providers without the thinking seam behave identically (no onThinking passed)", async () => {
+  const client = new MockStreamClient();
+  client.enqueue(mockMessage(), [{ type: "contentBlockDelta", delta: { type: "thinking_delta", thinking: "hidden" } }]);
+  const provider = new AnthropicProvider({ client });
+  // No callbacks at all → the stream is not iterated, the final message is returned.
+  const result = await provider.step(stepOptions);
+  expect(result.message.content).toEqual([{ type: "text", text: "done", citations: null }]);
+});
+
 test("SDK errors classify into ProviderError kinds (most-specific-first chain)", async () => {
   const cases: Array<[unknown, ProviderErrorKind]> = [
     [new Anthropic.BadRequestError(400, {}, "bad", new Headers()), "bad-request"],

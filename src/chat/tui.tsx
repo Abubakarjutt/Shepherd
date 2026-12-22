@@ -27,6 +27,14 @@
  * auto-edits → bypass) with a rail indicator, and /permissions to inspect the
  * mode + active rules.
  *
+ * C1 mid-turn control (Claude Code parity): the agent's thinking streams live
+ * in the busy area (dim, capped to the last 10 lines — display-only, never
+ * persisted); Esc requests an interrupt that applies at the next safe boundary
+ * (an in-flight tool finishes first, pending tool blocks get synthetic
+ * results); typed text + Enter queues steering the loop injects at its next
+ * iteration boundary, and anything still queued when a turn settles starts
+ * the next turn automatically.
+ *
  * The ChatSession is built BEFORE render by a factory the TUI can call again
  * for /resume; both the approval and event seams delegate into a mutable
  * bridge that ChatApp installs on mount and nulls on unmount. Before mount
@@ -152,6 +160,7 @@ const HELP_TEXT =
   "approval prompts: 1/y = allow once · 2/a = always allow (rule saved to .shepherd/permissions.json) · 3/n = deny\n" +
   "  (esc also denies — enter never allows).\n" +
   "question prompts: press a number to pick an option · type an answer + Enter · esc skips.\n" +
+  "during a turn: esc requests an interrupt (applies at the next safe point) · typed text + Enter queues steering for the running turn.\n" +
   "shift+tab cycles permission mode: default → auto-edits (file edits auto-approved) → bypass (all prompts auto-approved).\n" +
   "read-only commands and the repo's own test/typecheck commands are auto-approved; everything else asks.\n" +
   "hard rails never bend: banned interpreter/shell wrappers are denied, deny rules win, unattended runs ignore modes.";
@@ -219,25 +228,62 @@ function meterColor(fraction: number): "green" | "yellow" | "red" {
 const PROMPT = "❯ ";
 const PROMPT_WIDTH = stringWidth(PROMPT);
 
+/** C1: the live thinking display is capped to this many lines (a reasoning flood must not push the stream/status off screen). */
+export const THINKING_MAX_LINES = 10;
+
+/**
+ * C1: keep only the LAST `max` lines of a streaming text — the thinking
+ * display cap. Pure (exported for tests). Non-positive max yields "".
+ */
+export function tailLines(text: string, max: number): string {
+  if (max <= 0) return "";
+  const lines = text.split("\n");
+  return lines.slice(Math.max(0, lines.length - max)).join("\n");
+}
+
+/**
+ * C1: terminal-row height of the busy block's parts — each part wraps exactly
+ * the way ink wraps a Text inside the paddingX=1 Box (inner width cols - 2,
+ * same wrapAnsi model as caretPosition), and empty parts render no rows. Pure
+ * (exported for tests): the caret must sit on the input line even while the
+ * turn is busy, and the busy block shifts everything below it down.
+ */
+export function busyBlockLines(parts: readonly string[], cols: number): number {
+  const innerWidth = Math.max(1, cols - 2);
+  let total = 0;
+  for (const part of parts) {
+    if (part === "") continue;
+    total += wrapAnsi(part, innerWidth, { trim: false, hard: true }).split("\n").length;
+  }
+  return total;
+}
+
 /**
  * Where the hardware caret sits while typing: just past the last character of
  * the input line. The input is the LAST element of the dynamic frame, so rows
- * are counted from the frame top — separator (row 0), context rail (row 1),
- * slash hints (the next rows), then the value itself. The value wraps exactly
- * the way ink wraps a Text inside the fixed-width Box around it: same wrapAnsi
- * call, same maxWidth — so the caret lands on the final wrapped row, not row 0.
+ * are counted from the frame top — separator, context rail, slash hints (the
+ * next rows), then the value itself. The value wraps exactly the way ink
+ * wraps a Text inside the fixed-width Box around it: same wrapAnsi call, same
+ * maxWidth — so the caret lands on the final wrapped row, not row 0.
+ *
+ * `aboveCount` is how many frame rows sit above the separator + rail pair
+ * (default 2 = idle). C1: while a turn is busy the input stays visible so the
+ * user can steer — the busy block (thinking display, stream, status, control
+ * indicator) adds rows above, and the caller passes its height so the caret
+ * tracks the input line instead of landing inside the busy block.
  */
 export function caretPosition(
   value: string,
   cols: number,
   hintCount: number,
+  aboveCount = 2,
 ): { x: number; y: number } {
   const maxWidth = Math.max(1, cols - 2 - PROMPT_WIDTH);
   const lines = wrapAnsi(value, maxWidth, { trim: false, hard: true }).split("\n");
   const lastLine = lines.at(-1) ?? "";
   return {
     x: 1 + PROMPT_WIDTH + stringWidth(lastLine),
-    y: 2 + hintCount + lines.length - 1,
+    y: aboveCount + hintCount + lines.length - 1,
   };
 }
 
@@ -297,6 +343,10 @@ export function ChatApp({
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
   const [streamText, setStreamText] = useState("");
+  // C1: live thinking display (display-only — never persisted) + the
+  // "interrupt requested" marker shown while the turn hasn't reached a boundary yet.
+  const [thinkingText, setThinkingText] = useState("");
+  const [interruptPending, setInterruptPending] = useState(false);
   const [pending, setPending] = useState<ApprovalRequest | null>(null);
   const [pendingQuestion, setPendingQuestion] = useState<QuestionRequest | null>(null);
   const [spin, setSpin] = useState(0);
@@ -418,16 +468,28 @@ export function ChatApp({
   // keying the memo on the history length keeps per-frame renders cheap.
   const usage = useMemo(() => session.contextUsage(), [session, session.messages.length]);
 
-  /** One agent turn: display text (what the user typed), sent text (possibly skill-wrapped). */
+  /**
+   * One agent turn: display text (what the user typed), sent text (possibly
+   * skill-wrapped). `echo=false` skips the transcript user item — the C1
+   * auto-continue sends queued steering that was already echoed when it was
+   * queued, so it must not echo twice.
+   */
   const runTurn = useCallback(
-    async (displayText: string, sendText: string) => {
+    async (displayText: string, sendText: string, echo = true) => {
       setBusy(true);
       setStatus("thinking…");
       setStreamText("");
+      setThinkingText("");
+      setInterruptPending(false);
       turnEvents.current = [];
-      setItems((prev) => [...prev, nextItem("user", displayText)]);
+      if (echo) setItems((prev) => [...prev, nextItem("user", displayText)]);
       try {
-        const result = await session.send(sendText, (t) => setStreamText((prev) => prev + t));
+        const result = await session.send(
+          sendText,
+          (t) => setStreamText((prev) => prev + t),
+          // C1: live thinking display — deltas accumulate for the dim, capped busy-area render.
+          (t) => setThinkingText((prev) => prev + t),
+        );
         const additions: ViewItem[] = [];
         // Tool attempts made during the turn (call + result pairs), separated by blank lines.
         let openTool: ViewItem | null = null;
@@ -461,10 +523,28 @@ export function ChatApp({
         setBusy(false);
         setStatus(null);
         setStreamText("");
+        setThinkingText("");
+        setInterruptPending(false);
       }
     },
     [session],
   );
+
+  // C1 auto-continue: when a turn settles with steering still queued — typed
+  // during the final model call, or surviving an interrupt (the loop checks
+  // interrupt BEFORE steering, so the queue is never consumed by a turn that
+  // ends) — the queue starts the next turn automatically. Typed intent is
+  // never silently discarded. The texts were echoed when queued, so the next
+  // turn runs with echo=false; runTurn re-sets busy synchronously, so the
+  // screen never shows an idle gap between the two turns.
+  useEffect(() => {
+    if (busy) return;
+    const remaining = session.drainSteering();
+    if (remaining.length > 0) {
+      const joined = remaining.join("\n\n");
+      void runTurn(joined, joined, false);
+    }
+  }, [busy, session, runTurn]);
 
   const submit = useCallback(async (typed?: string) => {
     const text = (typed ?? value).trim();
@@ -725,8 +805,9 @@ export function ChatApp({
 
   // Slash hints while typing a single-token command: built-ins + skills, prefix-matched.
   // Never during a question — the input answers the question, not commands.
+  // C1: never during a turn either — busy text is steering, not commands.
   const hints: Array<[string, string]> = [];
-  if (pendingQuestion === null && value.startsWith("/") && !value.includes(" ") && value.length >= 2) {
+  if (!busy && pendingQuestion === null && value.startsWith("/") && !value.includes(" ") && value.length >= 2) {
     const word = value.toLowerCase();
     for (const [cmd, desc] of BUILTIN_HINTS) if (cmd.startsWith(word)) hints.push([cmd, desc]);
     for (const s of skills) {
@@ -799,7 +880,55 @@ export function ChatApp({
       }
       return;
     }
-    if (busy) return; // the turn owns the screen; ignore input while it runs
+    // C1: while a turn runs the user can still steer. Esc requests an
+    // interrupt at the next safe boundary (an in-flight tool finishes first);
+    // typed text + Enter queues steering that the loop injects at its next
+    // iteration boundary. Slash commands are NOT executed mid-turn — busy
+    // text is steering — so no tab completion, no hint, no command dispatch.
+    if (busy) {
+      if (key.escape) {
+        if (!interruptPending) {
+          session.requestInterrupt();
+          setInterruptPending(true);
+          setItems((prev) => [
+            ...prev,
+            nextItem("system", "interrupt requested — applies at the next safe point (an in-flight tool finishes first)"),
+          ]);
+        }
+        return;
+      }
+      if (key.return) {
+        const typed = value.trim();
+        if (typed !== "") {
+          session.queueSteering(typed);
+          setValue("");
+          setItems((prev) => [...prev, nextItem("user", `⟳ ${typed} — queued, joins the running turn`)]);
+        }
+        return;
+      }
+      if (key.backspace || key.delete) {
+        setValue((prev) => prev.slice(0, -1));
+        return;
+      }
+      if (input !== "" && !key.ctrl && !key.meta) {
+        // Coalesced chunks (fast typing, paste) can carry newlines — flatten
+        // to spaces so a pasted steer queues instead of leaking control
+        // characters into the input.
+        if (/[\r\n]/.test(input)) {
+          const flat = input.replace(/[\r\n]+/g, " ").trim();
+          const combined = `${value} ${flat}`.trim();
+          if (combined !== "") {
+            session.queueSteering(combined);
+            setValue("");
+            setItems((prev) => [...prev, nextItem("user", `⟳ ${combined} — queued, joins the running turn`)]);
+          }
+          return;
+        }
+        setValue((prev) => prev + input);
+        return;
+      }
+      return;
+    }
     // Shift+Tab cycles the permission mode (Claude Code style) — idle only.
     // Checked BEFORE plain tab completion: ink reports Shift+Tab as key.tab +
     // key.shift with empty input. launchChat's stdin patch normalizes the
@@ -868,16 +997,34 @@ export function ChatApp({
   const home = process.env.HOME ?? "";
   const shortCwd = home !== "" && cwd.startsWith(home) ? `~${cwd.slice(home.length)}` : cwd;
 
+  // C1 busy-block content — computed ONCE so the caret-height math and the
+  // render below use identical strings (identical wrap model, identical rows).
+  const statusLine = `${SPINNER[spin] ?? "⠋"} ${status ?? "working…"}${elapsed > 0 ? ` ${elapsed}s` : ""}`;
+  const queuedCount = session.queuedSteering;
+  const controlIndicator =
+    interruptPending || queuedCount > 0
+      ? `${interruptPending ? "⎋ interrupt requested — applies at the next safe point" : ""}${interruptPending && queuedCount > 0 ? " · " : ""}${queuedCount > 0 ? `⟳ ${queuedCount} message${queuedCount === 1 ? "" : "s"} queued — joins the running turn` : ""}`
+      : "";
+
   // Put the hardware cursor at the insertion point. Writing the position during
   // render makes ink's useCursor insertion effect apply it in the SAME commit,
   // so the caret tracks every keystroke — a passive effect would lag one render
-  // behind and the caret would trail the text by a character. While a turn runs
-  // or an approval waits, the input is hidden: nothing to type into, hide the
-  // cursor (ink restores the shell cursor automatically on unmount). A pending
-  // question is the exception — the turn is still busy but the user must type
-  // an answer, so the input and caret stay visible.
-  if ((!busy || pendingQuestion !== null) && pending === null) {
-    setCursorPosition(caretPosition(value, cols, hints.length));
+  // behind and the caret would trail the text by a character. While an approval
+  // waits, the input is hidden: nothing to type into, hide the cursor (ink
+  // restores the shell cursor automatically on unmount). C1: while a turn runs
+  // the input STAYS visible (the user can interrupt or steer), so the caret
+  // must account for the busy block's rows — thinking display, stream, status
+  // line, control indicator — plus the separator and rail below it. A pending
+  // question keeps its existing behavior (input visible, caret math unchanged).
+  if (pending === null) {
+    let above = 2; // separator + context rail
+    if (busy && pendingQuestion === null) {
+      above += busyBlockLines(
+        [thinkingText !== "" ? tailLines(thinkingText, THINKING_MAX_LINES) : "", streamText, statusLine, controlIndicator],
+        cols,
+      );
+    }
+    setCursorPosition(caretPosition(value, cols, hints.length, above));
   } else {
     setCursorPosition(undefined);
   }
@@ -966,6 +1113,8 @@ export function ChatApp({
       )}
       {busy && (
         <Box flexDirection="column" paddingX={1}>
+          {/* C1: live thinking display — dim, capped to the last THINKING_MAX_LINES lines. */}
+          {thinkingText !== "" && <Text dimColor>{tailLines(thinkingText, THINKING_MAX_LINES)}</Text>}
           {streamText !== "" && <Text>{streamText}</Text>}
           <Text>
             <Text color="cyan">{SPINNER[spin] ?? "⠋"}</Text>
@@ -975,6 +1124,8 @@ export function ChatApp({
               {elapsed > 0 ? ` ${elapsed}s` : ""}
             </Text>
           </Text>
+          {/* C1: interrupt-requested / queued-steering indicator. */}
+          {controlIndicator !== "" && <Text dimColor>{controlIndicator}</Text>}
         </Box>
       )}
       <Box paddingX={1}>
@@ -1008,8 +1159,10 @@ export function ChatApp({
           ))}
         </Box>
       )}
-      {/* The input stays visible during a question even though the turn is busy — the user types an answer. */}
-      {(!busy || pendingQuestion !== null) && pending === null && (
+      {/* C1: the input stays visible during a turn — Esc interrupts, typed text steers.
+          It also stays visible during a question (the user types an answer). Only an
+          approval prompt hides it. */}
+      {pending === null && (
         <Box paddingX={1}>
           <Text color="cyan" bold>
             {PROMPT}
