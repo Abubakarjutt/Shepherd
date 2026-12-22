@@ -18,6 +18,7 @@ import type { Dirent, Stats } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type Anthropic from "@anthropic-ai/sdk";
 import { runCommand } from "../gates/runner";
+import { MAX_JOB_OUTPUT_CHARS, type BackgroundJobRegistry, type JobSnapshot } from "../chat/jobs";
 import { indexTools } from "../index/tools";
 import { CodeIndex } from "../index/store";
 import { groupGrepHits, type GrepHit, type GrepSymbolGroup } from "../index/query";
@@ -416,20 +417,34 @@ function editFileTool(root: string): ToolExecutor {
   };
 }
 
-function runCommandTool(root: string, sandbox: SandboxConfig): ToolExecutor {
+function runCommandTool(root: string, sandbox: SandboxConfig, jobs?: BackgroundJobRegistry): ToolExecutor {
   return {
     name: "run_command",
     definition: {
       name: "run_command",
       description:
-        "Run a shell command in the sandboxed workspace. Non-zero exit codes come back as output (not tool errors) — reading test failures is expected. Policy auto-approves read-only inspection and the repo's own test/typecheck commands.",
+        "Run a shell command in the sandboxed workspace. Non-zero exit codes come back as output (not tool errors) — reading test failures is expected. Policy auto-approves read-only inspection and the repo's own test/typecheck commands." +
+        (jobs !== undefined
+          ? " Set run_in_background: true to launch the command detached and return a job id immediately — poll it with the jobs tool; timeout_ms does not apply."
+          : ""),
       strict: true,
       input_schema: {
         type: "object",
-        properties: {
-          command: { type: "string", description: "Shell command to run" },
-          timeout_ms: { type: ["integer", "null"], description: "Timeout in ms, or null for the default" },
-        },
+        properties:
+          jobs !== undefined
+            ? {
+                command: { type: "string", description: "Shell command to run" },
+                timeout_ms: { type: ["integer", "null"], description: "Timeout in ms, or null for the default" },
+                run_in_background: {
+                  type: ["boolean", "null"],
+                  description:
+                    "true launches the command detached as a background job and returns immediately with a job id — poll it with the jobs tool; timeout_ms does not apply",
+                },
+              }
+            : {
+                command: { type: "string", description: "Shell command to run" },
+                timeout_ms: { type: ["integer", "null"], description: "Timeout in ms, or null for the default" },
+              },
         required: ["command", "timeout_ms"],
         additionalProperties: false,
       },
@@ -442,6 +457,28 @@ function runCommandTool(root: string, sandbox: SandboxConfig): ToolExecutor {
       }
       if (command.length > MAX_COMMAND_CHARS) {
         return { content: `command exceeds ${MAX_COMMAND_CHARS} chars`, isError: true };
+      }
+      const background = rec["run_in_background"];
+      if (background !== undefined && background !== null && typeof background !== "boolean") {
+        return { content: "run_in_background must be a boolean or null", isError: true };
+      }
+      if (background === true) {
+        // The launch command passed the same validation as the foreground path,
+        // and the permission gate already ran at the loop level (same action,
+        // same command-string resource — the banned-wrapper rail included).
+        // timeout_ms does not apply: background jobs run until they finish or
+        // are killed. Without a registry the flag fails closed.
+        if (jobs === undefined) {
+          return {
+            content: "background jobs are not available in this context — run the command in the foreground",
+            isError: true,
+          };
+        }
+        const started = jobs.start(command);
+        if (!started.ok) return { content: started.error, isError: true };
+        return {
+          content: `background job ${started.job.id} started — poll it with the jobs tool (action "output", task_id ${started.job.id})`,
+        };
       }
       const requested = intOrNull(rec, "timeout_ms");
       if (rec["timeout_ms"] !== null && rec["timeout_ms"] !== undefined && requested === null) {
@@ -460,6 +497,102 @@ function runCommandTool(root: string, sandbox: SandboxConfig): ToolExecutor {
       if (text.length > MAX_COMMAND_OUTPUT_CHARS) {
         text = `[output truncated]\n${text.slice(-MAX_COMMAND_OUTPUT_CHARS)}`;
       }
+      return { content: text };
+    },
+  };
+}
+
+/** Human-readable duration for job listings ("12s", "3m 5s"). */
+function humanDuration(ms: number): string {
+  const s = Math.max(1, Math.round(ms / 1000));
+  if (s < 60) return `${s}s`;
+  return `${Math.floor(s / 60)}m ${s % 60}s`;
+}
+
+function formatJobLine(job: JobSnapshot): string {
+  const cmd = job.command.length > 80 ? `${job.command.slice(0, 77)}...` : job.command;
+  const state =
+    job.status === "running"
+      ? `running ${humanDuration(job.elapsedMs)}`
+      : job.status === "completed"
+        ? `completed exit ${job.exitCode ?? "unknown"} (ran ${humanDuration(job.elapsedMs)})`
+        : `killed (ran ${humanDuration(job.elapsedMs)})`;
+  return `#${job.id} ${state} — ${cmd}`;
+}
+
+/**
+ * Background job management (C4) — offered only when a registry is wired (the
+ * interactive chat). The launch command was already gated by run_command's
+ * permission check; listing, reading output, and killing a job the model
+ * itself launched is read/cleanup, so the "jobs" action default-allows in the
+ * policy (it is not the command action).
+ */
+function jobsTool(jobs: BackgroundJobRegistry): ToolExecutor {
+  return {
+    name: "jobs",
+    definition: {
+      name: "jobs",
+      description:
+        'Manage background jobs launched with run_command(run_in_background: true). action "list" shows every job (id, status, command); action "output" with task_id shows the job\'s status, exit code, and tail-kept output; action "kill" with task_id stops a running job. null action means "list".',
+      strict: true,
+      input_schema: {
+        type: "object",
+        properties: {
+          action: { type: ["string", "null"], description: '"list", "output", or "kill" — null means list' },
+          task_id: {
+            type: ["integer", "null"],
+            description: 'integer job id from the launch result — required for "output" and "kill"',
+          },
+        },
+        required: ["action", "task_id"],
+        additionalProperties: false,
+      },
+    },
+    async execute(input: unknown) {
+      const rec = input as Record<string, unknown>;
+      const rawAction = rec["action"];
+      if (rawAction !== undefined && rawAction !== null && typeof rawAction !== "string") {
+        return { content: "action must be a string or null", isError: true };
+      }
+      const action = rawAction === undefined || rawAction === null ? "list" : rawAction;
+      if (action !== "list" && action !== "output" && action !== "kill") {
+        return { content: `unknown action "${action}" — use "list", "output", or "kill"`, isError: true };
+      }
+      const rawTaskId = rec["task_id"];
+      if (rawTaskId !== undefined && rawTaskId !== null && typeof rawTaskId !== "number") {
+        return { content: "task_id must be an integer or null", isError: true };
+      }
+      const taskId = rawTaskId === undefined || rawTaskId === null ? null : rawTaskId;
+      if (action === "list") {
+        const snapshots = jobs.list();
+        if (snapshots.length === 0) return { content: "no background jobs" };
+        return { content: snapshots.map(formatJobLine).join("\n") };
+      }
+      if (taskId === null || !Number.isInteger(taskId)) {
+        return { content: `action "${action}" needs task_id — the integer job id from the launch result`, isError: true };
+      }
+      const job = jobs.output(taskId);
+      if (job === null) {
+        return { content: `no background job with id ${taskId}`, isError: true };
+      }
+      if (action === "kill") {
+        if (job.status !== "running") {
+          return { content: `job ${taskId} is already ${job.status} — nothing to kill`, isError: true };
+        }
+        const killed = jobs.kill(taskId);
+        if (!killed.ok) return { content: killed.error, isError: true };
+        return { content: `killed background job ${taskId}` };
+      }
+      const header =
+        job.status === "running"
+          ? `job ${taskId}: still running (${humanDuration(job.elapsedMs)} so far)`
+          : job.status === "completed"
+            ? `job ${taskId}: completed (exit code ${job.exitCode ?? "unknown"}, ran ${humanDuration(job.elapsedMs)})`
+            : `job ${taskId}: killed (ran ${humanDuration(job.elapsedMs)})`;
+      let text = header;
+      if (job.output !== "") text += `\n${job.output}`;
+      else if (job.status === "running") text += "\n(no output yet)";
+      if (job.truncated) text += `\n[output truncated — keeping the last ${MAX_JOB_OUTPUT_CHARS} chars]`;
       return { content: text };
     },
   };
@@ -767,9 +900,15 @@ export interface WorkspaceToolsOptions {
   /** Absolute workspace root — every file path resolves against it. */
   root: string;
   sandbox: SandboxConfig;
+  /**
+   * Background job registry (C4) — only the interactive chat wires one. When
+   * present, run_command grows the optional run_in_background property and the
+   * jobs tool is offered; when absent, both fail closed (schema-strict).
+   */
+  jobs?: BackgroundJobRegistry;
 }
 
-/** The fix agent's toolset: workspace-confined file tools + search + code index + sandboxed shell. */
+/** The fix agent's toolset: workspace-confined file tools + search + code index + sandboxed shell + background jobs (when wired). */
 export function workspaceTools(options: WorkspaceToolsOptions): ToolExecutor[] {
   const root = resolve(options.root);
   // One CodeIndex per workspace, shared by grep (group_by_symbol) and the four
@@ -782,6 +921,7 @@ export function workspaceTools(options: WorkspaceToolsOptions): ToolExecutor[] {
     globTool(root),
     grepTool(root, codeIndex),
     ...indexTools(root, codeIndex),
-    runCommandTool(root, options.sandbox),
+    runCommandTool(root, options.sandbox, options.jobs),
+    ...(options.jobs !== undefined ? [jobsTool(options.jobs)] : []),
   ];
 }

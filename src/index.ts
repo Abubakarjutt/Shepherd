@@ -18,6 +18,7 @@ import { appendOverride, findOverride, isValidSha, loadOverrides } from "./ci/ov
 import { loadSession } from "./chat/persistence";
 import { loadSkills } from "./chat/skills";
 import { countIssues, lintSkills } from "./chat/skillLint";
+import { BackgroundJobRegistry } from "./chat/jobs";
 import { ABLATION_BAR, ablateFile } from "./chat/proseAblate";
 import {
   defaultCasesDir,
@@ -1413,6 +1414,11 @@ async function cmdChat(opts: CliOptions): Promise<void> {
   const persisted = loadPersistedRules(cwd);
   const mcp = await startMcpServers(config);
   const resumeFrom = await loadResume(opts, cwd, mcp.clients);
+  // Background jobs (C4): process-lifetime registry owned by the chat launch —
+  // fresh and resumed sessions share it; disposed when the TUI exits. session.ts
+  // stays a dynamic import (gate-path speed), so CHAT_SANDBOX comes through it.
+  const { CHAT_SANDBOX } = await import("./chat/session");
+  const jobs = new BackgroundJobRegistry({ cwd, sandbox: CHAT_SANDBOX });
   const { launchChat } = await import("./chat/tui");
   const toolHooks = chatToolHooks(config);
   const instance = launchChat({
@@ -1432,8 +1438,12 @@ async function cmdChat(opts: CliOptions): Promise<void> {
     // Docs-driven enforcement (R3/R7): the mandate + write policy reach every
     // session the TUI builds (fresh and resumed alike).
     ...(config.docs !== undefined ? { docs: config.docs } : {}),
+    // Background jobs (C4): one registry per chat process.
+    jobs,
   });
   await instance.waitUntilExit();
+  // Kill any running background jobs BEFORE tearing down MCP servers (spec R4).
+  await jobs.dispose();
   await stopMcpServers(mcp.clients);
 }
 

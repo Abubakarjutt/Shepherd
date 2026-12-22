@@ -38,6 +38,7 @@ import { createDocsGate } from "../docs/enforce";
 import type { Provider } from "../providers";
 import type { ToolExecutor } from "../tools";
 import { workspaceTools } from "../tools";
+import type { BackgroundJobRegistry } from "./jobs";
 import { webFetchTool } from "../tools/webFetch";
 import { LoopGuards } from "../loop/guards";
 import { runAgentTurn } from "../loop/step";
@@ -106,6 +107,12 @@ export interface ChatSessionOptions {
   /** M6: extra tool executors (e.g. MCP tools) merged with the workspace tools. */
   extraTools?: ToolExecutor[];
   /**
+   * Background job registry (C4) — only the interactive chat wires one (the
+   * process owns it; fresh and resumed sessions share it). When absent, the
+   * run_in_background property and the jobs tool fail closed (schema-strict).
+   */
+  jobs?: BackgroundJobRegistry;
+  /**
    * Discovered skills (builtin + workspace + Claude Code). A compact catalog is
    * injected into the system prompt and the use_skill tool loads full content on
    * demand — so only skills relevant to a task enter the context.
@@ -144,10 +151,12 @@ const CHAT_GUARD_CONFIG: FixLoopConfig = {
 
 /**
  * Chat tool sandbox: local execution, no network. Shared by the workspace
- * tools, subagent delegates, and tool hooks — the session never grants its
- * agent (or its delegates) network access.
+ * tools, subagent delegates, tool hooks, and the background-job registry —
+ * the session never grants its agent (or its delegates) network access.
+ * Exported so the chat launch (cmdChat) can construct the registry with the
+ * same sandbox the session runs.
  */
-const CHAT_SANDBOX: SandboxConfig = { mode: "local", network: "none" };
+export const CHAT_SANDBOX: SandboxConfig = { mode: "local", network: "none" };
 
 /** Default context window when the config doesn't say (tokens). */
 const DEFAULT_CONTEXT_WINDOW = 200_000;
@@ -319,7 +328,11 @@ export class ChatSession {
     this.system = sections.join("\n\n");
 
     // MCP tools (M6) merge with workspace tools; workspace names win on collision.
-    const workspace = workspaceTools({ root: options.cwd, sandbox: CHAT_SANDBOX });
+    const workspace = workspaceTools({
+      root: options.cwd,
+      sandbox: CHAT_SANDBOX,
+      ...(options.jobs !== undefined ? { jobs: options.jobs } : {}),
+    });
     const seen = new Set(workspace.map((t) => t.name));
     const extra: ToolExecutor[] = [];
     for (const t of options.extraTools ?? []) {

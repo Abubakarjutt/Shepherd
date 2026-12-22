@@ -66,13 +66,16 @@ shepherd gate                   # runs the gates, prints the verdict
 
 `shepherd chat` — or bare `shepherd` on a TTY — opens an ink-based coding session:
 
-- **Tools:** the workspace tools — `read_file`, `write_file`, `edit_file`, `run_command`,
-  `glob`, `grep` — rooted at your working directory — plus session tools: `task`
+- **Tools:** the workspace tools — `read_file`, `write_file`, `edit_file`, `run_command`
+  (with `run_in_background: true` it detaches the command and returns a job id
+  immediately — `timeout_ms` does not apply), `glob`, `grep` — rooted at your working
+  directory — plus session tools: `task`
   (delegate a self-contained subtask to a subagent with its own conversation), `todo`
   (keep a working checklist for multi-step tasks), `web_fetch` (read public web content —
-  private/local hosts are blocked, HTML is stripped to text), and `question` (ask you a
+  private/local hosts are blocked, HTML is stripped to text), `question` (ask you a
   decision when the agent genuinely needs one; offered only when the host can present it,
-  never in `--print` mode). Also any tools your configured MCP servers expose (see below).
+  never in `--print` mode), and `jobs` (list, poll, and kill the chat's background jobs —
+  interactive chat only). Also any tools your configured MCP servers expose (see below).
 - **Streaming:** the reply renders live as the model produces it; the model's
   thinking renders dim above it, capped to the last 10 lines — display-only,
   never saved to the transcript or resumed.
@@ -206,7 +209,9 @@ runs a **bounded agent fix loop** on the same runner:
 2. The agent works with four workspace tools (`read_file`, `write_file`, `edit_file`,
    `run_command`) under a permission policy: shell wrappers (`sh -c`, `bash -c`, `node -e`,
    `eval`, `sudo`) are hard-denied, blanket shell allows are rejected at config validation, and
-   unsafe commands need an explicit allow rule.
+   unsafe commands need an explicit allow rule. Background jobs (`run_in_background`) are
+   interactive-chat only — no job registry is wired here or in subagents, and the attempt
+   fails closed.
 3. After each iteration **the harness re-runs the gates itself** and re-assembles the verdict from
    fresh evidence — the agent's word is never trusted. A loop that exhausts its iterations, hits
    a guard, or errors never silently passes.

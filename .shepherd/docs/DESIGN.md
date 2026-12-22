@@ -114,6 +114,35 @@ subagents stay single-argument — attachments are out of scope there):
    provider boundary: the OpenAI adapter's existing pin rejects image blocks
    with a loud bad-request error.
 
+**Background jobs (C4)** give the interactive chat detached long-running
+commands through three seams (print mode, the task runner, and subagents wire
+no registry — background jobs fail closed there):
+
+1. **Registry** (src/chat/jobs.ts) — `BackgroundJobRegistry` owns one chat
+   process's job lifecycle. `start(command)` spawns `sh -c` detached (stdin
+   ignored, stdout/stderr piped and merged into a tail-keeping buffer capped
+   at 16,000 chars with a `truncated` flag), assigns sequential ids, and
+   returns immediately; an exit watcher stamps status/exit code/`finishedAt`
+   and prunes finished jobs oldest-first past 32 retained. `kill(id)` sends
+   SIGTERM and escalates to SIGKILL after a 1s grace; killed jobs keep
+   `exitCode: null`. `dispose()` is bounded and idempotent — SIGTERM every
+   pending job, settle within the grace, SIGKILL, clear timers. The registry
+   never throws: every failure (unknown id, finished job, the 8-concurrent cap,
+   disposed, non-local sandbox) comes back as an honest error object.
+2. **Tool seam** (src/tools/index.ts) — `run_command` grows an optional
+   `run_in_background` property (boolean | null) present only when a registry
+   is wired; `true` launches via `jobs.start` and returns the job id
+   immediately, and `timeout_ms` does not apply. A `jobs` tool
+   (list / output / kill) appears alongside it. Without a registry neither
+   surface exists — strict input validation rejects `run_in_background` as an
+   unknown field, so subagents, the fix loop, and print mode fail closed.
+3. **Wiring** (src/chat/session.ts, src/chat/tui.tsx, src/index.ts) —
+   `ChatSessionOptions.jobs` is optional; `cmdChat` builds ONE registry per
+   chat process (fresh and resumed launches share it) and `await
+   jobs.dispose()` between TUI exit and MCP teardown. Jobs are process state:
+   a mid-turn interrupt stops the turn but leaves running jobs untouched, and
+   two sessions on one registry see each other's jobs.
+
 ## Decisions
 
 - **Block at the tool-policy seam, after hooks and before the permission gate** —
@@ -165,6 +194,19 @@ subagents stay single-argument — attachments are out of scope there):
 - **C3: images ride ahead of the text** — the order Anthropic documents for
   mixed image+text content; the queue is snapshot-consumed per send, so what
   the indicator shows is exactly what the next message carries.
+- **C4: jobs are process state, not conversation state** — an interrupt stops
+  the turn at the next safe point but running jobs continue: they are OS
+  processes with their own lifecycle, and killing them on interrupt would
+  destroy work the user asked for. Sessions observe jobs through the shared
+  registry, so a resumed or parallel session can poll and kill the same jobs.
+- **C4: fail closed without a registry** — the background surfaces
+  (`run_in_background` property + `jobs` tool) exist only when a registry is
+  wired; strict schema validation rejects the field as unknown elsewhere, so
+  subagents, the fix loop, and print mode can never launch jobs nothing would
+  manage.
+- **C4: escalation kill with bounded dispose** — SIGTERM first, SIGKILL after
+  a 1s grace; dispose settles within the same bound and is idempotent, so
+  chat exit never hangs on a stubborn job or double-kills.
 
 ## Risks
 
@@ -207,3 +249,15 @@ subagents stay single-argument — attachments are out of scope there):
 - **C3 non-Anthropic providers** — the OpenAI adapter rejects image blocks at
   the provider boundary with a loud bad-request error (pinned by existing
   tests); no silent degradation.
+- **C4 orphaned processes** — jobs are detached, so a SIGKILL'd chat process
+  (bypassing dispose) can leave children running. Mitigated: dispose runs on
+  every normal exit (TUI wait → dispose → MCP teardown) and the kill
+  escalation guarantees terminated jobs.
+- **C4 tail-keeping output** — past 16,000 chars only the tail survives with a
+  `truncated` flag; a long job's full log is not reconstructable. Accepted: the
+  cap bounds per-job memory and the flag makes truncation visible, not silent.
+- **C4 shell semantics after launch** — jobs run through `sh -c`, so pipes,
+  redirects, and `&&` chains work; the permission gate still judges the launch
+  call itself (unsafe commands need an allow rule), but after launch the job
+  runs whatever the shell interprets. Accepted: the same trust model as
+  foreground `run_command`.

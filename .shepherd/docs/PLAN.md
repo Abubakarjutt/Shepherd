@@ -34,6 +34,19 @@
    delta) → TUI (`/attach`, `📎` indicator line + caret math, snapshot-consume
    per send, `/clear` + `/resume` clearing). Persistence round-trips verbatim
    with no changes; the OpenAI boundary rejects image blocks (existing pin).
+9. **C4 background jobs** — src/chat/jobs.ts registry (detached `sh -c` spawn,
+   sequential ids, tail-keeping 16k output buffer + truncated flag, exit
+   watcher, SIGTERM→SIGKILL escalation kill, bounded idempotent dispose,
+   oldest-first retention prune past 32, 8-concurrent cap, honest errors that
+   never throw) → tools/index.ts (`run_command.run_in_background` optional
+   property + launch branch where `timeout_ms` does not apply; `jobs`
+   list/output/kill tool; both surfaces only when the registry is wired —
+   otherwise strict schema validation fails closed) → session.ts
+   (`ChatSessionOptions.jobs` optional, exported `CHAT_SANDBOX`) → tui.tsx
+   (`ChatLaunchOptions.jobs`) → index.ts (`cmdChat` builds one registry per
+   chat process, `await jobs.dispose()` before MCP teardown). Jobs are process
+   state: interrupts leave them running; one shared registry is visible across
+   sessions.
 
 ## Test Plan
 
@@ -94,6 +107,19 @@
   (0 empty / 1 otherwise).
 - The OpenAI image-rejection pin already exists in tests/openai-provider.test
   .ts ("throws loudly on unsupported history block types") — no new test.
+- tests/jobs.test.ts — registry lifecycle: incrementing ids, merged
+  stdout+stderr, non-zero exit as data, tail-keeping buffer + truncated flag,
+  kill + finishedAt stamp, SIGTERM→SIGKILL escalation (a trap-ignoring loop),
+  honest errors for unknown ids / empty command / finished-kill / the
+  8-job cap, bounded idempotent dispose, oldest-first retention prune past 32,
+  and the docker-sandbox refusal.
+- tests/chat-jobs.test.ts — the wiring seams: the jobs tool + run_in_background
+  property present when wired, absent + strictly rejected when unwired (schema
+  level and loop-level tool errors), mock-turn launch returning the job id
+  immediately, timeout_ms ignored for background launches, jobs-tool validation
+  (action / task_id / unknown job), list + kill formatting, two sessions
+  sharing one registry, mid-turn interrupt leaving jobs running, and kill
+  through the tool loop.
 
 ## Completion Criteria
 
@@ -107,4 +133,7 @@
   todo-visibility loaded from the base ref (acceptance checks A1–A4).
 - The C3 PR passes the shepherd-gate check with verdict pass against spec
   multimodal loaded from the base ref (acceptance checks A1–A5: full
+  `bun run test` + typecheck green, mock providers only, zero live API calls).
+- The C4 PR passes the shepherd-gate check with verdict pass against spec
+  background-tasks loaded from the base ref (acceptance checks A1–A6: full
   `bun run test` + typecheck green, mock providers only, zero live API calls).
