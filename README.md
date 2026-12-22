@@ -34,6 +34,7 @@ same engine, permission policy, and guards as the gate.
 | — | Config resolution: project `.shepherd.yaml` → global `~/.shepherd.yaml` fallback (`shepherd init --global`) — `shepherd` works from any directory | **done** |
 | — | TUI redesign: Claude Code-class interface — bottom-rail live context meter, slash hints + Tab completion, braille spinner, safer approval keys | **done** |
 | — | Permissions interface + auto modes: three-option approval with persisted "always allow" rules, `/permissions` view, Shift+Tab auto modes (edits / bypass) | **done** |
+| — | Docs-driven development: validated PRD/DESIGN/PLAN docset, write-blocking tool policy, mandated docs-conformance gate stage, `shepherd docs init\|check`, docs-first/test-driven prompt mandates | **done** |
 
 ## Install
 
@@ -268,6 +269,40 @@ extracts that line into `SHEPHERD_SPEC`; Shepherd loads the spec **from the base
 is known (via `git show`), so a PR branch cannot tamper with the spec it is reviewed against.
 Amendments (`<id>.amend-1.md`, …) add or replace items in place; a bare `status: done` line
 closes the spec. A missing or unparseable spec errors the ingest stage → `needs-human`.
+
+## Docs-driven development
+
+**Docset (validated PRD/DESIGN/PLAN).** `docs.dir` (default `.shepherd/docs/`) holds the
+docset; `docs.require` restricts which kinds are mandated (a subset of PRD, DESIGN, PLAN —
+the default mandates all three). Each kind carries fixed headings (PRD: Problem, Goals,
+Non-Goals, Success Criteria; DESIGN: Context, Architecture, Decisions, Risks; PLAN: Phases,
+Test Plan, Completion Criteria), and every heading must have at least one non-empty content
+line — heading parsing is fence-aware, so code fences never fake a heading. `shepherd docs init`
+scaffolds the docset idempotently (existing files are skipped, never overwritten);
+`shepherd docs check` validates it with JSON output and exit codes (0 pass · 1 problems ·
+3 usage/config), and with `docs.enabled: false` states the skip instead of silently passing.
+Problems classify as **missing**, **unreadable** (fail-closed error), or **malformed**.
+
+**Write-blocking policy.** While the docset is missing or malformed, a deterministic tool
+policy blocks `write_file`/`edit_file` on source/test-classified paths; the block feedback
+lists the docset problems and is fed back to the model. Writes under the docset directory are
+never blocked (no deadlock — the agent can always fix the docset), and non-write tools are
+never judged. The policy is judged after PreToolUse hooks and before the permission gate, and
+is stateless per call: the block lifts the moment the docset validates. `run_command` is not
+policed — the docs-conformance gate catches source changes at verification time.
+
+**Docs-conformance gate.** When docs are enabled, every gate run executes the mandated
+`docs-conformance` stage (never adaptively skipped, never counted in `configuredGates`): a
+docset structural check plus the spec-driven rule — code-kind files changed against the base
+ref (harness state filtered out) with no loaded change spec **fail**, with a reason naming
+`SHEPHERD_SPEC` or the `Spec: <id>` line in the PR description. Docs-only changes pass
+vacuously; an unreadable docset or a broken base ref errors → `needs-human`.
+
+**Prompt mandates.** When docs are enabled, the chat system prompt and the task-runner goal
+prompt carry the docs-first/test-driven mandate phrases, and `shepherd task "<goal>"` names a
+deterministic change-spec path derived from the goal (`.shepherd/specs/<goal-slug>.md`),
+instructing the agent to write it before touching code. When docs are disabled, all of it is
+dropped.
 
 ## Audit, overrides & hooks (M4)
 

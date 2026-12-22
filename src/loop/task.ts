@@ -25,6 +25,7 @@ import type {
   PermissionRule,
   SandboxConfig,
   SessionEvent,
+  ToolPolicy,
 } from "../types";
 import type { Provider } from "../providers";
 import type { ToolExecutor } from "../tools";
@@ -103,6 +104,12 @@ export interface TaskToolOptions {
   approval?: (request: ApprovalRequest) => Promise<boolean>;
   /** Forwarded as-is: subagent tool calls obey the same PreToolUse/PostToolUse policy. */
   toolHooks?: ToolHookConfig;
+  /**
+   * Forwarded as-is: the docs-driven tool policy reaches the subagent too —
+   * a delegate cannot write code the docset has not cleared. Policy is shared
+   * by reference, exactly like permission rules and tool hooks.
+   */
+  toolPolicy?: ToolPolicy;
   /**
    * Back-pressure cap: task delegations allowed per parent turn before the
    * tool refuses with a STOP message (default MAX_FANOUT_PER_TURN). The
@@ -224,6 +231,7 @@ export function createTaskTool(options: TaskToolOptions): TaskToolHandle {
         permissionMode: options.getMode(),
         ...(options.approval !== undefined ? { approval: options.approval } : {}),
         ...(options.toolHooks !== undefined ? { toolHooks: options.toolHooks } : {}),
+        ...(options.toolPolicy !== undefined ? { toolPolicy: options.toolPolicy } : {}),
       });
       let report = extractReport(childMessages);
       if (report === "") {

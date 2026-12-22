@@ -32,8 +32,9 @@
 
 import path from "node:path";
 import type Anthropic from "@anthropic-ai/sdk";
-import type { ApprovalRequest, CompactionMode, FixLoopConfig, HookEntry, PermissionMode, PermissionRule, QuestionRequest, SandboxConfig, SessionEvent } from "../types";
+import type { ApprovalRequest, CompactionMode, DocsConfig, FixLoopConfig, HookEntry, PermissionMode, PermissionRule, QuestionRequest, SandboxConfig, SessionEvent, ToolPolicy } from "../types";
 import { ConfigError, parsePermissionRules } from "../config";
+import { createDocsGate } from "../docs/enforce";
 import type { Provider } from "../providers";
 import type { ToolExecutor } from "../tools";
 import { workspaceTools } from "../tools";
@@ -48,7 +49,7 @@ import type { ToolHookConfig } from "../hooks/tools";
 import { createQuestionTool } from "./question";
 import { createTodoTool } from "./todo";
 import type { TodoItem } from "./todo";
-import { CHAT_SYSTEM_PROMPT } from "./prompt";
+import { CHAT_SYSTEM_PROMPT, docsMandate } from "./prompt";
 import { loadProjectContext } from "../context/agents";
 import { appendSessionEvent, sessionsDir } from "./persistence";
 import type { Skill } from "./skills";
@@ -121,6 +122,12 @@ export interface ChatSessionOptions {
    * stall the agent turn.
    */
   question?: (request: QuestionRequest) => Promise<string>;
+  /**
+   * Docs-driven development config (docs section). When enabled: the docs
+   * mandate joins the system prompt and a ToolPolicy blocks source/test writes
+   * while the docset is incomplete — forwarded to subagent delegates too.
+   */
+  docs?: DocsConfig;
 }
 
 /** Per-send guard defaults: one user task = one bounded budget. */
@@ -165,6 +172,13 @@ export class ChatSession {
   private readonly contextWindow: number;
   /** Full hook config (cwd + sandbox baked in) — governs session turns, subagent turns, and delegates. */
   private readonly toolHooks: ToolHookConfig | undefined;
+  /**
+   * Docs-driven tool policy (docs enforcement enabled): blocks write_file/
+   * edit_file on source/test paths while the docset is incomplete. Built once
+   * at construction — shared by reference with the task tool so delegates are
+   * governed by the same policy. Undefined when docs enforcement is off.
+   */
+  private readonly toolPolicy: ToolPolicy | undefined;
   /** Host-side view of the agent's todo list (set when the todo tool is added). */
   private todoGet: () => TodoItem[] = () => [];
   /** Clear hook for the todo list — reset() empties the checklist along with the messages. */
@@ -226,6 +240,10 @@ export class ChatSession {
       options.toolHooks !== undefined
         ? { ...options.toolHooks, cwd: options.cwd, sandbox: CHAT_SANDBOX }
         : undefined;
+    // Docs-driven enforcement (R3/R7): the ToolPolicy is built once here and
+    // shared by reference with the task tool, so subagent delegates are
+    // governed by the same docset rule. Undefined when docs enforcement is off.
+    this.toolPolicy = createDocsGate(options.cwd, options.docs);
     this.messages.push(...(options.resumeFrom?.messages ?? []));
 
     // AGENTS.md / CLAUDE.md discovery (M6): project context is injected under
@@ -242,7 +260,11 @@ export class ChatSession {
     const principles = loadPromotedPrinciples(options.cwd);
     const skills = options.skills ?? [];
     const catalog = buildSkillCatalog(skills);
+    const mandate = docsMandate(options.docs);
     const sections = [base];
+    // Docs-first / test-driven mandate (R7) — right after the persona, before
+    // project context: it governs how the agent works, not what it knows.
+    if (mandate !== null) sections.push(mandate);
     if (context.text !== "") sections.push(`# Project context (AGENTS.md / CLAUDE.md)\n${context.text}`);
     if (memory !== "")
       sections.push(
@@ -288,6 +310,7 @@ export class ChatSession {
         ...(this.onEvent !== undefined ? { onEvent: this.onEvent } : {}),
         ...(this.approval !== undefined ? { approval: this.approval } : {}),
         ...(this.toolHooks !== undefined ? { toolHooks: this.toolHooks } : {}),
+        ...(this.toolPolicy !== undefined ? { toolPolicy: this.toolPolicy } : {}),
       });
       // Back-pressure seam: send() resets the per-turn delegation counter.
       this.fanOutReset = taskTool.beginTurn;
@@ -398,6 +421,10 @@ export class ChatSession {
         // with cwd baked in at construction (the same config the task tool
         // forwards to subagent delegates).
         ...(this.toolHooks !== undefined ? { toolHooks: this.toolHooks } : {}),
+        // Docs-driven tool policy (same instance the task tool forwards):
+        // judged after hooks, before the permission gate — a blocked write
+        // never reaches approval.
+        ...(this.toolPolicy !== undefined ? { toolPolicy: this.toolPolicy } : {}),
       });
     } finally {
       // Portability: thinking blocks never survive into stored/resumable history.

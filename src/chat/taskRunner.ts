@@ -28,9 +28,12 @@ import type {
   SessionEvent,
   Evidence,
   GateVerdict,
+  DocsConfig,
   HookEntry,
   PermissionRule,
 } from "../types";
+import { docsMandate } from "./prompt";
+import { specIdForGoal } from "../specs/slug";
 import type { PipelineResult } from "../gates/pipeline";
 import type { Provider } from "../providers/types";
 import type { ToolExecutor } from "../tools/index";
@@ -116,6 +119,10 @@ export async function runAutonomousTask(options: TaskRunnerOptions): Promise<Tas
     ...(options.toolHooks !== undefined ? { toolHooks: options.toolHooks } : {}),
     ...(options.fanOutCap !== undefined ? { fanOutCap: options.fanOutCap } : {}),
     ...(options.contextWindow !== undefined ? { contextWindow: options.contextWindow } : {}),
+    // Docs-driven enforcement (R3/R7): the session builds the ToolPolicy and
+    // the system-prompt mandate from the same config section the goal prompt
+    // carries — delegates and turns are governed identically.
+    ...(options.config.docs !== undefined ? { docs: options.config.docs } : {}),
   });
   options.log(
     `task session: ${session.sessionId} (saved under .shepherd/sessions/ — resume with: shepherd chat --resume ${session.sessionId})`,
@@ -127,7 +134,11 @@ export async function runAutonomousTask(options: TaskRunnerOptions): Promise<Tas
   let stalls = 0;
   let lastIncompleteKey: string | null = null;
   let replyText = "";
-  let prompt = buildGoalPrompt(options.goal);
+  // R8: the change spec this task writes is named deterministically from the
+  // goal — cmdTask loads the same path at verification time (worktree), so
+  // both sides agree without coordinating.
+  const specId = specIdForGoal(options.goal);
+  let prompt = buildGoalPrompt(options.goal, options.config.docs, specId);
 
   for (;;) {
     // Turn cap — only reached when the checklist is still incomplete
@@ -266,9 +277,16 @@ function checklistKey(incomplete: TodoItem[]): string {
   return JSON.stringify(incomplete.map((t) => [t.content, t.status]));
 }
 
-/** First-turn prompt: the goal plus the autonomy contract. */
-function buildGoalPrompt(goal: string): string {
-  return `GOAL: ${goal}
+/**
+ * First-turn prompt: the goal plus the autonomy contract (plus the docs-driven
+ * mandate when docs enforcement is on — R7). When docs are enabled the prompt
+ * also names the change spec this task writes (R8): the slug is deterministic
+ * from the goal, and cmdTask loads the same path from the worktree at
+ * verification time — so the agent and the verifier agree without coordinating.
+ */
+function buildGoalPrompt(goal: string, docs: DocsConfig | undefined, specId: string): string {
+  const mandate = docsMandate(docs);
+  const base = `GOAL: ${goal}
 
 You are running unattended as Shepherd's autonomous task agent — there is no user watching to approve or answer. Work rules for this run:
 1. Decompose first: before making changes, call todo with the full checklist for this goal (each call REPLACES the whole list; exactly one item in_progress). If the goal is genuinely a single step, skip the checklist and state the completion criterion in your final reply.
@@ -277,6 +295,11 @@ You are running unattended as Shepherd's autonomous task agent — there is no u
 4. If something genuinely blocks the task (missing credentials, a decision only a human can make), record a blocker todo and state it plainly in your reply — do not spin on it.
 5. Verify before claiming done: run the project's tests/typecheck when available. Never weaken, delete, or skip tests or checks to make something pass.
 The host continues this task automatically while checklist items remain incomplete — make real progress each turn and end every turn with an accurate checklist.`;
+  if (mandate === null) return base;
+  const specLine =
+    `Change spec for this goal: write it to .shepherd/specs/${specId}.md BEFORE touching code — ` +
+    "completion verification loads it from the worktree, and code changes without a loaded spec fail docs-conformance.";
+  return `${base}\n\n${mandate}\n\n${specLine}`;
 }
 
 /** Continuation prompt: the remaining checklist, verbatim, plus a stall nudge. */

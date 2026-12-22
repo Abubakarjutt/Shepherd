@@ -6,11 +6,14 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { resolve } from "node:path";
+import { isAbsolute, resolve } from "node:path";
 import { COMMAND_ACTION, isBannedRuleResource } from "../permissions/policy";
 import { ADVANCED_TEST_KINDS, isTrivialCommand } from "../gates/commands";
+import { DEFAULT_DOCS_DIR, DOC_KINDS } from "../docs/docset";
 import type {
   AdvancedTestKind,
+  DocKind,
+  DocsConfig,
   HookEntry,
   McpServerConfig,
   PermissionRule,
@@ -47,6 +50,7 @@ const TOP_LEVEL_KEYS = new Set([
   "hooks",
   "sandbox",
   "enforcement",
+  "docs",
   "permissions",
   "fixLoop",
   "task",
@@ -73,6 +77,7 @@ const HOOK_ENTRY_KEYS = new Set(["command", "timeoutMs"]);
 const SANDBOX_KEYS = new Set(["mode", "image", "network", "timeoutMs"]);
 const FIXLOOP_KEYS = new Set(["enabled", "maxIterations", "loopWindow", "loopMaxRepeats", "tokenBudget", "wallClockTimeoutMs", "mutationProbe"]);
 const TASK_KEYS = new Set(["maxTurns", "tokenBudget", "wallClockTimeoutMs", "stallLimit", "verify"]);
+const DOCS_KEYS = new Set(["enabled", "dir", "require"]);
 const FANOUT_KEYS = new Set(["perTurn"]);
 const PERMISSION_KEYS = new Set(["action", "resource", "effect"]);
 const PROVIDER_KEYS = new Set(["apiKeyEnv", "baseUrl", "kind", "model", "contextWindow"]);
@@ -245,6 +250,51 @@ function asMapping(value: unknown, path: string): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
+/**
+ * Docs-driven development (R5): `dir` must be a safe repo-relative path — no
+ * absolute path, no ".." segments (the docset is resolved against the cwd; an
+ * escaping dir would point enforcement somewhere the config never stated).
+ */
+function validatedDocsDir(value: unknown, path: string): string {
+  if (typeof value !== "string" || value.trim() === "") {
+    throw new ConfigError(`${path}.dir: expected a non-empty string`);
+  }
+  const dir = value.trim();
+  if (isAbsolute(dir)) {
+    throw new ConfigError(`${path}.dir: "${dir}" must be a repo-relative path (absolute paths are not allowed)`);
+  }
+  if (dir.split(/[\\/]/).some((seg) => seg === "..")) {
+    throw new ConfigError(`${path}.dir: "${dir}" must not contain ".." segments`);
+  }
+  return dir;
+}
+
+/**
+ * Docs-driven development (R5): `require` must be a non-empty array over the
+ * CLOSED kind set (PRD/DESIGN/PLAN), no duplicates — modeled on
+ * validatedAdvancedKinds: an unknown or empty claim fails loudly at load
+ * instead of silently weakening enforcement.
+ */
+function validatedDocKinds(value: unknown, path: string): DocKind[] {
+  if (!Array.isArray(value) || value.length === 0) {
+    throw new ConfigError(
+      `${path}.require: expected a non-empty array of ${DOC_KINDS.join(", ")} (the docset kinds this project requires)`,
+    );
+  }
+  const valid: DocKind[] = [];
+  for (const k of value) {
+    const match = typeof k === "string" ? DOC_KINDS.find((v) => v === k) : undefined;
+    if (match === undefined) {
+      throw new ConfigError(`${path}.require: "${String(k)}" is not one of ${DOC_KINDS.join(", ")}`);
+    }
+    if (valid.includes(match)) {
+      throw new ConfigError(`${path}.require: duplicate kind "${match}"`);
+    }
+    valid.push(match);
+  }
+  return valid;
+}
+
 // ── Defaults ─────────────────────────────────────────────────────────────
 
 export function defaultConfig(): ShepherdConfig {
@@ -252,6 +302,9 @@ export function defaultConfig(): ShepherdConfig {
     gates: {},
     sandbox: { mode: "docker", network: "none", timeoutMs: 600_000 },
     enforcement: "report-only",
+    // Docs-driven development defaults (R1/R5): enforcement ON, docset in
+    // .shepherd/docs, all three kinds required.
+    docs: { enabled: true, dir: DEFAULT_DOCS_DIR, require: [...DOC_KINDS] },
     permissions: [],
     fixLoop: { enabled: true, maxIterations: 3, loopWindow: 10, loopMaxRepeats: 5 },
     task: { maxTurns: 12, tokenBudget: 2_000_000, wallClockTimeoutMs: 3_600_000, stallLimit: 3, verify: true },
@@ -545,6 +598,28 @@ export function validateConfig(raw: Record<string, unknown>, path = "<config>"):
     config.enforcement = raw.enforcement;
   }
 
+  // docs (docs-driven development enforcement, R5): enabled boolean, dir a
+  // safe repo-relative path, require a non-empty duplicate-free subset of the
+  // closed kind set. Defaults come from defaultConfig() (all three kinds).
+  if (raw.docs !== undefined) {
+    const rec = asMapping(raw.docs, `${path}:docs`);
+    assertKeys(rec, DOCS_KEYS, `${path}:docs`);
+    const dc = { ...(config.docs as DocsConfig) };
+    if (rec.enabled !== undefined) {
+      if (typeof rec.enabled !== "boolean") {
+        throw new ConfigError(`${path}:docs.enabled: expected a boolean`);
+      }
+      dc.enabled = rec.enabled;
+    }
+    if (rec.dir !== undefined) {
+      dc.dir = validatedDocsDir(rec.dir, `${path}:docs`);
+    }
+    if (rec.require !== undefined) {
+      dc.require = validatedDocKinds(rec.require, `${path}:docs`);
+    }
+    config.docs = dc;
+  }
+
   // permissions (ordered, last-match-wins — OpenCode semantics; rails in parsePermissionRules)
   if (raw.permissions !== undefined) {
     config.permissions = parsePermissionRules(raw.permissions, `${path}:permissions`);
@@ -809,6 +884,16 @@ gates:
 enforcement: report-only # DEFAULT — fail verdicts are reported, never auto-fixed.
                          # "enforce" is the explicit opt-in that runs the fix loop
                          # below on fail verdicts (and fails the CI workflow).
+
+# docs:                # docs-driven development enforcement — these DEFAULTS
+#                      # apply when the section is unset (enabled: true,
+#                      # dir: ".shepherd/docs", require: all three kinds).
+#                      # Uncomment to change:
+#   enabled: true              # false drops the docset checks, write policy,
+#                              # docs-conformance gate stage, and docs-first prompts
+#   dir: ".shepherd/docs"      # repo-relative docset directory (no absolute paths, no "..")
+#   require: ["PRD", "DESIGN", "PLAN"]  # required docset kinds (closed set, no duplicates)
+
 fixLoop:               # bounded auto-fix loop on fail verdicts (M2) — runs only
                        # when enforcement: enforce
   enabled: true

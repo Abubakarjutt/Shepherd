@@ -23,7 +23,12 @@ function makeRepo(configYaml: string): { dir: string; configPath: string } {
   const dir = mkdtempSync(join(tmpdir(), "shepherd-cli-"));
   tempDirs.push(dir);
   const configPath = join(dir, ".shepherd.yaml");
-  writeFileSync(configPath, configYaml);
+  // Docs enforcement is OFF in these fixtures unless the config states it:
+  // they test gate/verdict behavior, not the docs-driven policy (docs has its
+  // own suite below). Without this, the mandated docs-conformance stage fails
+  // every fixture that carries no docset.
+  const withDocs = configYaml.includes("docs:") ? configYaml : `${configYaml}\ndocs:\n  enabled: false\n`;
+  writeFileSync(configPath, withDocs);
   return { dir, configPath };
 }
 
@@ -321,7 +326,7 @@ async function makeGitRepo(): Promise<{ dir: string; configPath: string; baseSha
 
 test("aiReview enabled with no providers routes to needs-human (exit 2)", async () => {
   const { dir, configPath, baseSha } = await makeGitRepo();
-  writeFileSync(configPath, `gates:\n  aiReview:\n    enabled: true\n`);
+  writeFileSync(configPath, `gates:\n  aiReview:\n    enabled: true\ndocs:\n  enabled: false\n`);
   const env: Record<string, string | undefined> = { ...process.env, SHEPHERD_BASE_SHA: baseSha };
   delete env["SHEPHERD_SPEC"];
   const { exitCode, verdict } = await runGate(dir, configPath, [], env);
@@ -406,7 +411,11 @@ async function makeSpecRepo(
   await git(dir, "config", "user.email", "shepherd@test.local");
   await git(dir, "config", "user.name", "Shepherd Test");
   await git(dir, "config", "commit.gpgsign", "false");
-  writeFileSync(configPath, configYaml);
+  // Docs enforcement off unless the config states it — these fixtures test
+  // spec-conformance, and the mandated docs-conformance stage would otherwise
+  // fail them for carrying no docset.
+  const withDocs = configYaml.includes("docs:") ? configYaml : `${configYaml}\ndocs:\n  enabled: false\n`;
+  writeFileSync(configPath, withDocs);
   const specDir = join(dir, ".shepherd", "specs");
   mkdirSync(specDir, { recursive: true });
   writeFileSync(join(specDir, `${specId}.md`), specText);
@@ -952,4 +961,86 @@ test("usage help lists every dispatched command (COMMANDS/HELP drift guard)", as
   for (const cmd of commands) {
     expect(stderr, `HELP is missing "shepherd ${cmd}"`).toContain(`shepherd ${cmd}`);
   }
+});
+
+// ── Docs-driven development (R6): shepherd docs init|check ──────────────
+
+const DOCS_ON_CONFIG = `gates:\n  tests:\n    command: "exit 0"\ndocs:\n  enabled: true\n`;
+const DOCS_OFF_CONFIG = `gates:\n  tests:\n    command: "exit 0"\ndocs:\n  enabled: false\n`;
+
+test("docs init scaffolds the docset; reruns skip existing files and never overwrite", async () => {
+  const { dir, configPath } = makeRepo(DOCS_ON_CONFIG);
+  const r1 = await runCli(["docs", "init", "--cwd", dir, "--config", configPath]);
+  expect(r1.exitCode).toBe(EXIT_CODES.pass);
+  const j1 = JSON.parse(r1.stdout);
+  expect(j1.ok).toBe(true);
+  expect(j1.created).toEqual([".shepherd/docs/PRD.md", ".shepherd/docs/DESIGN.md", ".shepherd/docs/PLAN.md"]);
+  expect(j1.skipped).toEqual([]);
+  for (const kind of ["PRD", "DESIGN", "PLAN"]) {
+    expect(readFileSync(join(dir, ".shepherd", "docs", `${kind}.md`), "utf8")).toContain("## ");
+  }
+  // Rerun: existing files are skipped; user content is preserved (never overwritten).
+  writeFileSync(join(dir, ".shepherd", "docs", "PRD.md"), "# PRD — mine\n");
+  const r2 = await runCli(["docs", "init", "--cwd", dir, "--config", configPath]);
+  expect(r2.exitCode).toBe(EXIT_CODES.pass);
+  const j2 = JSON.parse(r2.stdout);
+  expect(j2.created).toEqual([]);
+  expect(j2.skipped).toEqual([".shepherd/docs/PRD.md", ".shepherd/docs/DESIGN.md", ".shepherd/docs/PLAN.md"]);
+  expect(readFileSync(join(dir, ".shepherd", "docs", "PRD.md"), "utf8")).toBe("# PRD — mine\n");
+});
+
+test("docs check passes on a scaffolded docset (exit 0, JSON ok + kinds)", async () => {
+  const { dir, configPath } = makeRepo(DOCS_ON_CONFIG);
+  await runCli(["docs", "init", "--cwd", dir, "--config", configPath]);
+  const { exitCode, stdout, stderr } = await runCli(["docs", "check", "--cwd", dir, "--config", configPath]);
+  expect(exitCode).toBe(EXIT_CODES.pass);
+  const j = JSON.parse(stdout);
+  expect(j.ok).toBe(true);
+  expect(j.dir).toBe(".shepherd/docs");
+  expect(j.kinds).toEqual(["PRD", "DESIGN", "PLAN"]);
+  expect(stderr).toContain("docset well-formed");
+});
+
+test("docs check fails on a malformed docset (exit 1, problems on stderr + JSON)", async () => {
+  const { dir, configPath } = makeRepo(DOCS_ON_CONFIG);
+  await runCli(["docs", "init", "--cwd", dir, "--config", configPath]);
+  // Gut the PRD: headings present but empty → malformed.
+  writeFileSync(join(dir, ".shepherd", "docs", "PRD.md"), "# PRD\n\n## Problem\n\n## Goals\n\n## Non-Goals\n\n## Success Criteria\n");
+  const { exitCode, stdout, stderr } = await runCli(["docs", "check", "--cwd", dir, "--config", configPath]);
+  expect(exitCode).toBe(EXIT_CODES.fail);
+  const j = JSON.parse(stdout);
+  expect(j.ok).toBe(false);
+  expect(j.problems).toHaveLength(4); // all four PRD headings have no content
+  for (const p of j.problems) {
+    expect(p.type).toBe("malformed");
+    expect(p.kind).toBe("PRD");
+  }
+  expect(stderr).toContain("[malformed] PRD");
+  expect(stderr).toContain("has no content");
+});
+
+test("docs check with docs.enabled false → stated skip (exit 0), never a silent pass", async () => {
+  const { dir, configPath } = makeRepo(DOCS_OFF_CONFIG);
+  const { exitCode, stdout, stderr } = await runCli(["docs", "check", "--cwd", dir, "--config", configPath]);
+  expect(exitCode).toBe(EXIT_CODES.pass);
+  expect(JSON.parse(stdout)).toEqual({ ok: true, skipped: true, reason: "docs enforcement disabled" });
+  expect(stderr).toContain("docs enforcement disabled");
+});
+
+test("docs init works even with docs enforcement disabled — scaffolding is unconditional", async () => {
+  const { dir, configPath } = makeRepo(DOCS_OFF_CONFIG);
+  const { exitCode, stdout } = await runCli(["docs", "init", "--cwd", dir, "--config", configPath]);
+  expect(exitCode).toBe(EXIT_CODES.pass);
+  expect(JSON.parse(stdout).created).toHaveLength(3);
+});
+
+test("docs with missing/invalid subcommand → usage exit 3, stdout stays empty", async () => {
+  const missing = await runCli(["docs"]);
+  expect(missing.exitCode).toBe(EXIT_CONFIG_ERROR);
+  expect(missing.stdout).toBe("");
+  expect(missing.stderr).toContain("usage: shepherd docs");
+  const invalid = await runCli(["docs", "bogus"]);
+  expect(invalid.exitCode).toBe(EXIT_CONFIG_ERROR);
+  expect(invalid.stdout).toBe("");
+  expect(invalid.stderr).toContain("usage: shepherd docs");
 });

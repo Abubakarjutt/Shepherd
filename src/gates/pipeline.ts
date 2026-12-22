@@ -22,6 +22,10 @@
  * change spec is loaded (SHEPHERD_SPEC or a `Spec:` line extracted from the
  * PR description), contributes no configuredGates count, and is never
  * adaptively skipped. Without a spec it contributes skip evidence.
+ *
+ * Docs-driven development (R4): docs-conformance is MANDATED whenever docs
+ * enforcement is enabled — it runs no commands, is never adaptively skipped,
+ * and never counts toward configuredGates. Disabled → skip evidence.
  */
 
 import { ADVANCED_TEST_KINDS, isTrivialCommand } from "./commands";
@@ -31,6 +35,7 @@ import { coverageStage } from "./stages/coverage";
 import { runtimeStage } from "./stages/runtime";
 import { securityStage } from "./stages/security";
 import { specConformanceStage } from "./stages/specconformance";
+import { docsConformanceStage } from "./stages/docs";
 import { adaptivelySkipped, selectChangeShape } from "./selection";
 import type { Spec } from "../specs/parser";
 import type { Evidence, GateStageId, SandboxConfig, ShepherdConfig } from "../types";
@@ -330,6 +335,27 @@ export async function runConfiguredGates(options: PipelineOptions): Promise<Pipe
       details: {
         reason: "change spec not loaded — set SHEPHERD_SPEC or add a `Spec: <id>` line to the PR description",
       },
+    });
+  }
+
+  // Docs-driven development (R4): mandated docs-conformance stage — docset
+  // structure + the spec-driven rule over code-kind changed files. Runs on
+  // EVERY gate run when docs enforcement is enabled: never adaptively skipped
+  // (it runs no commands) and never counted toward configuredGates.
+  const docs = config.docs;
+  if (docs !== undefined && docs.enabled) {
+    log(`▶ docs-conformance: ${docs.dir}`);
+    const ev = await docsConformanceStage({ cwd, docs, ...(baseRef !== undefined ? { baseRef } : {}), spec });
+    evidence.push(ev);
+    const problems = typeof ev.details?.problemCount === "number" ? ev.details.problemCount : 0;
+    const codeFiles = typeof ev.details?.codeFileCount === "number" ? ev.details.codeFileCount : 0;
+    log(`  ${ev.status} · ${problems} docset problem(s) · ${codeFiles} code file(s) · ${ev.durationMs}ms`);
+  } else {
+    evidence.push({
+      stage: "docs-conformance",
+      status: "skip",
+      durationMs: 0,
+      details: { reason: "docs enforcement not enabled in config (docs.enabled)" },
     });
   }
 

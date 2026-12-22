@@ -23,7 +23,7 @@
  */
 
 import type Anthropic from "@anthropic-ai/sdk";
-import type { ApprovalRequest, PermissionMode, PermissionRule, SessionEvent } from "../types";
+import type { ApprovalRequest, PermissionMode, PermissionRule, SessionEvent, ToolPolicy } from "../types";
 import type { Provider } from "../providers";
 import { ProviderError } from "../providers";
 import type { ToolExecutor } from "../tools";
@@ -64,6 +64,10 @@ export interface AgentTurnOptions {
   onDelta?: (text: string) => void;
   /** Per-tool hooks (PreToolUse/PostToolUse) — Claude Code-compatible; pre-tool-use is fail-closed. */
   toolHooks?: ToolHookConfig;
+  /** Deterministic tool policy (docs-driven enforcement, R3): judged AFTER
+   *  PreToolUse hooks (on the final merged input/resource) and BEFORE the
+   *  permission gate. null = allow; a string = block reason fed back to the model. */
+  toolPolicy?: ToolPolicy;
   /** Measured context tokens: provider-reported usage (input + cache tokens) after each step. */
   onUsage?: (usage: Anthropic.Beta.BetaUsage) => void;
   /** Mid-turn compaction seam: runs between loop iterations, after tool results are appended. */
@@ -95,7 +99,7 @@ const now = (): string => new Date().toISOString();
 export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurnResult> {
   const {
     provider, system, messages, tools, permissions, guards, runId, sessionId, onEvent,
-    interactive, permissionMode, approval, onDelta, toolHooks, onUsage, onContextPressure,
+    interactive, permissionMode, approval, onDelta, toolHooks, toolPolicy, onUsage, onContextPressure,
   } = options;
   const maxRetries = options.maxConsecutiveRetries ?? 2;
   const toolDefs: Anthropic.Beta.BetaTool[] = tools.map((t) => t.definition);
@@ -210,6 +214,7 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
               mode: permissionMode,
               approval,
               ...(toolHooks !== undefined ? { toolHooks } : {}),
+              ...(toolPolicy !== undefined ? { toolPolicy } : {}),
               sessionId,
             }),
           );
@@ -251,6 +256,8 @@ async function executeToolCall(
     approval?: (request: ApprovalRequest) => Promise<boolean>;
     /** Per-tool hook config (cwd + sandbox come from the caller's execution context). */
     toolHooks?: ToolHookConfig;
+    /** Deterministic tool policy (docs-driven enforcement) — judged after hooks, before the permission gate. */
+    toolPolicy?: ToolPolicy;
     /** Session id handed to hooks via stdin. */
     sessionId: string;
   },
@@ -349,6 +356,20 @@ async function executeToolCall(
       }
     }
     if (pre.additionalContext !== undefined) preContext = pre.additionalContext;
+  }
+
+  // ── Tool policy (docs-driven enforcement, R3) ──────────────────────────
+  // Judged AFTER PreToolUse hooks — rewrites merged into `input` and `resource`
+  // recomputed above, so the policy sees the final form — and BEFORE the
+  // permission gate. A blocked call comes back as an is_error result with the
+  // same denial-feedback pattern the permission gate uses.
+  const policy = execCtx?.toolPolicy;
+  if (policy !== undefined) {
+    const policyBlock = policy.judge(block.name, resource);
+    if (policyBlock !== null) {
+      onEvent?.({ type: "tool.result", runId, tool: block.name, ok: false, at: now() });
+      return errorResult(block.id, policyBlock);
+    }
   }
 
   // Permission gate before execution (policy-as-config; unattended ask→deny,

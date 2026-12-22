@@ -11,7 +11,7 @@
  * 3 config/internal/usage error.
  */
 
-import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type Anthropic from "@anthropic-ai/sdk";
 import { appendOverride, findOverride, isValidSha, loadOverrides } from "./ci/overrides";
@@ -48,6 +48,8 @@ import {
   type AblationCondition,
 } from "./evals/ablation";
 import { CONFIG_TEMPLATE, ConfigError, DEFAULT_CONFIG_PATH, GLOBAL_CONFIG_TEMPLATE, globalConfigPath, loadConfig } from "./config";
+import { checkDocSet } from "./docs/validate";
+import { docsetPath, requiredKinds, scaffoldDoc } from "./docs/docset";
 import { detectBaseRef } from "./gates/diff";
 import { checkGateFloor, countConfiguredGates, runConfiguredGates } from "./gates/pipeline";
 import type { PipelineResult } from "./gates/pipeline";
@@ -64,6 +66,7 @@ import type { ToolExecutor } from "./tools";
 import { isValidRunId, latestRunId, readRollout, Rollout, runsDir } from "./sessions/rollout";
 import { loadSpec } from "./specs/loader";
 import { specLine, SpecError } from "./specs/parser";
+import { specIdForGoal } from "./specs/slug";
 import type { Spec } from "./specs/parser";
 import type {
   Evidence,
@@ -80,7 +83,7 @@ import type {
 /** Every command the CLI dispatches — the single source of truth: the CliOptions
  * cmd union, parseArgs, and the runner table all key off this list, so adding a
  * command is one edit here (the `Command` type then forces the runner entry). */
-const COMMANDS = ["gate", "init", "override", "audit", "chat", "task", "index", "lint-skills", "retro", "ablate", "eval"] as const;
+const COMMANDS = ["gate", "init", "override", "audit", "chat", "task", "index", "docs", "lint-skills", "retro", "ablate", "eval"] as const;
 type Command = (typeof COMMANDS)[number];
 
 interface CliOptions {
@@ -165,6 +168,14 @@ Usage:
                              changed files re-parse — or check its freshness for CI
                              (exit 3 when stale/missing). The chat/fix tools query it
                              via find_code / file_api / trace_calls / repo_map.
+  shepherd docs <init|check>
+                             docs-driven development: init scaffolds the docset
+                             (PRD/DESIGN/PLAN under docs.dir — idempotent, never
+                             overwrites existing docs); check validates the docset
+                             structure (required headings with content). JSON report
+                             on stdout. Exit 0 pass · 1 docset problems · 3
+                             usage/config error. docs.enabled: false → check skips
+                             (exit 0, stated).
   shepherd lint-skills
                              lint every discovered skill (builtin + workspace + Claude
                              Code): checkable completion criteria (never durations),
@@ -274,6 +285,10 @@ audit flags:
 
 index flags:
   --cwd <path>        repository root (default: .)
+
+docs flags:
+  --cwd <path>        repository root (default: .)
+  --config <path>     config file (default: .shepherd.yaml, global fallback)
 
 lint-skills flags:
   --cwd <path>        repository root (default: .)
@@ -1297,6 +1312,93 @@ async function cmdIndex(opts: CliOptions, positional: string[]): Promise<void> {
   console.log(JSON.stringify({ ok: true, fresh: report.fresh, indexedFiles: report.indexedFiles }));
 }
 
+// ── docs ─────────────────────────────────────────────────────────────────
+
+/**
+ * Docs-driven development CLI (R6): `shepherd docs init|check`.
+ *
+ *  · init   — idempotent scaffold: creates the docset directory and writes a
+ *             scaffold for every required kind that does not exist yet. Existing
+ *             docs are NEVER overwritten (the docset is the project's own prose —
+ *             a scaffold run must not clobber it).
+ *  · check  — structural validation (checkDocSet): every required kind's file
+ *             exists, decodes, and carries each required heading with content.
+ *             docs.enabled: false → skip, stated (exit 0) — the CLI respects the
+ *             config like the gate pipeline does.
+ *
+ * JSON report on stdout (pipeable); human logs on stderr. Exit 0 pass ·
+ * 1 docset problems · 3 usage/config error.
+ */
+async function cmdDocs(opts: CliOptions, positional: string[]): Promise<void> {
+  const sub = positional[0];
+  if (sub !== "init" && sub !== "check") {
+    log("usage: shepherd docs <init|check> [--cwd <path>] [--config <path>]");
+    process.exit(EXIT_CONFIG_ERROR);
+  }
+  const cwd = resolve(opts.cwd ?? process.cwd());
+  let config: ShepherdConfig;
+  try {
+    config = loadConfig(opts.config, cwd);
+  } catch (err) {
+    log(`config error: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(EXIT_CONFIG_ERROR);
+  }
+  const docs = config.docs;
+  if (docs === undefined) {
+    // loadConfig always fills docs defaults via defaultConfig() — reaching here
+    // means a hand-built config object, which the CLI never produces. Fail
+    // loudly rather than guessing a docset location.
+    log("docs config missing — run `shepherd init` (the docs section ships with the defaults)");
+    process.exit(EXIT_CONFIG_ERROR);
+  }
+
+  if (sub === "init") {
+    const dirAbs = resolve(cwd, docs.dir);
+    const created: string[] = [];
+    const skipped: string[] = [];
+    try {
+      mkdirSync(dirAbs, { recursive: true });
+      for (const kind of requiredKinds(docs)) {
+        const rel = `${docs.dir}/${kind}.md`;
+        const abs = docsetPath(cwd, docs.dir, kind);
+        if (existsSync(abs)) {
+          skipped.push(rel);
+          continue;
+        }
+        writeFileSync(abs, scaffoldDoc(kind), "utf8");
+        created.push(rel);
+      }
+    } catch (err) {
+      log(`docs init failed: ${err instanceof Error ? err.message : String(err)}`);
+      process.exit(EXIT_CONFIG_ERROR);
+    }
+    log(
+      created.length > 0
+        ? `docset scaffolded: ${created.join(", ")} (${skipped.length} existing file(s) untouched)`
+        : `docset already scaffolded — nothing created (${skipped.length} file(s) untouched)`,
+    );
+    console.log(JSON.stringify({ ok: true, dir: docs.dir, created, skipped }));
+    process.exit(EXIT_CODES.pass);
+  }
+
+  // check — docs.enabled false is a stated skip, not a silent pass (R6).
+  if (!docs.enabled) {
+    log("docs enforcement disabled (docs.enabled: false) — nothing to check");
+    console.log(JSON.stringify({ ok: true, skipped: true, reason: "docs enforcement disabled" }));
+    process.exit(EXIT_CODES.pass);
+  }
+  const result = checkDocSet(cwd, docs);
+  if (!result.ok) {
+    for (const p of result.problems) log(`  [${p.type}] ${p.kind}: ${p.detail}`);
+    log(`docs check: ${result.problems.length} problem(s) in ${docs.dir}/ — run \`shepherd docs init\` to scaffold`);
+    console.log(JSON.stringify({ ok: false, dir: docs.dir, problems: result.problems }));
+    process.exit(EXIT_CODES.fail);
+  }
+  log(`docs check: docset well-formed (${requiredKinds(docs).join(", ")} in ${docs.dir}/)`);
+  console.log(JSON.stringify({ ok: true, dir: docs.dir, kinds: requiredKinds(docs) }));
+  process.exit(EXIT_CODES.pass);
+}
+
 /** Interactive TUI — requires a TTY. ink/react load via dynamic import so the gate path stays fast. */
 async function cmdChat(opts: CliOptions): Promise<void> {
   const cwd = resolve(opts.cwd ?? process.cwd());
@@ -1327,6 +1429,9 @@ async function cmdChat(opts: CliOptions): Promise<void> {
     mcpNotes: mcp.notes,
     ...(config.fanOut?.perTurn !== undefined ? { fanOutCap: config.fanOut.perTurn } : {}),
     ...(toolHooks !== undefined ? { toolHooks } : {}),
+    // Docs-driven enforcement (R3/R7): the mandate + write policy reach every
+    // session the TUI builds (fresh and resumed alike).
+    ...(config.docs !== undefined ? { docs: config.docs } : {}),
   });
   await instance.waitUntilExit();
   await stopMcpServers(mcp.clients);
@@ -1356,6 +1461,8 @@ async function cmdChatPrint(opts: CliOptions): Promise<void> {
     extraTools: mcp.extraTools,
     ...(config.fanOut?.perTurn !== undefined ? { fanOutCap: config.fanOut.perTurn } : {}),
     ...(toolHooks !== undefined ? { toolHooks } : {}),
+    // Docs-driven enforcement (R3/R7) — same config section the TUI path carries.
+    ...(config.docs !== undefined ? { docs: config.docs } : {}),
   });
   log(`session: ${session.sessionId} (saved under .shepherd/sessions/ — resume with --resume ${session.sessionId})`);
   const result = await session.send(text);
@@ -1404,9 +1511,15 @@ async function cmdTask(opts: CliOptions): Promise<void> {
     ...(config.sandbox?.timeoutMs !== undefined ? { timeoutMs: config.sandbox.timeoutMs } : {}),
   };
   const verifying = !opts.noVerify && config.task.verify;
+  // R8: the change spec this task writes is named deterministically from the
+  // goal — the same slug the goal prompt tells the agent to write to. Loaded
+  // from the worktree at verification time (the agent writes it during the run).
+  const specId = specIdForGoal(goal);
+  const docsEnabled = config.docs !== undefined && config.docs.enabled;
   log(
     `shepherd task · cwd ${cwd} · bounds: ${config.task.maxTurns} turns / ` +
-      `${config.task.tokenBudget} tokens / ${config.task.wallClockTimeoutMs}ms wall clock / stall limit ${config.task.stallLimit}`,
+      `${config.task.tokenBudget} tokens / ${config.task.wallClockTimeoutMs}ms wall clock / stall limit ${config.task.stallLimit}` +
+      (docsEnabled ? ` · change spec: .shepherd/specs/${specId}.md` : ""),
   );
   const { runAutonomousTask } = await import("./chat/taskRunner");
   const result = await runAutonomousTask({
@@ -1424,14 +1537,31 @@ async function cmdTask(opts: CliOptions): Promise<void> {
     ...(skills.length > 0 ? { skills } : {}),
     ...(verifying
       ? {
-          verifyGates: () =>
-            runConfiguredGates({
+          verifyGates: async () => {
+            // Docs-driven (R4/R8): with docs enforcement on, code changes are
+            // verified against the change spec named from the goal. Load it
+            // from the worktree — the agent writes it during the run. A missing
+            // or unparseable spec stays null (fail-closed: docs-conformance then
+            // fails code changes without a spec, stating why).
+            let spec: Spec | null = null;
+            if (docsEnabled) {
+              const loaded = await loadSpec(cwd, specId);
+              if (loaded.ok) {
+                spec = loaded.loaded.spec;
+                log(`change spec loaded: ${spec.id} (.shepherd/specs/${spec.id}.md — worktree)`);
+              } else {
+                log(`change spec '${specId}' not loaded (${loaded.error}) — docs-conformance fails code changes without it`);
+              }
+            }
+            return runConfiguredGates({
               config,
               sandbox,
               cwd,
               log,
+              spec,
               ...(base !== null ? { baseRef: base.ref } : {}),
-            }),
+            });
+          },
         }
       : {}),
   });
@@ -1934,6 +2064,7 @@ const RUNNERS: Record<Command, (opts: CliOptions) => Promise<void> | void> = {
   override: (opts) => cmdOverride(opts, opts.positional ?? []),
   audit: cmdAudit,
   index: (opts) => cmdIndex(opts, opts.positional ?? []),
+  docs: (opts) => cmdDocs(opts, opts.positional ?? []),
   "lint-skills": cmdLintSkills,
   retro: cmdRetro,
   ablate: cmdAblate,

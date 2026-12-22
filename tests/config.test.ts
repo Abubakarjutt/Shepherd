@@ -681,3 +681,66 @@ test("neither project nor global config → ConfigError pointing at both fixes",
   await rm(projectDir, { recursive: true, force: true });
   await rm(homeDir, { recursive: true, force: true });
 });
+// ── Docs-driven development (R5): docs config section ───────────────────
+
+const MINIMAL_GATES = `gates:\n  tests:\n    command: "exit 0"\n`;
+
+test("docs defaults: enforcement ON, .shepherd/docs, all three kinds required", async () => {
+  const p = await writeConfig("docs-defaults.yaml", MINIMAL_GATES);
+  const c = loadConfig(p);
+  expect(c.docs).toEqual({ enabled: true, dir: ".shepherd/docs", require: ["PRD", "DESIGN", "PLAN"] });
+});
+
+test("docs section parses: enabled false, custom dir, require subset", async () => {
+  const p = await writeConfig(
+    "docs-custom.yaml",
+    `${MINIMAL_GATES}docs:\n  enabled: false\n  dir: "docs/design"\n  require: ["PRD", "PLAN"]\n`,
+  );
+  const c = loadConfig(p);
+  expect(c.docs).toEqual({ enabled: false, dir: "docs/design", require: ["PRD", "PLAN"] });
+});
+
+test("docs.enabled non-boolean → ConfigError", async () => {
+  const p = await writeConfig("docs-enabled.yaml", `${MINIMAL_GATES}docs:\n  enabled: "yes"\n`);
+  expect(() => loadConfig(p)).toThrow(/docs\.enabled: expected a boolean/);
+});
+
+test("docs.dir absolute path → ConfigError (docset is resolved against the cwd)", async () => {
+  const p = await writeConfig("docs-abs.yaml", `${MINIMAL_GATES}docs:\n  dir: "/etc/passwd.d"\n`);
+  expect(() => loadConfig(p)).toThrow(/must be a repo-relative path/);
+});
+
+test("docs.dir with a '..' segment → ConfigError (an escaping dir would point enforcement elsewhere)", async () => {
+  const p = await writeConfig("docs-dotdot.yaml", `${MINIMAL_GATES}docs:\n  dir: "../elsewhere"\n`);
+  expect(() => loadConfig(p)).toThrow(/must not contain "\.\." segments/);
+});
+
+test("docs.dir empty → ConfigError", async () => {
+  const p = await writeConfig("docs-empty.yaml", `${MINIMAL_GATES}docs:\n  dir: ""\n`);
+  expect(() => loadConfig(p)).toThrow(/docs\.dir: expected a non-empty string/);
+});
+
+test("docs.require empty array → ConfigError (checking nothing would be a silent pass)", async () => {
+  const p = await writeConfig("docs-require-empty.yaml", `${MINIMAL_GATES}docs:\n  require: []\n`);
+  expect(() => loadConfig(p)).toThrow(/docs\.require: expected a non-empty array/);
+});
+
+test("docs.require unknown kind → ConfigError (closed set: typos fail loudly, never weaken enforcement)", async () => {
+  const p = await writeConfig("docs-require-bad.yaml", `${MINIMAL_GATES}docs:\n  require: ["PRD", "README"]\n`);
+  expect(() => loadConfig(p)).toThrow(/docs\.require: "README" is not one of PRD, DESIGN, PLAN/);
+});
+
+test("docs.require duplicate kind → ConfigError", async () => {
+  const p = await writeConfig("docs-require-dup.yaml", `${MINIMAL_GATES}docs:\n  require: ["PRD", "PRD"]\n`);
+  expect(() => loadConfig(p)).toThrow(/docs\.require: duplicate kind "PRD"/);
+});
+
+test("docs.require non-array → ConfigError", async () => {
+  const p = await writeConfig("docs-require-scalar.yaml", `${MINIMAL_GATES}docs:\n  require: "PRD"\n`);
+  expect(() => loadConfig(p)).toThrow(/docs\.require: expected a non-empty array/);
+});
+
+test("unknown docs key → ConfigError (strict: typos must not silently disable enforcement)", async () => {
+  const p = await writeConfig("docs-typo.yaml", `${MINIMAL_GATES}docs:\n  enbled: true\n`);
+  expect(() => loadConfig(p)).toThrow(/docs: unknown key "enbled"/);
+});

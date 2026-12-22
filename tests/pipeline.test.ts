@@ -7,7 +7,7 @@
  */
 
 import { test, expect, afterAll } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { checkGateFloor, countConfiguredGates, runConfiguredGates } from "../src/gates/pipeline";
@@ -19,8 +19,25 @@ afterAll(() => rmSync(cleanDir, { recursive: true, force: true }));
 
 const sandbox = { mode: "local" as const, network: "none" as const };
 
-function configWith(gates: ShepherdConfig["gates"]): ShepherdConfig {
-  return { ...defaultConfig(), gates, sandbox };
+function configWith(gates: ShepherdConfig["gates"], docs?: ShepherdConfig["docs"]): ShepherdConfig {
+  return { ...defaultConfig(), gates, sandbox, ...(docs !== undefined ? { docs } : {}) };
+}
+
+/** Docs enforcement off — fixtures testing other features keep the pre-docs behavior. */
+const DOCS_OFF: ShepherdConfig["docs"] = { enabled: false, dir: ".shepherd/docs", require: ["PRD", "DESIGN", "PLAN"] };
+
+/** A valid docset (every required heading with content) — untracked harness state. */
+function writeDocset(dir: string): void {
+  const headings: Record<string, string[]> = {
+    PRD: ["Problem", "Goals", "Non-Goals", "Success Criteria"],
+    DESIGN: ["Context", "Architecture", "Decisions", "Risks"],
+    PLAN: ["Phases", "Test Plan", "Completion Criteria"],
+  };
+  mkdirSync(join(dir, ".shepherd/docs"), { recursive: true });
+  for (const [kind, hs] of Object.entries(headings)) {
+    const body = hs.map((h) => `## ${h}\n\ncontent.\n`).join("\n");
+    writeFileSync(join(dir, ".shepherd/docs", `${kind}.md`), `# ${kind}\n\n${body}`);
+  }
 }
 
 function byStage(evidence: Evidence[]): Record<string, Evidence> {
@@ -64,18 +81,21 @@ test("security stage runs on a clean workspace and counts as configured", async 
 });
 
 test("zero configured gates → zero configured, skip evidence for every mandated category", async () => {
-  const result = await runConfiguredGates({ config: configWith({}), sandbox, cwd: cleanDir, log: () => {} });
+  const result = await runConfiguredGates({ config: configWith({}, DOCS_OFF), sandbox, cwd: cleanDir, log: () => {} });
   expect(result.configuredGates).toBe(0);
   // Every mandated gate category contributes skip evidence — the verdict shows
   // each was considered, and "verified nothing" stays distinguishable. A8:
   // spec-conformance joins the mandated categories (spec-driven; without a
   // spec it skips with its own reason and never counts toward configuredGates).
-  expect(result.evidence.length).toBe(5);
+  // Docs-driven (R4): docs-conformance joins the mandated categories — disabled
+  // → skip with its own reason, never counted toward configuredGates.
+  expect(result.evidence.length).toBe(6);
   expect(result.evidence.map((e) => e.stage)).toEqual([
     "runtime",
     "security",
     "coverage",
     "spec-conformance",
+    "docs-conformance",
     "ai-review",
   ]);
   for (const ev of result.evidence) {
@@ -87,6 +107,8 @@ test("zero configured gates → zero configured, skip evidence for every mandate
   }
   const conf = result.evidence.find((e) => e.stage === "spec-conformance");
   expect(JSON.stringify(conf?.details?.reason)).toContain("change spec not loaded");
+  const docsEv = result.evidence.find((e) => e.stage === "docs-conformance");
+  expect(JSON.stringify(docsEv?.details?.reason)).toContain("docs enforcement not enabled");
 });
 
 // ── M3: coverage + ai-review wiring ─────────────────────────────────────
@@ -358,6 +380,9 @@ async function makeShapeRepo(change: "docs" | "code"): Promise<{ dir: string; ba
   }
   await git(dir, "add", ".");
   await git(dir, "commit", "-m", "change");
+  // A valid docset (untracked harness state): docs-conformance's structure check
+  // passes, and .shepherd/** is filtered out of the code-kind changed-file count.
+  writeDocset(dir);
   return { dir, baseSha };
 }
 
@@ -398,6 +423,12 @@ test("docs-only change: tests + security run (the floor), every code gate adapti
   expect(logs.some((l) => l.startsWith("▶ runtime: skipped"))).toBe(true);
   // The skipped gates' commands never ran — no fail evidence from them.
   expect(result.evidence.some((e) => e.status === "fail")).toBe(false);
+  // Docs-driven (R4): docs-conformance is MANDATED — it runs even when every
+  // code gate adaptively skips (it runs no commands), passes vacuously on a
+  // docs-only change, and never counts toward configuredGates (still 9).
+  expect(stages["docs-conformance"]?.status).toBe("pass");
+  expect(stages["docs-conformance"]?.details?.codeFileCount).toBe(0);
+  expect(logs.some((l) => l.startsWith("▶ docs-conformance:"))).toBe(true);
 });
 
 test("code change: every configured gate runs — no adaptive skips", async () => {
@@ -452,4 +483,34 @@ test("no baseRef → shape unknown: no adaptive skips (backward compatible)", as
   expect(stages["lint"]?.status).toBe("fail"); // ran despite docs-unfriendly config
   expect(logs.some((l) => l.startsWith("▶ selection: unknown"))).toBe(true);
   expect(result.evidence.some((e) => String(e.details?.reason ?? "").includes("adaptive"))).toBe(false);
+});
+// ── Docs-driven development (R4): mandated docs-conformance wiring ────────
+
+test("docs disabled → docs-conformance contributes skip evidence and never counts as configured", async () => {
+  const result = await runConfiguredGates({
+    config: configWith({ tests: { command: "bun --version" }, security: { enabled: true } }, DOCS_OFF),
+    sandbox,
+    cwd: cleanDir,
+    log: () => {},
+  });
+  expect(result.configuredGates).toBe(2); // tests + security only — docs-conformance never counts
+  const docsEv = result.evidence.find((e) => e.stage === "docs-conformance");
+  expect(docsEv?.status).toBe("skip");
+  expect(JSON.stringify(docsEv?.details?.reason)).toContain("docs enforcement not enabled");
+});
+
+test("docs enabled without a base ref → docs-conformance errors fail-closed (valid docset, changed files uncomputable)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "shepherd-pipeline-docs-"));
+  repoDirs.push(dir);
+  writeDocset(dir);
+  const result = await runConfiguredGates({
+    config: configWith({ tests: { command: "bun --version" } }),
+    sandbox,
+    cwd: dir,
+    log: () => {},
+  });
+  const docsEv = result.evidence.find((e) => e.stage === "docs-conformance");
+  expect(docsEv?.status).toBe("error");
+  expect(JSON.stringify(docsEv?.details?.reason)).toContain("base ref required");
+  expect(result.configuredGates).toBe(1); // docs-conformance never counts toward configured gates
 });

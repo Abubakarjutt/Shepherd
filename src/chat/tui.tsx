@@ -39,7 +39,7 @@ import type { Instance } from "ink";
 import stringWidth from "string-width";
 import wrapAnsi from "wrap-ansi";
 import type Anthropic from "@anthropic-ai/sdk";
-import type { ApprovalRequest, HookEntry, PermissionMode, PermissionRule, QuestionRequest, SessionEvent } from "../types";
+import type { ApprovalRequest, DocsConfig, HookEntry, PermissionMode, PermissionRule, QuestionRequest, SessionEvent } from "../types";
 import type { Provider } from "../providers";
 import type { ToolExecutor } from "../tools";
 import { ChatSession } from "./session";
@@ -96,6 +96,10 @@ export interface ChatLaunchOptions {
   mcpNotes?: string[];
   /** Per-tool hooks (PreToolUse/PostToolUse) from config — every session runs them. */
   toolHooks?: { pre?: HookEntry[]; post?: HookEntry[] };
+  /** Docs-driven development config (docs section): the system-prompt mandate
+   *  and the write-blocking tool policy — every session the TUI builds carries
+   *  them, so resumed sessions are governed identically. */
+  docs?: DocsConfig;
 }
 
 type ViewItem = {
@@ -1058,6 +1062,7 @@ export function launchChat(options: ChatLaunchOptions): Instance {
       ...(options.fanOutCap !== undefined ? { fanOutCap: options.fanOutCap } : {}),
       ...(options.extraTools !== undefined ? { extraTools: options.extraTools } : {}),
       ...(options.toolHooks !== undefined ? { toolHooks: options.toolHooks } : {}),
+      ...(options.docs !== undefined ? { docs: options.docs } : {}),
     });
   const instance = render(
     <ChatApp
