@@ -35,6 +35,35 @@ Surfaces: the `docs` config section (src/config/index.ts) with validation; the
 `shepherd docs init|check` CLI (src/index.ts); the task-runner goal prompt and
 chat system prompt mandate phrases; `specIdForGoal` for the change-spec path.
 
+**Mid-turn control (C1)** adds four optional seams to the same loop, so the
+headless surfaces (print mode, gate fix loop, task runner) behave identically
+without them:
+
+1. **Thinking display** (src/providers/anthropic.ts) — `thinking_delta` stream
+   events forward through `onThinking` on ProviderStepOptions. Display-only: the
+   TUI renders them dim and capped to the last 10 lines (a pure tail-lines
+   helper), and the existing stripThinking pass keeps thinking blocks out of
+   persisted history and the resume transcript. The OpenAI wire protocol has no
+   equivalent, so that adapter never calls the seam.
+2. **Interrupt** (src/loop/step.ts) — the `interrupted` seam is checked at the
+   top of every iteration (after the wall guard, before the provider call) and
+   before each tool execution inside a tool_use block. When it fires mid-block,
+   the remaining tools receive synthetic tool_result blocks so every tool_use
+   has a matching result and history stays valid for the next model call; the
+   turn settles with the new status "interrupted". Boundary-only: an in-flight
+   tool is never cancelled.
+3. **Steering** (src/loop/history.ts `appendSteering`) — the `takeSteering`
+   seam drains user-typed texts at the iteration top, AFTER the interrupt check
+   and BEFORE the provider call, into ONE user message the model sees on its
+   next step (the same single-message shape as tool results).
+4. **Session + TUI** (src/chat/session.ts, src/chat/tui.tsx) — the session owns
+   the control state (`requestInterrupt` / `queueSteering` / `drainSteering` /
+   queue-length getter; the interrupt flag resets at each `send()`), and the TUI
+   accepts input while busy: Esc requests an interrupt with "applies at the next
+   safe point" feedback, typed text + Enter queues steering (echoed with a
+   queued marker, counted in the busy area). After a turn settles, any remaining
+   queue automatically starts the next turn.
+
 ## Decisions
 
 - **Block at the tool-policy seam, after hooks and before the permission gate** —
@@ -55,6 +84,18 @@ chat system prompt mandate phrases; `specIdForGoal` for the change-spec path.
   tamper-proof principle, unchanged).
 - **Config validation fails closed on `require: []`** — an empty list silently
   means ALL kinds in normalization; an explicit error is clearer than a surprise.
+- **C1: interrupt is checked BEFORE steering at every boundary** — Esc wins:
+  a pending queue survives the interrupt and starts the next turn instead of
+  being consumed by a turn that never began (typed intent is never discarded).
+- **C1: interrupt is boundary-only** — an in-flight provider call or tool run
+  finishes first; the alternative (aborting mid-stream) would corrupt history.
+  Synthetic tool_results for unrun blocks keep every tool_use matched, unlike
+  guard-stop which drops collected results because the conversation ends there.
+- **C1: thinking is display-only** — never persisted, never resumed; the cap
+  (last 10 lines) keeps a reasoning flood from pushing the stream off screen.
+- **C1: steering joins as ONE user message** — consecutive user messages are
+  accepted and merged by the Anthropic API; a provider that rejects the shape
+  surfaces it as provider-error rather than silently misbehaving.
 
 ## Risks
 
@@ -72,3 +113,9 @@ chat system prompt mandate phrases; `specIdForGoal` for the change-spec path.
 - **run_command bypass** — an agent could write via shell; accepted: the gate's
   docs-conformance still fails the PR at verification, and the tool policy's job
   is steering the agent's direct edits, not sandboxing the shell.
+- **C1 interrupt latency** — Esc during a long model call or an in-flight tool
+  waits for that unit to finish; the TUI says "applies at the next safe point"
+  so the user is never left guessing.
+- **C1 auto-continue chains** — a queue remaining after a settle starts the next
+  turn; an interrupt plus typed steering yields the queue as the next turn, the
+  non-destructive choice.

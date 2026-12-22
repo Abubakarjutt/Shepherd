@@ -572,6 +572,35 @@ test("streaming happy path: deltas, reassembled text, usage, finish mapping", as
   expect(server.requests[0]?.body).toMatchObject({ stream: true, stream_options: { include_usage: true } });
 });
 
+test("the C1 thinking seam is never called — the OpenAI wire protocol has no equivalent", async () => {
+  // Plain path: with only onThinking set, onDelta stays undefined → stepPlain runs,
+  // and the callback is simply ignored (providers must behave identically without the seam).
+  const server = mockServer(() => chatCompletion({ content: "All tests pass.", finish: "stop" }));
+  const provider = new OpenAICompatProvider({ model: "test-model", baseUrl: server.url });
+  const thinking: string[] = [];
+  const result = await provider.step({ ...stepOptions, onThinking: (t) => thinking.push(t) });
+  expect(thinking).toEqual([]);
+  expect(result.message.stop_reason).toBe("end_turn");
+
+  // Streaming path: onDelta present → SSE iteration runs; onThinking still never fires.
+  const streamServer = mockServer(() =>
+    sseResponse([
+      chunk({ id: "chatcmpl-s1", choices: [{ index: 0, delta: { content: "Hello" }, finish_reason: null }] }),
+      chunk({ id: "chatcmpl-s1", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }),
+      "data: [DONE]\n",
+    ]),
+  );
+  const streamProvider = new OpenAICompatProvider({ model: "test-model", baseUrl: streamServer.url });
+  const deltas: string[] = [];
+  await streamProvider.step({
+    ...stepOptions,
+    onDelta: (t) => deltas.push(t),
+    onThinking: (t) => thinking.push(t),
+  });
+  expect(deltas).toEqual(["Hello"]);
+  expect(thinking).toEqual([]);
+});
+
 test("streaming reassembles split tool_call fragments into a tool_use block", async () => {
   const server = mockServer(() =>
     sseResponse([

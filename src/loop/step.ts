@@ -20,6 +20,12 @@
  *  - context-pressure seams: onUsage records provider-reported prompt size
  *    (measured tokens); onContextPressure runs between loop iterations after
  *    tool results are appended, so compaction can fire mid-turn
+ *  - C1 mid-turn control seams: `interrupted` is checked at the top of every
+ *    iteration (before the provider call) and before EVERY tool execution —
+ *    remaining tool blocks get synthetic tool_results so history stays valid;
+ *    `takeSteering` drains user-typed texts at the iteration top (after the
+ *    interrupt check) into a single steering user message; `onThinking`
+ *    forwards live thinking deltas (display-only)
  */
 
 import type Anthropic from "@anthropic-ai/sdk";
@@ -39,7 +45,8 @@ export type TurnStatus =
   | "refused" // stop_reason refusal — tools were NOT executed
   | "guard-stop" // a loop guard fired (stuck / budget / wall clock)
   | "provider-error" // provider failed (auth / rate-limit / api / unexpected stop)
-  | "retries-exhausted"; // consecutive truncated / re-issued turns hit the cap
+  | "retries-exhausted" // consecutive truncated / re-issued turns hit the cap
+  | "interrupted"; // C1: the user interrupted the turn at a safe boundary (Esc)
 
 export interface AgentTurnOptions {
   provider: Provider;
@@ -62,6 +69,23 @@ export interface AgentTurnOptions {
   approval?: (request: ApprovalRequest) => Promise<boolean>;
   /** M6 live display: provider streams assistant TEXT deltas through here as they arrive. */
   onDelta?: (text: string) => void;
+  /** C1 live thinking display: provider streams THINKING deltas through here (display-only). */
+  onThinking?: (text: string) => void;
+  /**
+   * C1 interrupt seam: returns whether the user has requested an interrupt.
+   * Checked at the top of every iteration (before the provider call) and
+   * before EVERY tool execution. Boundary-only — an in-flight tool is never
+   * cancelled; pending tool blocks get synthetic tool_results so history stays
+   * valid. Optional: loops behave identically without it.
+   */
+  interrupted?: () => boolean;
+  /**
+   * C1 steering seam: returns texts the user typed mid-turn, draining the
+   * queue. Drained at the top of every iteration AFTER the interrupt check
+   * and BEFORE the provider call; all drained texts become ONE user message.
+   * Optional: loops behave identically without it.
+   */
+  takeSteering?: () => string[];
   /** Per-tool hooks (PreToolUse/PostToolUse) — Claude Code-compatible; pre-tool-use is fail-closed. */
   toolHooks?: ToolHookConfig;
   /** Deterministic tool policy (docs-driven enforcement, R3): judged AFTER
@@ -99,7 +123,8 @@ const now = (): string => new Date().toISOString();
 export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurnResult> {
   const {
     provider, system, messages, tools, permissions, guards, runId, sessionId, onEvent,
-    interactive, permissionMode, approval, onDelta, toolHooks, toolPolicy, onUsage, onContextPressure,
+    interactive, permissionMode, approval, onDelta, onThinking, interrupted, takeSteering,
+    toolHooks, toolPolicy, onUsage, onContextPressure,
   } = options;
   const maxRetries = options.maxConsecutiveRetries ?? 2;
   const toolDefs: Anthropic.Beta.BetaTool[] = tools.map((t) => t.definition);
@@ -129,6 +154,21 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
     const wall = guards.checkWallClock();
     if (!wall.ok) return settle("guard-stop", wall.reason);
 
+    // C1 interrupt seam: checked at the top of every iteration, before the
+    // provider call. Esc wins over steering — a pending steering queue
+    // survives the interrupt and starts the next turn instead of being lost.
+    // Boundary-only: history is complete here (tool results were appended at
+    // the end of the previous iteration), so settling is always valid.
+    if (interrupted?.() === true) {
+      return settle("interrupted", "the user interrupted the turn at the next safe boundary");
+    }
+
+    // C1 steering seam: drained AFTER the interrupt check and BEFORE the
+    // provider call — queued texts become ONE user message the model sees on
+    // this step (same single-message shape as tool results).
+    const steering = takeSteering?.() ?? [];
+    if (steering.length > 0) history.appendSteering(messages, steering);
+
     steps++;
     onEvent?.({ type: "model.step", runId, sessionId, at: now() });
 
@@ -139,6 +179,7 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
         messages,
         tools: toolDefs,
         ...(onDelta !== undefined ? { onDelta } : {}),
+        ...(onThinking !== undefined ? { onThinking } : {}),
       }));
     } catch (err) {
       // Connection drops may be re-issued (cap 2 consecutive); typed errors surface as provider-error.
@@ -199,7 +240,24 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
         appendAssistant(message);
         consecutiveRetries = 0; // a successful tool-executing turn resets the consecutive counter
         const results: Anthropic.Beta.BetaToolResultBlockParam[] = [];
-        for (const block of toolUses) {
+        for (const [i, block] of toolUses.entries()) {
+          // C1 interrupt seam: checked before EVERY tool execution. An
+          // in-flight tool is never cancelled, but at the between-blocks
+          // boundary the remaining blocks get synthetic tool_results — every
+          // tool_use has a matching result, so history stays valid for the
+          // next model call (unlike guard-stop, which drops collected results
+          // because the conversation ends there).
+          if (interrupted?.() === true) {
+            for (const pending of toolUses.slice(i)) {
+              results.push({
+                tool_use_id: pending.id,
+                type: "tool_result",
+                content: "Interrupted by the user before execution — this tool was not run.",
+              });
+            }
+            history.appendToolResults(messages, results);
+            return settle("interrupted", "the user interrupted the turn before pending tools executed");
+          }
           const guard = guards.noteToolCall(toolCallFingerprint(block.name, block.input));
           if (!guard.ok) {
             // Guard fired mid-turn: stop now. Collected results are dropped —

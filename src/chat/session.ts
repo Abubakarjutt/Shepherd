@@ -198,6 +198,10 @@ export class ChatSession {
    * compaction marker already carries (or the verbatim tail it kept).
    */
   private persistFrom = 0;
+  /** C1: set when the user requests an interrupt (TUI Esc); cleared at each send(). */
+  private interruptRequested = false;
+  /** C1: texts typed mid-turn, queued for injection as steering at the next loop boundary. */
+  private steeringQueue: string[] = [];
 
   get sessionId(): string {
     return this._sessionId;
@@ -206,6 +210,39 @@ export class ChatSession {
   /** The agent's current todo list — a copy; the model only ever sees the rendered lines. */
   getTodos(): TodoItem[] {
     return this.todoGet();
+  }
+
+  /**
+   * C1: request an interrupt of the running turn. The loop checks the flag at
+   * every safe boundary (before provider calls, before each tool execution);
+   * an in-flight tool is never cancelled. Each send() resets the flag, so an
+   * interrupt never leaks into the next turn.
+   */
+  requestInterrupt(): void {
+    this.interruptRequested = true;
+  }
+
+  /** C1: queue a text typed mid-turn — injected as user steering at the next loop boundary. */
+  queueSteering(text: string): void {
+    this.steeringQueue.push(text);
+  }
+
+  /**
+   * C1: drain every queued steering text. The takeSteering seam calls this at
+   * loop boundaries; the TUI also calls it when a turn settles with steering
+   * still queued (typed during the final model call, or surviving an
+   * interrupt) so the queue starts the next turn — typed intent is never
+   * silently discarded.
+   */
+  drainSteering(): string[] {
+    const drained = this.steeringQueue;
+    this.steeringQueue = [];
+    return drained;
+  }
+
+  /** C1: number of queued steering messages (TUI busy-area indicator). */
+  get queuedSteering(): number {
+    return this.steeringQueue.length;
   }
 
   /** Current provider identity — for the TUI header and /model display. */
@@ -375,12 +412,18 @@ export class ChatSession {
 
   /**
    * Send one user message and run the agent loop until the turn settles.
-   * `onDelta` (M6) receives assistant text deltas live as the provider streams.
+   * `onDelta` (M6) receives assistant text deltas live as the provider streams;
+   * `onThinking` (C1) receives live thinking deltas (display-only — never
+   * persisted). The session also owns the C1 mid-turn control seams:
+   * requestInterrupt() / queueSteering() feed the loop's `interrupted` and
+   * `takeSteering` checks; hosts that never call them behave exactly as before.
    */
-  async send(text: string, onDelta?: (text: string) => void): Promise<AgentTurnResult> {
+  async send(text: string, onDelta?: (text: string) => void, onThinking?: (text: string) => void): Promise<AgentTurnResult> {
     // New turn: the task tool's per-turn fan-out counter resets (back-pressure
-    // is measured per turn, not per session).
+    // is measured per turn, not per session), and any interrupt request from
+    // the previous turn is cleared — Esc applies to exactly one turn.
     this.fanOutReset?.();
+    this.interruptRequested = false;
     const startIdx = this.messages.length;
     this.messages.push({ role: "user", content: text });
 
@@ -408,6 +451,12 @@ export class ChatSession {
         permissionMode: this.currentMode,
         ...(this.approval !== undefined ? { approval: this.approval } : {}),
         ...(onDelta !== undefined ? { onDelta } : {}),
+        ...(onThinking !== undefined ? { onThinking } : {}),
+        // C1 mid-turn control: boundary-only interrupt + steering drain. The
+        // queue SURVIVES an interrupt (the loop checks interrupt before
+        // steering), so remaining steering starts the next turn automatically.
+        interrupted: () => this.interruptRequested,
+        takeSteering: () => this.drainSteering(),
         // Measured usage: the provider-reported prompt size anchors the
         // context meter and compaction thresholds (chars/4 fills the gaps).
         onUsage: (usage) => this.recordUsage(usage),

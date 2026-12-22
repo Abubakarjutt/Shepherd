@@ -80,18 +80,24 @@ export class AnthropicProvider implements Provider {
     };
     try {
       const stream = this.client.beta.messages.stream(params);
-      // M6 live display: when the caller wants deltas, drain the event stream
-      // first (text deltas only — thinking/JSON deltas stay internal); the
-      // SDK stream supports iteration AND finalMessage(), and after the
-      // iteration completes finalMessage() resolves with the accumulated
-      // message. Mock clients without an iterator skip this branch.
-      if (options.onDelta !== undefined && Symbol.asyncIterator in (stream as object)) {
+      // M6/C1 live display: when the caller wants deltas, drain the event
+      // stream first (text deltas → onDelta, thinking deltas → onThinking;
+      // JSON-input deltas stay internal); the SDK stream supports iteration
+      // AND finalMessage(), and after the iteration completes finalMessage()
+      // resolves with the accumulated message. Mock clients without an
+      // iterator skip this branch.
+      if (
+        (options.onDelta !== undefined || options.onThinking !== undefined) &&
+        Symbol.asyncIterator in (stream as object)
+      ) {
         for await (const event of stream as unknown as AsyncIterable<Record<string, unknown>>) {
           if (event["type"] !== "contentBlockDelta") continue;
           const delta = event["delta"];
           if (typeof delta !== "object" || delta === null) continue;
           const d = delta as Record<string, unknown>;
-          if (d["type"] === "text_delta" && typeof d["text"] === "string") options.onDelta(d["text"] as string);
+          if (d["type"] === "text_delta" && typeof d["text"] === "string") options.onDelta?.(d["text"] as string);
+          // C1: live thinking display — display-only, never persisted.
+          if (d["type"] === "thinking_delta" && typeof d["thinking"] === "string") options.onThinking?.(d["thinking"] as string);
         }
       }
       const message = await stream.finalMessage();

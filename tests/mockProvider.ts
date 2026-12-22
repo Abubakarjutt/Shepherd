@@ -111,6 +111,8 @@ export class MockProvider implements Provider {
   readonly model = "claude-opus-5-5";
   /** structuredClone snapshots — the messages array is mutated in place by the loop. */
   readonly stepCalls: ProviderStepOptions[] = [];
+  /** C1: the onThinking callback (or undefined) seen on each step — proves the seam forwards. */
+  readonly thinkingCallbacks: Array<((text: string) => void) | undefined> = [];
   private readonly queue: QueuedStep[] = [];
 
   enqueue(message: Anthropic.Beta.BetaMessage): void {
@@ -122,9 +124,10 @@ export class MockProvider implements Provider {
   }
 
   async step(options: ProviderStepOptions): Promise<ProviderStepResult> {
-    // onDelta is a function — structuredClone can't clone it; record the rest.
-    const { onDelta: _onDelta, ...clonable } = options;
+    // onDelta/onThinking are functions — structuredClone can't clone them; record the rest.
+    const { onDelta: _onDelta, onThinking: _onThinking, ...clonable } = options;
     this.stepCalls.push(structuredClone(clonable));
+    this.thinkingCallbacks.push(options.onThinking);
     const next = this.queue.shift();
     if (next === undefined) {
       throw new Error("MockProvider: queue exhausted — enqueue a message before the next step");

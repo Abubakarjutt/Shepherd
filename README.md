@@ -73,7 +73,17 @@ shepherd gate                   # runs the gates, prints the verdict
   private/local hosts are blocked, HTML is stripped to text), and `question` (ask you a
   decision when the agent genuinely needs one; offered only when the host can present it,
   never in `--print` mode). Also any tools your configured MCP servers expose (see below).
-- **Streaming:** the reply renders live as the model produces it.
+- **Streaming:** the reply renders live as the model produces it; the model's
+  thinking renders dim above it, capped to the last 10 lines — display-only,
+  never saved to the transcript or resumed.
+- **Mid-turn control:** the input stays live during a turn. `Esc` requests an
+  interrupt — it applies at the next safe point (an in-flight tool finishes
+  first, and every unrun tool gets a synthetic result so history stays valid).
+  Typed text + `Enter` queues steering for the running turn — the queue joins
+  the model's next step as one user message, echoed with a `⟳` marker and
+  counted in the busy area. Interrupt wins over steering: a queue surviving an
+  interrupt automatically starts the next turn — typed intent is never
+  discarded.
 - **Permissions:** safe commands (`ls`, `cat`, `grep`, `git status`, `bun test`, …) run
   without asking. Anything else a config rule marks `ask` — or any command not in the safe
   list — prompts you with three options: `1`/`y` allow once, `2`/`a` always allow (the rule
