@@ -68,6 +68,7 @@ import type { ApprovalRequest, DocsConfig, HookEntry, PermissionMode, Permission
 import type { Provider } from "../providers";
 import type { ToolExecutor } from "../tools";
 import { ChatSession } from "./session";
+import type { BackgroundJobRegistry } from "./jobs";
 import { loadSkills, buildSkillMessage } from "./skills";
 import type { Skill } from "./skills";
 import type { TodoItem } from "./todo";
@@ -127,6 +128,12 @@ export interface ChatLaunchOptions {
    *  and the write-blocking tool policy — every session the TUI builds carries
    *  them, so resumed sessions are governed identically. */
   docs?: DocsConfig;
+  /**
+   * Background job registry (C4) — one per chat process, shared by every
+   * session the TUI builds (fresh and resumed alike); the caller disposes it
+   * after waitUntilExit(). When absent, background jobs fail closed.
+   */
+  jobs?: BackgroundJobRegistry;
 }
 
 type ViewItem = {
@@ -1434,6 +1441,7 @@ export function launchChat(options: ChatLaunchOptions): Instance {
       ...(options.extraTools !== undefined ? { extraTools: options.extraTools } : {}),
       ...(options.toolHooks !== undefined ? { toolHooks: options.toolHooks } : {}),
       ...(options.docs !== undefined ? { docs: options.docs } : {}),
+      ...(options.jobs !== undefined ? { jobs: options.jobs } : {}),
     });
   const instance = render(
     <ChatApp
