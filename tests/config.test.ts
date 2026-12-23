@@ -607,6 +607,88 @@ test("mcpServers validation rejects bad shapes loudly", () => {
   expect(() => validateConfig({ mcpServers: { s: { command: "x", unknownKey: 1 } } })).toThrow(ConfigError);
 });
 
+// ── D2: lspServers — stdio language servers for the lsp_diagnostics tool ──
+
+test("lspServers parse fully: extensions required, args/env/languageId/timeoutMs/enabled optional", async () => {
+  const p = await writeConfig(
+    "lsp.yaml",
+    `lspServers:
+  ts:
+    command: "typescript-language-server"
+    args: ["--stdio"]
+    env:
+      LOG: "verbose"
+    extensions: [".ts", ".tsx"]
+    languageId: "typescript"
+    timeoutMs: 30000
+    enabled: true
+  disabled-one:
+    command: "node"
+    extensions: [".js"]
+    enabled: false
+  minimal:
+    command: "pyright"
+    extensions: [".py"]
+`,
+  );
+  const c = loadConfig(p);
+  expect(c.lspServers?.ts).toEqual({
+    command: "typescript-language-server",
+    args: ["--stdio"],
+    env: { LOG: "verbose" },
+    extensions: [".ts", ".tsx"],
+    languageId: "typescript",
+    timeoutMs: 30000,
+    enabled: true,
+  });
+  expect(c.lspServers?.["disabled-one"]).toEqual({ command: "node", extensions: [".js"], enabled: false });
+  // Unset optional keys are ABSENT from the entry — not merely undefined values.
+  const minimal = c.lspServers?.minimal;
+  expect(minimal).toEqual({ command: "pyright", extensions: [".py"] });
+  if (minimal !== undefined) {
+    expect("args" in minimal).toBe(false);
+    expect("env" in minimal).toBe(false);
+    expect("languageId" in minimal).toBe(false);
+    expect("timeoutMs" in minimal).toBe(false);
+    expect("enabled" in minimal).toBe(false);
+  }
+  // validateConfig path too (no file involved).
+  const v = validateConfig({ lspServers: { s: { command: "echo", extensions: [".txt"] } } });
+  expect(v.lspServers?.s).toEqual({ command: "echo", extensions: [".txt"] });
+});
+
+test("lspServers validation rejects bad shapes loudly", () => {
+  // server name must match [a-zA-Z0-9_-]+
+  expect(() => validateConfig({ lspServers: { "bad name": { command: "x", extensions: [".ts"] } } })).toThrow(/server name/);
+  expect(() => validateConfig({ lspServers: { "bad.name": { command: "x", extensions: [".ts"] } } })).toThrow(/server name/);
+  // command required
+  expect(() => validateConfig({ lspServers: { s: { extensions: [".ts"] } } })).toThrow(ConfigError);
+  // extensions — required, non-empty, array of strings, dot-prefixed
+  expect(() => validateConfig({ lspServers: { s: { command: "x" } } })).toThrow(/extensions/);
+  expect(() => validateConfig({ lspServers: { s: { command: "x", extensions: [] } } })).toThrow(/extensions/);
+  expect(() => validateConfig({ lspServers: { s: { command: "x", extensions: "ts" } } })).toThrow(/extensions/);
+  expect(() => validateConfig({ lspServers: { s: { command: "x", extensions: [1] } } })).toThrow(/extensions/);
+  expect(() => validateConfig({ lspServers: { s: { command: "x", extensions: ["ts"] } } })).toThrow(/dot-prefixed/);
+  expect(() => validateConfig({ lspServers: { s: { command: "x", extensions: ["."] } } })).toThrow(/dot-prefixed/);
+  // args — array of strings
+  expect(() => validateConfig({ lspServers: { s: { command: "x", extensions: [".ts"], args: "not-an-array" } } })).toThrow(/array of strings/);
+  expect(() => validateConfig({ lspServers: { s: { command: "x", extensions: [".ts"], args: [1, 2] } } })).toThrow(/array of strings/);
+  // env — string mapping
+  expect(() => validateConfig({ lspServers: { s: { command: "x", extensions: [".ts"], env: { K: 5 } } } })).toThrow(/expected a string/);
+  // languageId — string
+  expect(() => validateConfig({ lspServers: { s: { command: "x", extensions: [".ts"], languageId: 42 } } })).toThrow(/expected a string/);
+  // timeoutMs — positive finite number
+  expect(() => validateConfig({ lspServers: { s: { command: "x", extensions: [".ts"], timeoutMs: -5 } } })).toThrow(/expected a positive number/);
+  expect(() => validateConfig({ lspServers: { s: { command: "x", extensions: [".ts"], timeoutMs: Infinity } } })).toThrow(/expected a positive number/);
+  expect(() => validateConfig({ lspServers: { s: { command: "x", extensions: [".ts"], timeoutMs: "30000" } } })).toThrow(/expected a positive number/);
+  // enabled — boolean
+  expect(() => validateConfig({ lspServers: { s: { command: "x", extensions: [".ts"], enabled: "yes" } } })).toThrow(/expected a boolean/);
+  // unknown key inside the entry (closed record)
+  expect(() => validateConfig({ lspServers: { s: { command: "x", extensions: [".ts"], unknownKey: 1 } } })).toThrow(ConfigError);
+  // lspServers itself must be a mapping
+  expect(() => validateConfig({ lspServers: "nope" })).toThrow(ConfigError);
+});
+
 // ── Config fallback chain: explicit --config → project .shepherd.yaml → ~/.shepherd.yaml ──
 
 /** Redirect $HOME for one test — os.homedir() honors it on POSIX, so the

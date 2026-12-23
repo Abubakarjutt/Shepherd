@@ -248,6 +248,32 @@ list, never killing the healthy tool connection):
   `[a-zA-Z0-9_-]` with `_2`/`_3` collision suffixes; typing `/mcp` surfaces matching hints
   and Tab completes them, like skills.
 
+**Language servers:** `lspServers` in `.shepherd.yaml` configures stdio LSP servers that power
+the `lsp_diagnostics` tool — push-based diagnostics for workspace files, so the agent can check
+its own edits without running a full build:
+
+```yaml
+lspServers:
+  ts:
+    command: "typescript-language-server"
+    args: ["--stdio"]
+    extensions: [".ts", ".tsx"]
+```
+
+`extensions` is required (non-empty, dot-prefixed); `languageId` defaults to the extension minus
+the dot; `args`, `env`, `timeoutMs` (default 60s) and `enabled` behave as for `mcpServers`.
+Servers are **user-installed** — Shepherd never bundles a language server, and a server that
+fails to start is an honest error result for its files, never a fabricated clean report.
+
+`lsp_diagnostics` takes workspace-relative paths (≤20 per call, confinement-checked before any
+server starts) and returns one line per diagnostic — `path:line:col [severity] source: message`,
+1-based positions — capped at 100 per file with a truncation note. Diagnostics are **collected
+on demand** (open/change the document, wait for the server's `publishDiagnostics` push, close
+nothing): a silent server times out honestly, a dead server reports its exit, and a clean file
+says `no diagnostics`. Chat, print mode, and `shepherd task` wire the tool whenever at least one
+server is enabled; the fix loop default-allows it like any file tool. The internal task tool and
+eval loops call the workspace tools directly and never get it — no registry is wired there.
+
 One-shot, no TTY required:
 
 ```sh

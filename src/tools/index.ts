@@ -22,6 +22,8 @@ import { MAX_JOB_OUTPUT_CHARS, type BackgroundJobRegistry, type JobSnapshot } fr
 import { indexTools } from "../index/tools";
 import { CodeIndex } from "../index/store";
 import { groupGrepHits, type GrepHit, type GrepSymbolGroup } from "../index/query";
+import type { LspRegistry } from "../lsp/registry";
+import type { LspDiagnostic } from "../lsp/client";
 import type { SandboxConfig } from "../types";
 
 export const MAX_READ_CHARS = 50_000;
@@ -32,6 +34,11 @@ export const DEFAULT_COMMAND_TIMEOUT_MS = 120_000;
 export const MAX_GLOB_RESULTS = 1000;
 export const MAX_GREP_OUTPUT_CHARS = 20_000;
 export const DEFAULT_GREP_RESULTS = 100;
+/** D2: hard cap on paths per lsp_diagnostics call — bounds wall clock (one
+ *  server timeout per file, in parallel) and output size. */
+export const MAX_LSP_PATHS_PER_CALL = 20;
+/** D2: hard cap on rendered diagnostics per file — output stays readable. */
+export const MAX_LSP_DIAGNOSTISTICS_PER_FILE = 100;
 
 export interface ToolResult {
   content: string;
@@ -594,6 +601,122 @@ function jobsTool(jobs: BackgroundJobRegistry): ToolExecutor {
       else if (job.status === "running") text += "\n(no output yet)";
       if (job.truncated) text += `\n[output truncated — keeping the last ${MAX_JOB_OUTPUT_CHARS} chars]`;
       return { content: text };
+    },
+  };
+}
+
+// ── LSP diagnostics (D2) ────────────────────────────────────────────────
+
+/** LSP severity → name (1=error 2=warning 3=information 4=hint); anything
+ *  else — including a server that omitted severity — renders "unknown". */
+function lspSeverityName(severity: number | undefined): string {
+  switch (severity) {
+    case 1:
+      return "error";
+    case 2:
+      return "warning";
+    case 3:
+      return "information";
+    case 4:
+      return "hint";
+    default:
+      return "unknown";
+  }
+}
+
+/**
+ * One diagnostic line: `<path>:<line>:<col> [severity] <source>: <message>` —
+ * positions are 1-based (LSP ranges are 0-based), and the source segment is
+ * omitted entirely when the diagnostic has no source.
+ */
+function formatLspDiagnostic(relPath: string, d: LspDiagnostic): string {
+  const head = `${relPath}:${String(d.line + 1)}:${String(d.character + 1)} [${lspSeverityName(d.severity)}]`;
+  return d.source !== undefined ? `${head} ${d.source}: ${d.message}` : `${head} ${d.message}`;
+}
+
+/**
+ * D2: the `lsp_diagnostics` tool — reports language-server diagnostics for
+ * workspace files. Absent by construction: only the surfaces that wire a
+ * registry (chat / chat --print / task, when config.lspServers carries an
+ * enabled entry) ever see it. Fail-closed like every tool here: strict
+ * schema, workspace-confined paths (any escape fails the WHOLE call — same
+ * as the file tools), and execute() never throws.
+ */
+export function lspDiagnosticsTool(registry: LspRegistry): ToolExecutor {
+  return {
+    name: "lsp_diagnostics",
+    definition: {
+      name: "lsp_diagnostics",
+      description:
+        "Report language-server diagnostics (errors, warnings) for workspace files via the configured lspServers. paths are workspace-relative file paths; each file is read fresh and analyzed by the server whose extension match wins. Output is one line per diagnostic: <path>:<line>:<col> [severity] <source>: <message> (1-based line:col). A file with no diagnostics reports \"no diagnostics\"; a server timeout, start failure, or unreadable file reports an honest reason — never a fabricated clean result.",
+      strict: true,
+      input_schema: {
+        type: "object",
+        properties: {
+          paths: {
+            type: "array",
+            items: { type: "string" },
+            description: "Workspace-relative file paths to diagnose (up to 20 per call)",
+          },
+        },
+        required: ["paths"],
+        additionalProperties: false,
+      },
+    },
+    async execute(input: unknown) {
+      // Defensive checks — the loop's validateToolInput owns schema strictness
+      // before execute() ever runs; execute() stays honest when called
+      // directly (the tests do), mirroring jobsTool's manual checks.
+      if (typeof input !== "object" || input === null || Array.isArray(input)) {
+        return { content: "lsp_diagnostics: input must be an object with a paths array", isError: true };
+      }
+      const rec = input as Record<string, unknown>;
+      const rawPaths = rec["paths"];
+      if (!Array.isArray(rawPaths) || rawPaths.some((p) => typeof p !== "string")) {
+        return { content: "lsp_diagnostics: paths must be an array of strings", isError: true };
+      }
+      const paths = rawPaths as string[];
+      if (paths.length === 0) {
+        return {
+          content: "lsp_diagnostics: paths must not be empty — pass at least one workspace-relative file",
+          isError: true,
+        };
+      }
+      try {
+        // Confinement FIRST: any escaping or unreadable-as-given path fails the
+        // whole call loudly — a partial diagnosis of an escape attempt would
+        // leak which paths were inside the workspace.
+        const files = paths.slice(0, MAX_LSP_PATHS_PER_CALL).map((p) => ({
+          relPath: p,
+          absPath: resolveWorkspacePath(registry.root, p),
+        }));
+        const results = await registry.diagnostics(files);
+        const lines: string[] = [];
+        for (const r of results) {
+          if (!r.ok) {
+            lines.push(`${r.relPath}: ${r.reason}`);
+            continue;
+          }
+          if (r.diagnostics.length === 0) {
+            lines.push(`${r.relPath}: no diagnostics`);
+            continue;
+          }
+          for (const d of r.diagnostics.slice(0, MAX_LSP_DIAGNOSTISTICS_PER_FILE)) {
+            lines.push(formatLspDiagnostic(r.relPath, d));
+          }
+          if (r.diagnostics.length > MAX_LSP_DIAGNOSTISTICS_PER_FILE) {
+            lines.push(`[truncated at ${MAX_LSP_DIAGNOSTISTICS_PER_FILE} diagnostics for ${r.relPath}]`);
+          }
+        }
+        if (paths.length > MAX_LSP_PATHS_PER_CALL) {
+          lines.push(`[truncated at ${MAX_LSP_PATHS_PER_CALL} paths]`);
+        }
+        return { content: lines.join("\n") };
+      } catch (err) {
+        // The tool contract: execute never throws — a defensive net only
+        // (registry.diagnostics never throws; resolveWorkspacePath does).
+        return { content: err instanceof Error ? err.message : String(err), isError: true };
+      }
     },
   };
 }

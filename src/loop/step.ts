@@ -657,5 +657,13 @@ function toolResource(name: string, input: unknown): string {
   if (name === "glob" || name === "grep") return typeof rec["pattern"] === "string" ? rec["pattern"] : "";
   if (name === "task") return typeof rec["description"] === "string" ? rec["description"] : "";
   if (name === "web_fetch") return typeof rec["url"] === "string" ? rec["url"] : "";
+  // D2 (R6): lsp_diagnostics → comma-joined requested paths, strings only.
+  // toolResource also runs on raw pre-validation input (display + hooks), so
+  // non-string elements are filtered instead of trusted. No policy change:
+  // the tool default-allows like file tools; the plan-mode allowlist is unchanged.
+  if (name === "lsp_diagnostics") {
+    const paths = rec["paths"];
+    return Array.isArray(paths) ? paths.filter((p): p is string => typeof p === "string").join(", ") : "";
+  }
   return typeof rec["path"] === "string" ? rec["path"] : "";
 }

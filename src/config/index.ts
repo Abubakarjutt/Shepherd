@@ -15,6 +15,7 @@ import type {
   DocKind,
   DocsConfig,
   HookEntry,
+  LspServerConfig,
   McpServerConfig,
   ModelPricing,
   PermissionRule,
@@ -62,6 +63,7 @@ const TOP_LEVEL_KEYS = new Set([
   "defaultModel",
   "pricing",
   "mcpServers",
+  "lspServers",
   "notifications",
 ]);
 const GATE_KEYS = new Set(["tests", "lint", "typecheck", "build", "advanced", "security", "coverage", "aiReview", "runtime"]);
@@ -90,6 +92,9 @@ const PROVIDER_KEYS = new Set(["apiKeyEnv", "baseUrl", "kind", "model", "context
 /** C8: closed pricing record per model id — USD per million tokens. */
 const PRICING_KEYS = new Set(["inputPerMTok", "outputPerMTok", "cacheReadPerMTok", "cacheWritePerMTok"]);
 const MCP_SERVER_KEYS = new Set(["command", "args", "env", "timeoutMs", "enabled"]);
+/** D2: closed lspServers record — `extensions` is REQUIRED (a server that
+ *  claims no extension is never routed; routing it silently would be a lie). */
+const LSP_SERVER_KEYS = new Set(["command", "args", "env", "extensions", "languageId", "timeoutMs", "enabled"]);
 /** C11: closed notifications record — bell + command, both optional. */
 const NOTIFICATION_KEYS = new Set(["bell", "command"]);
 const COMMAND_GATES = ["tests", "lint", "typecheck", "build", "advanced"] as const;
@@ -824,6 +829,65 @@ export function validateConfig(raw: Record<string, unknown>, path = "<config>"):
     config.mcpServers = out;
   }
 
+  // lspServers (D2) — stdio language servers powering the lsp_diagnostics tool
+  if (raw.lspServers !== undefined) {
+    const servers = asMapping(raw.lspServers, `${path}:lspServers`);
+    const out: Record<string, LspServerConfig> = {};
+    for (const [name, spec] of Object.entries(servers)) {
+      const p = `${path}:lspServers.${name}`;
+      if (!/^[a-zA-Z0-9_-]+$/.test(name)) {
+        throw new ConfigError(`${p}: server name must match [a-zA-Z0-9_-]+ (got "${name}")`);
+      }
+      const rec = asMapping(spec, p);
+      assertKeys(rec, LSP_SERVER_KEYS, p);
+      const command = reqString(rec, "command", p);
+      const rawArgs = rec["args"];
+      let args: string[] | undefined;
+      if (rawArgs !== undefined) {
+        if (!Array.isArray(rawArgs) || rawArgs.some((x) => typeof x !== "string")) {
+          throw new ConfigError(`${p}:args: expected an array of strings`);
+        }
+        args = rawArgs as string[];
+      }
+      let env: Record<string, string> | undefined;
+      const rawEnv = rec["env"];
+      if (rawEnv !== undefined) {
+        const envRec = asMapping(rawEnv, `${p}:env`);
+        env = {};
+        for (const [k, v] of Object.entries(envRec)) {
+          if (typeof v !== "string") throw new ConfigError(`${p}:env.${k}: expected a string`);
+          env[k] = v;
+        }
+      }
+      // extensions — REQUIRED, non-empty, every entry dot-prefixed (".ts").
+      const rawExt = rec["extensions"];
+      if (!Array.isArray(rawExt) || rawExt.length === 0 || rawExt.some((x) => typeof x !== "string")) {
+        throw new ConfigError(`${p}:extensions: required — a non-empty array of strings`);
+      }
+      const extensions = rawExt as string[];
+      for (const ext of extensions) {
+        if (ext.length < 2 || !ext.startsWith(".")) {
+          throw new ConfigError(`${p}:extensions: expected dot-prefixed extensions like ".ts" (got "${ext}")`);
+        }
+      }
+      const languageId = optString(rec, "languageId", p);
+      const timeoutMs = optNumber(rec, "timeoutMs", p);
+      let enabled: boolean | undefined;
+      if (rec["enabled"] !== undefined) {
+        if (typeof rec["enabled"] !== "boolean") throw new ConfigError(`${p}:enabled: expected a boolean`);
+        enabled = rec["enabled"] as boolean;
+      }
+      const entry: LspServerConfig = { command, extensions };
+      if (args !== undefined) entry.args = args;
+      if (env !== undefined) entry.env = env;
+      if (languageId !== undefined) entry.languageId = languageId;
+      if (timeoutMs !== undefined) entry.timeoutMs = timeoutMs;
+      if (enabled !== undefined) entry.enabled = enabled;
+      out[name] = entry;
+    }
+    config.lspServers = out;
+  }
+
   if (raw.defaultProvider !== undefined) {
     config.defaultProvider = reqString(raw, "defaultProvider", path);
   }
@@ -1033,6 +1097,15 @@ defaultModel: claude-opus-5-5    # Shepherd's default fix model — for kind: op
 #     # timeoutMs: 60000       # per-request timeout (default 60s)
 #     # enabled: true          # false = configured but disabled
 
+# lspServers:               # language servers (stdio JSON-RPC) — power the \`lsp_diagnostics\` tool
+#   typescript:
+#     command: "typescript-language-server"
+#     args: ["--stdio"]
+#     extensions: [".ts"]     # REQUIRED — dot-prefixed; first match in config order wins
+#     # languageId: "typescript"  # optional override (default: extension minus the dot)
+#     # timeoutMs: 60000       # per-request timeout (default 60s)
+#     # enabled: true          # false = configured but disabled
+
 approvers: []          # override approvers — who may run \`shepherd override <sha> <reason>\` (M4)
 `;
 
@@ -1060,4 +1133,10 @@ defaultModel: claude-opus-5-5
 #   filesystem:
 #     command: "npx"
 #     args: ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
+
+# lspServers:               # language servers power \`lsp_diagnostics\` from any directory
+#   typescript:
+#     command: "typescript-language-server"
+#     args: ["--stdio"]
+#     extensions: [".ts"]     # REQUIRED — dot-prefixed; first match in config order wins
 `;
