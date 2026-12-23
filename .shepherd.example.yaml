@@ -114,9 +114,25 @@ hooks:                    # M4 — run-level hooks (Claude Code-compatible proto
   #   - command: "bun run check:tool"   # /unexpected exit = deny; exit 49 blocks;
   #     timeoutMs: 15000               # exit 0 JSON can allow/deny/ask, patch input
                           # (updatedInput), attach context; exit 2 denies w/ stderr
+  #     matcher: "edit_file|write_file"  # optional — tool name or `|`-separated
+                          # alternatives (exact match, no regex); undefined/""/"*"
+                          # matches all tools; non-matching entries are skipped
+                          # entirely (not executed, not recorded). Only
+                          # preToolUse/postToolUse accept matcher — on a preGate/
+                          # postGate/stop entry it is a config error.
   # postToolUse:          # advisory — runs after execution; exit 2 stderr is fed
   #   - command: "bun run log:tool"    # back to the model; cannot change the outcome
   #     timeoutMs: 15000
+  # stop:                 # chat — fires when a turn settles as completed (end_turn
+  #   - command: "bun run check:done"  # /stop_sequence, or text-only max_tokens
+                          # truncation). Exit 0 allow — stdout JSON may say
+                          # {"decision": "block", "reason": …} top-level; exit 2
+                          # block w/ stderr reason; exit 49 block (halt); anything
+                          # else (incl. timeout) = non-blocking error, recorded.
+                          # A blocked completion feeds the reason back and the loop
+                          # continues (stop_hook_active: true; max 3 continuations
+                          # per turn, then completes anyway). No matcher field —
+                          # {command, timeoutMs} only.
 
 approvers: []             # M4 — override approvers (required for `shepherd override`)
 

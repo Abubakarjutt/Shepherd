@@ -158,6 +158,16 @@ export type HookEventId = "pre-gate" | "post-gate";
 export type ToolHookEventId = "pre-tool-use" | "post-tool-use";
 
 /**
+ * Stop event (C5 — Claude Code-compatible): fires when an agent turn settles
+ * "completed". Exit 2 / exit 49 / stdout JSON `{decision: "block", reason}`
+ * block the completion — the reason is fed back to the model and the turn
+ * continues within a bounded number of continuations. Any other exit /
+ * timeout is a NON-blocking error, recorded only: a broken stop hook never
+ * stalls a turn (unlike the fail-closed pre-tool-use hook).
+ */
+export type StopHookEventId = "stop";
+
+/**
  * Per-command hook decision — Claude Code exit-code protocol:
  * exit 0 = allow · exit 2 = deny/block · exit 49 = halt (Crush) ·
  * any other exit / timeout / spawn failure = error.
@@ -168,6 +178,14 @@ export type HookDecisionResult = "allow" | "deny" | "halt" | "error";
 export interface HookEntry {
   command: string;
   timeoutMs?: number;
+  /**
+   * C5 (Claude Code-compatible): scopes a per-tool hook entry to matching
+   * tool calls — undefined/empty or `*` matches all; otherwise `|`-separated
+   * alternatives exact-matched against the tool name (no regex). Only valid
+   * on hooks.preToolUse / hooks.postToolUse entries; config validation rejects
+   * it on run-level (preGate/postGate) and stop entries.
+   */
+  matcher?: string;
 }
 
 // ── Durable session/event store ──────────────────────────────────────────
@@ -202,13 +220,14 @@ export type SessionEvent =
    *  no-gaming rule is enforced mechanically (gates/proveTest.ts tampering check). */
   | { type: "fix.gaming"; runId: string; files: string[]; at: string }
   /** One hook command's outcome (design §1 — Claude Code-compatible protocol).
-   *  Tool-level hooks additionally record an "ask" decision (JSON permissionDecision). */
+   *  Tool-level hooks additionally record an "ask" decision (JSON permissionDecision);
+   *  stop hooks (C5) additionally record a "block" decision. */
   | {
       type: "hook";
       runId: string;
-      event: HookEventId | ToolHookEventId;
+      event: HookEventId | ToolHookEventId | StopHookEventId;
       command: string;
-      decision: HookDecisionResult | "ask";
+      decision: HookDecisionResult | "ask" | "block";
       exitCode: number | null;
       durationMs: number;
       outputExcerpt?: string;
@@ -419,12 +438,15 @@ export interface ShepherdConfig {
   };
   /** Run-level hooks (M4): pre-gate can block the run, post-gate annotates.
    *  Tool-level hooks (Claude Code-compatible): preToolUse gates every agent
-   *  tool call (fail-closed), postToolUse feeds back after execution. */
+   *  tool call (fail-closed, optional `matcher` scoping), postToolUse feeds
+   *  back after execution. Stop hooks (C5): fire when an agent turn completes
+   *  — a block feeds the reason back and continues the turn (bounded). */
   hooks?: {
     preGate?: HookEntry[];
     postGate?: HookEntry[];
     preToolUse?: HookEntry[];
     postToolUse?: HookEntry[];
+    stop?: HookEntry[];
   };
   sandbox?: SandboxConfig;
   enforcement?: EnforcementMode;

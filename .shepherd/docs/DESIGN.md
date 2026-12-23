@@ -143,6 +143,45 @@ no registry — background jobs fail closed there):
    a mid-turn interrupt stops the turn but leaves running jobs untouched, and
    two sessions on one registry see each other's jobs.
 
+**Stop hooks + tool matcher (C5)** close the Claude Code-compatibility gap in
+the hooks system — entries could not be scoped to tools, and no event fired
+when a turn completed:
+
+1. **Matcher** (src/config/index.ts, src/hooks/tools.ts) —
+   `hooks.preToolUse` / `hooks.postToolUse` entries accept an optional
+   `matcher`: a tool name or `|`-separated alternatives, matched exactly (no
+   regex — `read_file|edit_file` matches those two names). Undefined, empty,
+   or `*` matches every tool; non-matching entries are skipped entirely — not
+   executed, not recorded — and an array with zero matches is a no-op that
+   aggregates to allow. Run-level (`preGate`/`postGate`) and `stop` entries
+   reject `matcher` at config load (fail-closed ConfigError), as does any
+   non-string value.
+2. **Stop engine** (src/hooks/stop.ts) — `hooks.stop` entries receive
+   `{hook_event_name: "Stop", session_id?, stop_hook_active, cwd}` as JSON on
+   stdin. Exit 0 allows (stdout JSON may carry a top-level `{decision:
+   "block", reason}` — Claude Code's Stop shape, not nested under
+   `hookSpecificOutput`; malformed JSON allows); exit 2 blocks with its stderr
+   as the reason; exit 49 blocks as the halt extension (default reason "hook
+   signalled halt (exit 49)"); anything else — including timeout and spawn
+   failure — is a NON-BLOCKING error, recorded only. Aggregation: any block
+   blocks, first reason wins (default "Stop hook blocked completion").
+3. **Loop integration** (src/loop/step.ts) — stop hooks fire ONLY at
+   `settle("completed")` points: end_turn/stop_sequence and the text-only
+   `max_tokens` truncation of the final response. They never fire on refused
+   turns, guard-stops, provider errors, exhausted retries, or mid-turn
+   interrupts. A blocked completion appends the reason to history via
+   `history.appendFeedback` and the loop continues in the same turn;
+   continuations pass `stop_hook_active: true` and are capped at
+   `MAX_STOP_CONTINUATIONS` (3) per turn — past the cap the turn completes
+   anyway with an honest reason recorded. Continuations are normal loop
+   iterations, so the token/wall/stuck guards still apply.
+4. **Wiring** — `ChatSessionOptions.stopHooks` / `TaskRunnerOptions.stopHooks`
+   (the TUI's every session, the task runner's session, and print mode via
+   ChatSession fire them; an empty array is unset). Subagent delegates, the
+   fix loop, and the task tool do NOT forward stop hooks. Each run is recorded
+   as a SessionEvent `{type: "hook", event: "stop", decision}` so the audit
+   trail shows every stop pass.
+
 ## Decisions
 
 - **Block at the tool-policy seam, after hooks and before the permission gate** —
@@ -207,6 +246,25 @@ no registry — background jobs fail closed there):
 - **C4: escalation kill with bounded dispose** — SIGTERM first, SIGKILL after
   a 1s grace; dispose settles within the same bound and is idempotent, so
   chat exit never hangs on a stubborn job or double-kills.
+- **C5: matcher is exact alternation, not regex** — `read.*` matches nothing;
+  only the literal names listed. Regex would bring ReDoS and quoting hazards
+  into config files, and the audit's claim is "this hook ran for this tool",
+  which exact names prove without ambiguity.
+- **C5: matcher on run-level/stop entries is a config error, not ignored** —
+  silently dropping a matcher there would give false confidence that gate or
+  stop hooks are scoped; fail-closed at load time is the honest behavior.
+- **C5: stop hooks fire only at completed settles** — a block means "keep
+  working", so it attaches to the completion path; refused/guard-stop/
+  provider-error outcomes are terminal states owned by the loop, and firing
+  hooks into them would compete with the loop's own failure handling.
+- **C5: stop-hook errors are non-blocking** — a hook that could not run is
+  recorded as an error result but never blocks completion. Asymmetric with
+  preToolUse (fail-closed deny) by design: blocking the whole turn over hook
+  infrastructure failure is worse than the hook's intended effect.
+- **C5: continuation cap completes with an honest reason** — a hostile or
+  misconfigured stop hook cannot loop forever; after 3 blocks the turn
+  completes and the cap note rides in the settle reason, so the cap is
+  visible in the transcript instead of silent.
 
 ## Risks
 
@@ -261,3 +319,16 @@ no registry — background jobs fail closed there):
   call itself (unsafe commands need an allow rule), but after launch the job
   runs whatever the shell interprets. Accepted: the same trust model as
   foreground `run_command`.
+- **C5 block-loop burn** — a stop hook that always blocks could consume the
+  turn's token budget through continuations. Bounded: MAX_STOP_CONTINUATIONS
+  (3) caps per-turn continuations, and because each continuation is a normal
+  loop iteration the token/wall/stuck guards still police the total.
+- **C5 untrusted block reasons** — exit-2 stderr and exit-0 JSON reasons are
+  fed back to the model verbatim; a malicious hook could inject prompt
+  content. Accepted: hooks are user-configured commands — the same trust class
+  as preToolUse's stderr feedback channel — and the reason is framed as hook
+  feedback, not as a user or system message.
+- **C5 matcher typos skip hooks silently** — a mistyped tool name means the
+  hook never runs and nothing errors. Accepted: identical semantics to Claude
+  Code; the audit event trail records which hooks actually ran, so a silently
+  skipped hook is diagnosable from the rollout.

@@ -26,16 +26,21 @@
  *    `takeSteering` drains user-typed texts at the iteration top (after the
  *    interrupt check) into a single steering user message; `onThinking`
  *    forwards live thinking deltas (display-only)
+ *  - C5 Stop event (hooks.stop): fires when the turn settles "completed" —
+ *    a block feeds its reason back as model feedback and continues the turn,
+ *    bounded by MAX_STOP_CONTINUATIONS; non-completed statuses never fire it
  */
 
 import type Anthropic from "@anthropic-ai/sdk";
-import type { ApprovalRequest, PermissionMode, PermissionRule, SessionEvent, ToolPolicy } from "../types";
+import type { ApprovalRequest, HookDecisionResult, PermissionMode, PermissionRule, SessionEvent, ToolPolicy } from "../types";
 import type { Provider } from "../providers";
 import { ProviderError } from "../providers";
 import type { ToolExecutor } from "../tools";
 import { validateToolInput } from "../tools";
-import type { ToolHookConfig, ToolHookResult } from "../hooks/tools";
+import type { ToolHookConfig } from "../hooks/tools";
 import { runPreToolHooks, runPostToolHooks } from "../hooks/tools";
+import type { StopHookConfig } from "../hooks/stop";
+import { runStopHooks } from "../hooks/stop";
 import { decisionFeedback, evaluatePermission } from "../permissions/policy";
 import { LoopGuards, toolCallFingerprint, usageTokens } from "./guards";
 import * as history from "./history";
@@ -88,6 +93,15 @@ export interface AgentTurnOptions {
   takeSteering?: () => string[];
   /** Per-tool hooks (PreToolUse/PostToolUse) — Claude Code-compatible; pre-tool-use is fail-closed. */
   toolHooks?: ToolHookConfig;
+  /**
+   * C5 Stop hooks (hooks.stop) — Claude Code-compatible: fire when the turn
+   * settles "completed". A block feeds the reason back as model feedback and
+   * continues the turn (bounded). Absent → the loop is unchanged. Only the
+   * top-level session turns wire this; subagent delegates and the fix-loop
+   * deliberately do not (SubagentStop is a separate event; gate verification
+   * is the fix-loop's bound).
+   */
+  stopHooks?: StopHookConfig;
   /** Deterministic tool policy (docs-driven enforcement, R3): judged AFTER
    *  PreToolUse hooks (on the final merged input/resource) and BEFORE the
    *  permission gate. null = allow; a string = block reason fed back to the model. */
@@ -120,11 +134,18 @@ export interface AgentTurnResult {
 
 const now = (): string => new Date().toISOString();
 
+/**
+ * C5: bounded stop-hook continuations per turn — belt-and-suspenders on top
+ * of the token/wall/stuck guards. A hook that keeps blocking past the cap
+ * settles the turn honestly instead of looping forever.
+ */
+const MAX_STOP_CONTINUATIONS = 3;
+
 export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurnResult> {
   const {
     provider, system, messages, tools, permissions, guards, runId, sessionId, onEvent,
     interactive, permissionMode, approval, onDelta, onThinking, interrupted, takeSteering,
-    toolHooks, toolPolicy, onUsage, onContextPressure,
+    toolHooks, toolPolicy, stopHooks, onUsage, onContextPressure,
   } = options;
   const maxRetries = options.maxConsecutiveRetries ?? 2;
   const toolDefs: Anthropic.Beta.BetaTool[] = tools.map((t) => t.definition);
@@ -149,6 +170,33 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
     replyText: replyParts.join("\n\n"),
     tokensUsed: turnTokens,
   });
+  /**
+   * C5 Stop event: runs the configured stop hooks when the turn is about to
+   * settle "completed". A block feeds its reason back as model feedback and
+   * continues the turn (bounded by MAX_STOP_CONTINUATIONS); past the cap the
+   * turn settles honestly without running the hooks again. Returns the settle
+   * result, or undefined to continue the loop.
+   */
+  let stopContinuations = 0;
+  const settleCompleted = async (reason?: string): Promise<AgentTurnResult | undefined> => {
+    if (stopHooks !== undefined) {
+      if (stopContinuations >= MAX_STOP_CONTINUATIONS) {
+        const capNote = `Stop hook blocked completion ${String(MAX_STOP_CONTINUATIONS)} times — continuation cap reached, completing anyway`;
+        return settle("completed", reason !== undefined ? `${reason}; ${capNote}` : capNote);
+      }
+      const stop = await runStopHooks({ sessionId, stopHookActive: stopContinuations > 0 }, stopHooks);
+      emitHookEvents(onEvent, runId, "stop", stop.results);
+      if (stop.blocked) {
+        stopContinuations++;
+        history.appendFeedback(
+          messages,
+          `A Stop hook blocked this response from completing:\n${stop.blockReason ?? "Stop hook blocked completion"}\nContinue working and address the feedback; finish only when it is satisfied.`,
+        );
+        return undefined;
+      }
+    }
+    return settle("completed", reason);
+  };
 
   for (;;) {
     const wall = guards.checkWallClock();
@@ -222,8 +270,11 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
           continue;
         }
         // Text-only truncation: nothing was executed — accept the turn as-is.
+        // (C5 stop hooks still fire here: a truncated response is a completion.)
         appendAssistant(message);
-        return settle("completed", "final response truncated by max_tokens (no tools executed)");
+        const truncatedSettle = await settleCompleted("final response truncated by max_tokens (no tools executed)");
+        if (truncatedSettle !== undefined) return truncatedSettle;
+        continue;
       }
 
       case "pause_turn": {
@@ -289,7 +340,12 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
       case "end_turn":
       case "stop_sequence": {
         appendAssistant(message);
-        return settle("completed");
+        // C5 Stop event: fires here — a block feeds the reason back and
+        // continues the turn (bounded); every continuation is a normal loop
+        // iteration, so the token/wall/stuck guards still apply.
+        const stopSettle = await settleCompleted();
+        if (stopSettle !== undefined) return stopSettle;
+        continue;
       }
 
       default: {
@@ -526,12 +582,26 @@ async function withPostHooks(
   return isError ? { ...base, is_error: true } : base;
 }
 
-/** Record each tool-hook outcome as a hook SessionEvent (audit trail). */
+/**
+ * Record each hook outcome as a hook SessionEvent (audit trail). ToolHookResult
+ * (pre/post-tool-use) and StopHookResult (C5) are both structurally assignable
+ * here — their decision unions are subsets of the SessionEvent hook union.
+ */
+interface HookEventResult {
+  command: string;
+  decision: HookDecisionResult | "ask" | "block";
+  exitCode: number | null;
+  timedOut: boolean;
+  durationMs: number;
+  outputExcerpt?: string;
+  error?: string;
+}
+
 function emitHookEvents(
   onEvent: ((event: SessionEvent) => void) | undefined,
   runId: string,
-  event: "pre-tool-use" | "post-tool-use",
-  results: ToolHookResult[],
+  event: "pre-tool-use" | "post-tool-use" | "stop",
+  results: HookEventResult[],
 ): void {
   for (const r of results) {
     const excerpt = r.outputExcerpt !== undefined ? r.outputExcerpt : r.error;

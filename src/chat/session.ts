@@ -47,6 +47,7 @@ import { createTaskTool } from "../loop/task";
 import { loadPromotedPrinciples } from "../loop/retro";
 import { loadMemory } from "./memory";
 import type { ToolHookConfig } from "../hooks/tools";
+import type { StopHookConfig } from "../hooks/stop";
 import { createQuestionTool } from "./question";
 import { createTodoTool } from "./todo";
 import type { TodoItem } from "./todo";
@@ -125,6 +126,13 @@ export interface ChatSessionOptions {
    */
   toolHooks?: { pre?: HookEntry[]; post?: HookEntry[] };
   /**
+   * C5 Stop hooks (hooks.stop) from config — fire when a session turn settles
+   * "completed". The session runs them under the same local/no-network sandbox
+   * as the tool hooks. Only top-level session turns fire them; subagent
+   * delegates deliberately do not (SubagentStop is a separate event).
+   */
+  stopHooks?: HookEntry[];
+  /**
    * Interactive question seam. When absent, the question tool is not offered —
    * print/headless mode has no one to ask, and an unanswerable question would
    * stall the agent turn.
@@ -182,6 +190,12 @@ export class ChatSession {
   private readonly contextWindow: number;
   /** Full hook config (cwd + sandbox baked in) — governs session turns, subagent turns, and delegates. */
   private readonly toolHooks: ToolHookConfig | undefined;
+  /**
+   * C5 Stop-hook config (cwd + sandbox baked in) — fired only at the session's
+   * own completed settles, never by delegates. Undefined when hooks.stop is
+   * unset or empty.
+   */
+  private readonly stopHooks: StopHookConfig | undefined;
   /**
    * Docs-driven tool policy (docs enforcement enabled): blocks write_file/
    * edit_file on source/test paths while the docset is incomplete. Built once
@@ -286,6 +300,12 @@ export class ChatSession {
     this.toolHooks =
       options.toolHooks !== undefined
         ? { ...options.toolHooks, cwd: options.cwd, sandbox: CHAT_SANDBOX }
+        : undefined;
+    // C5 Stop hooks: built once — an empty array means "unset" (undefined),
+    // so the turn loop skips the stop pass entirely when nothing is configured.
+    this.stopHooks =
+      options.stopHooks !== undefined && options.stopHooks.length > 0
+        ? { entries: options.stopHooks, cwd: options.cwd, sandbox: CHAT_SANDBOX }
         : undefined;
     // Docs-driven enforcement (R3/R7): the ToolPolicy is built once here and
     // shared by reference with the task tool, so subagent delegates are
@@ -504,6 +524,10 @@ export class ChatSession {
         // with cwd baked in at construction (the same config the task tool
         // forwards to subagent delegates).
         ...(this.toolHooks !== undefined ? { toolHooks: this.toolHooks } : {}),
+        // C5 Stop hooks: fired at this turn's completed settles only — NOT
+        // forwarded to the task tool / subagent delegates (SubagentStop is a
+        // separate event, out of scope here).
+        ...(this.stopHooks !== undefined ? { stopHooks: this.stopHooks } : {}),
         // Docs-driven tool policy (same instance the task tool forwards):
         // judged after hooks, before the permission gate — a blocked write
         // never reaches approval.
