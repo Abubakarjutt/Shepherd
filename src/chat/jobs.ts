@@ -58,6 +58,14 @@ export interface BackgroundJobRegistryOptions {
   cwd: string;
   /** Chat sandbox — only local mode is supported; docker background jobs are out of scope. */
   sandbox: SandboxConfig;
+  /**
+   * C11: job-completion callback — fires ONCE per job after the status
+   * transition, the finishedAt stamp, and pruning: natural completion
+   * ("completed" + exit code) and kill ("killed", exitCode null) both
+   * converge here (dispose's kills do too). Wrapped defensively at the call
+   * site: a throw never skips pruning and never escapes the exit watcher.
+   */
+  onJobFinished?: (job: { id: number; command: string; status: JobStatus; exitCode: number | null }) => void;
 }
 
 /** Structural view of the spawned process — mirrors runner.ts's TrackedProc. */
@@ -85,6 +93,8 @@ interface JobRecord {
 export class BackgroundJobRegistry {
   private readonly cwd: string;
   private readonly sandbox: SandboxConfig;
+  /** C11: job-completion callback — undefined when the chat built no notifier. */
+  private readonly onJobFinished: BackgroundJobRegistryOptions["onJobFinished"];
   private jobs: JobRecord[] = [];
   private nextId = 1;
   private disposed = false;
@@ -92,6 +102,7 @@ export class BackgroundJobRegistry {
   constructor(options: BackgroundJobRegistryOptions) {
     this.cwd = options.cwd;
     this.sandbox = options.sandbox;
+    this.onJobFinished = options.onJobFinished;
   }
 
   /**
@@ -281,6 +292,17 @@ export class BackgroundJobRegistry {
         }
         job.finishedAt = Date.now();
         this.prune();
+        // C11: job-complete fires ONCE here — after the status transition, the
+        // finishedAt stamp, and pruning. Covers natural completion AND kill
+        // (dispose's kills converge here too). Defensive: a throwing callback
+        // never skips pruning and never escapes the watcher.
+        if (this.onJobFinished !== undefined) {
+          try {
+            this.onJobFinished({ id: job.id, command: job.command, status: job.status, exitCode: job.exitCode });
+          } catch {
+            /* inform-only: job notification failures never escape */
+          }
+        }
       })
       .catch(() => {
         /* Bun's exited resolves; belt-and-suspenders so a rejection never escapes */

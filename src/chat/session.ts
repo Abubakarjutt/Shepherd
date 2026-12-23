@@ -42,6 +42,7 @@ import type { Provider } from "../providers";
 import type { ToolExecutor } from "../tools";
 import { workspaceTools } from "../tools";
 import type { BackgroundJobRegistry } from "./jobs";
+import type { NotifyFn, NotifyEvent } from "./notify";
 import { UsageLedger, estimateModelCost, type CostRow } from "./cost";
 import { webFetchTool } from "../tools/webFetch";
 import { LoopGuards } from "../loop/guards";
@@ -100,6 +101,16 @@ export interface ChatSessionOptions {
    * exactly like unattended CI — the print/headless mode relies on this.
    */
   approval?: (request: ApprovalRequest) => Promise<boolean>;
+  /**
+   * C11: notifier for approval-needed / turn-complete events. When present, the
+   * approval seam is wrapped so approval-needed fires BEFORE the prompt is
+   * presented, and the wrapped seam is forwarded to subagent task tools as-is
+   * (delegate approvals notify too). send() fires turn-complete for every
+   * status except "interrupted" (a user-steered interrupt means the user is
+   * right there). Print mode and the task runner never wire notify — inactive
+   * by absence (the C4/C7/C8 precedent).
+   */
+  notify?: NotifyFn;
   onEvent?: (event: SessionEvent) => void;
   systemPrompt?: string;
   /** M6: append-only JSONL session log under .shepherd/sessions/ (for /resume). */
@@ -211,6 +222,8 @@ export class ChatSession {
   private permissions: PermissionRule[];
   private currentMode: PermissionMode;
   private readonly approval: ((request: ApprovalRequest) => Promise<boolean>) | undefined;
+  /** C11: notifier — undefined when the interactive chat built no notifier. */
+  private readonly notify: NotifyFn | undefined;
   private readonly onEvent: ((event: SessionEvent) => void) | undefined;
   private readonly system: string;
   private readonly tools: ToolExecutor[];
@@ -341,12 +354,37 @@ export class ChatSession {
     return this.currentMode;
   }
 
+  /**
+   * C11: defensive notify — a throwing notifier can never kill a turn or an
+   * approval. Notifications inform; they never decide (createNotifier already
+   * never throws, but the seam is host-injectable — the guard is the pin).
+   */
+  private notifySafe(event: NotifyEvent): void {
+    try {
+      this.notify?.(event);
+    } catch {
+      /* inform-only: notification failures never escape the session */
+    }
+  }
+
   constructor(options: ChatSessionOptions) {
     this._sessionId = options.resumeFrom?.sessionId ?? crypto.randomUUID();
     this.provider = options.provider;
     this.permissions = options.permissions ?? [];
     this.currentMode = options.permissionMode ?? "default";
-    this.approval = options.approval;
+    this.notify = options.notify;
+    // C11: when a notifier is present, the approval seam is wrapped so
+    // approval-needed fires BEFORE the prompt is presented. The wrapped seam is
+    // what the task tool / exit_plan_mode forward, so delegate and plan
+    // approvals notify too.
+    const hostApproval = options.approval;
+    this.approval =
+      hostApproval !== undefined && this.notify !== undefined
+        ? async (request: ApprovalRequest) => {
+            this.notifySafe({ event: "approval-needed", tool: request.tool, resource: request.resource });
+            return hostApproval(request);
+          }
+        : hostApproval;
     this.onEvent = options.onEvent;
     this.cwd = options.cwd;
     this.persist = options.persist === true;
@@ -701,6 +739,12 @@ export class ChatSession {
           `The user approved your plan — execute it now with the full toolset:\n\n${plan}\n\nBegin execution.`,
         );
         result = await runAgentTurn(buildTurnOptions(this.system, this.tools, false));
+      }
+      // C11: turn-complete fires right before the return, for every terminal
+      // status except "interrupted" — a user-steered interrupt means the user
+      // is right there. Defensive: a throwing notifier never kills the turn.
+      if (result.status !== "interrupted") {
+        this.notifySafe({ event: "turn-complete", status: result.status });
       }
       return result;
     } finally {

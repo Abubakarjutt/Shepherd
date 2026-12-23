@@ -62,6 +62,7 @@ const TOP_LEVEL_KEYS = new Set([
   "defaultModel",
   "pricing",
   "mcpServers",
+  "notifications",
 ]);
 const GATE_KEYS = new Set(["tests", "lint", "typecheck", "build", "advanced", "security", "coverage", "aiReview", "runtime"]);
 const COMMAND_GATE_KEYS = new Set(["command", "timeoutMs"]);
@@ -89,6 +90,8 @@ const PROVIDER_KEYS = new Set(["apiKeyEnv", "baseUrl", "kind", "model", "context
 /** C8: closed pricing record per model id — USD per million tokens. */
 const PRICING_KEYS = new Set(["inputPerMTok", "outputPerMTok", "cacheReadPerMTok", "cacheWritePerMTok"]);
 const MCP_SERVER_KEYS = new Set(["command", "args", "env", "timeoutMs", "enabled"]);
+/** C11: closed notifications record — bell + command, both optional. */
+const NOTIFICATION_KEYS = new Set(["bell", "command"]);
 const COMMAND_GATES = ["tests", "lint", "typecheck", "build", "advanced"] as const;
 
 // ── Validation helpers ───────────────────────────────────────────────────
@@ -848,6 +851,26 @@ export function validateConfig(raw: Record<string, unknown>, path = "<config>"):
       out[model] = entry;
     }
     config.pricing = out;
+  }
+
+  // notifications (C11) — optional terminal bell + notification command for
+  // approval/turn/job events. Fail-closed like every other section: closed
+  // record (NOTIFICATION_KEYS), bell boolean, command non-empty after trim,
+  // unknown keys rejected. An empty section is valid but inactive (no bell,
+  // no command — createNotifier returns undefined by absence).
+  if (raw.notifications !== undefined) {
+    const p = `${path}:notifications`;
+    const rec = asMapping(raw.notifications, p);
+    assertKeys(rec, NOTIFICATION_KEYS, p);
+    const entry: { bell?: boolean; command?: string } = {};
+    if (rec["bell"] !== undefined) {
+      if (typeof rec["bell"] !== "boolean") throw new ConfigError(`${p}:bell: expected a boolean`);
+      entry.bell = rec["bell"] as boolean;
+    }
+    if (rec["command"] !== undefined) {
+      entry.command = reqString(rec, "command", p); // rejects non-string AND empty-after-trim
+    }
+    config.notifications = entry;
   }
 
   // defaultProvider must reference a configured provider — a dangling name is

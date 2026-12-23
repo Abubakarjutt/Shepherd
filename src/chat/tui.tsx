@@ -76,6 +76,7 @@ import type { Provider } from "../providers";
 import type { ToolExecutor } from "../tools";
 import { ChatSession } from "./session";
 import type { BackgroundJobRegistry } from "./jobs";
+import type { NotifyFn } from "./notify";
 import { loadSkills, buildSkillMessage } from "./skills";
 import type { Skill } from "./skills";
 import type { TodoItem } from "./todo";
@@ -173,6 +174,13 @@ export interface ChatLaunchOptions {
    * (interactive-only by absence).
    */
   mcpPrompts?: McpPromptCommand[];
+  /**
+   * C11: notifier (bell + command) — shared by every session the TUI builds
+   * (fresh AND resumed alike): approval-needed fires before the prompt,
+   * turn-complete fires when a turn ends. cmdChat only: print mode and the
+   * task runner pass none (inactive by absence — the C4/C7/C8 precedent).
+   */
+  notify?: NotifyFn;
 }
 
 type ViewItem = {
@@ -1730,6 +1738,10 @@ export function launchChat(options: ChatLaunchOptions): Instance {
       // C8: pricing reaches every session the TUI builds (fresh AND resumed
       // alike) — print mode and the task runner never pass it.
       ...(options.pricing !== undefined ? { pricing: options.pricing } : {}),
+      // C11: the notifier reaches every session the TUI builds (fresh AND
+      // resumed alike) — print mode and the task runner never pass it
+      // (inactive by absence).
+      ...(options.notify !== undefined ? { notify: options.notify } : {}),
       // C7: the interactive chat enables checkpoints for every session it
       // builds — fresh AND resumed alike (the resumed store rehydrates).
       ...(options.checkpoints === true ? { checkpoints: true } : {}),
