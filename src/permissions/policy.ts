@@ -186,7 +186,9 @@ const EDIT_ACTIONS: readonly string[] = ["write_file", "edit_file"];
  * mode auto-approve `ask` decisions for this action? Modes only exist for
  * interactive sessions — unattended runs ignore them (ask still degrades to
  * deny). Hard rails are never bent by a mode: banned interpreter/shell wrappers
- * stay denied and deny rules stay denied.
+ * stay denied and deny rules stay denied. "plan" restricts capability instead of
+ * relaxing approval — it auto-approves nothing (falls through to false), so asks
+ * still route to the user.
  */
 export function modeAutoApproves(mode: PermissionMode | undefined, action: string): boolean {
   if (mode === "bypass") return true;
@@ -194,10 +196,11 @@ export function modeAutoApproves(mode: PermissionMode | undefined, action: strin
   return false;
 }
 
-/** Cycle order matching Claude Code's Shift+Tab: default → edits → bypass → default. */
+/** Cycle order matching Claude Code's Shift+Tab: default → edits → plan → bypass → default. */
 export function cyclePermissionMode(mode: PermissionMode): PermissionMode {
   if (mode === "default") return "edits";
-  if (mode === "edits") return "bypass";
+  if (mode === "edits") return "plan";
+  if (mode === "plan") return "bypass";
   return "default";
 }
 

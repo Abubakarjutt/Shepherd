@@ -97,6 +97,13 @@ shepherd gate                   # runs the gates, prints the verdict
   is consumed by the next send (`/clear` and `/resume` drop it). Images are
   sent ahead of your text, in the order Anthropic documents; a malformed
   attachment fails closed before the history is touched.
+- **Plan mode:** in plan mode the agent explores read-only — its toolset is
+  restricted to read tools (no writes, no commands, no background jobs) — and
+  proposes a plan via `exit_plan_mode` before touching anything. You approve
+  (`1`/`y`) to begin execution with the full toolset, or reject (`3`/`n`/`Esc`)
+  to have it revise; there is no "always allow" — seeing plans is the point.
+  Ask rules stay asks in plan mode: the mode restricts capability, never
+  relaxes approval.
 - **Permissions:** safe commands (`ls`, `cat`, `grep`, `git status`, `bun test`, …) run
   without asking. Anything else a config rule marks `ask` — or any command not in the safe
   list — prompts you with three options: `1`/`y` allow once, `2`/`a` always allow (the rule
@@ -105,11 +112,13 @@ shepherd gate                   # runs the gates, prints the verdict
   return can't sign off an action; a declined action is fed back to the model so it finds
   another way within policy. Shell wrappers (`sh -c`, `bash -c`, `node -e`, `eval`, `sudo`)
   and config `deny` rules stay hard-denied in every mode.
-- **Auto modes:** Shift+Tab cycles `default → auto-edits → bypass`. auto-edits approves
-  file-edit prompts (`write_file` / `edit_file`) without asking — commands still prompt;
-  bypass approves every prompt. The active mode shows on the bottom rail (`auto-edits ·` /
-  `bypass ·`). Hard rails never bend: banned wrappers and deny rules stay denied, and
-  unattended runs (CI, `--print`) ignore modes entirely — an `ask` there still degrades to deny.
+- **Auto modes:** Shift+Tab (or `/mode <name>`) cycles `default → auto-edits → plan →
+  bypass`. auto-edits approves file-edit prompts (`write_file` / `edit_file`) without
+  asking — commands still prompt; plan restricts the toolset to read-only exploration
+  with a plan-approval gate (above); bypass approves every prompt. The active mode shows
+  on the bottom rail (`auto-edits ·` / `plan ·` in magenta / `bypass ·`). Hard rails never
+  bend: banned wrappers and deny rules stay denied, and unattended runs (CI, `--print`)
+  ignore modes entirely — an `ask` there still degrades to deny.
 - **Interface:** a persistent bottom rail carries the live context meter (`ctx ███░░░░░░░ 30%`
   — green, then yellow, then red as compaction nears), the provider · model, and your working
   directory. Turns animate a braille spinner with elapsed seconds; tool calls show as `▸`

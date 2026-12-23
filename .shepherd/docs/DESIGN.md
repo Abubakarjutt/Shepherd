@@ -182,6 +182,46 @@ when a turn completed:
    as a SessionEvent `{type: "hook", event: "stop", decision}` so the audit
    trail shows every stop pass.
 
+**Plan mode (C6)** adds a fourth permission mode — read-only exploration
+with a proposed-plan approval gate — so the agent can survey the codebase and
+present a plan before touching anything:
+
+1. **Mode surface** (src/types.ts, src/permissions/policy.ts) —
+   `PermissionMode` is `"default" | "edits" | "plan" | "bypass"`; Shift+Tab and
+   `/mode` cycle `default → edits → plan → bypass`. `modeAutoApproves` returns
+   false for plan: it restricts capability instead of relaxing approval, so
+   ask rules stay asks in plan mode.
+2. **Toolset filtering** (src/chat/planMode.ts) — `PLAN_MODE_READ_ONLY_TOOLS`
+   is an explicit allowlist (read_file, glob, grep, find_code, file_api,
+   trace_calls, repo_map, web_fetch, use_skill, question, todo);
+   `filterPlanModeTools` keeps only those names, order-preserving. Excluded
+   tools fail closed by absence: a plan-mode call to `write_file` or
+   `run_command` is simply an unknown-tool is_error — there is no deny path to
+   bypass. `createExitPlanModeTool` exposes the proposal surface with a strict
+   `{plan: string}` schema (empty plan → is_error, seam never called); it is
+   wired in the ChatSession constructor only when an approval seam exists and
+   no custom tool already takes the name.
+3. **Approval + re-issue** (src/loop/step.ts, src/chat/session.ts) —
+   approving `exit_plan_mode` runs the normal approval seam
+   (`{tool: "exit_plan_mode", resource: <plan>}`), flips the session mode to
+   default, and sets `planApproved`; the loop checks that seam after the
+   interrupt check and before the steering drain, settling `plan-approved`.
+   `send()` consumes the status internally: it appends framed plan feedback
+   ("The user approved your plan — execute it now with the full toolset") and
+   re-issues ONE turn with the full toolset, the default system prompt, and
+   the same guards — at most one continuation per approval. Rejecting keeps
+   plan mode with an is_error revise message; the model revises and calls
+   `exit_plan_mode` again.
+4. **TUI** (src/chat/tui.tsx) — magenta `plan` rail badge, the plan-approval
+   prompt renders the plan (2000-char truncate) with approve/reject-only keys
+   (`1/y` approve, `3/n/esc` reject — no "always" option, and the
+   always-persist guard excludes exit_plan_mode by construction), and approval
+   flips the display mode to default with a system item. PLAN_MODE_NOTE rides
+   the plan-mode system prompt only. Plan mode is interactive-only: print and
+   task-runner sessions never sample it, so `plan-approved` never surfaces
+   there (the task-runner TaskStatus member exists solely for the
+   passthrough typecheck — fail-closed needs-human if ever reached).
+
 ## Decisions
 
 - **Block at the tool-policy seam, after hooks and before the permission gate** —
@@ -265,6 +305,32 @@ when a turn completed:
   misconfigured stop hook cannot loop forever; after 3 blocks the turn
   completes and the cap note rides in the settle reason, so the cap is
   visible in the transcript instead of silent.
+- **C6: exclusion by absence, not by denial** — plan-mode write/execution
+  tools are simply not in the toolset; a call to an absent tool is an
+  unknown-tool is_error. A deny path would have to be enforced at the policy
+  seam and could be reached by tool renames or MCP tools; absence is
+  structural and cannot be bypassed.
+- **C6: plan restricts capability, never relaxes approval** — `modeAutoApproves`
+  is false for plan; ask rules stay asks, hard rails stay hard. The mode's
+  job is to bound what the agent CAN do before approval, not to pre-approve
+  anything — the opposite polarity of edits/bypass, which is why it falls
+  through to false rather than joining the auto-approve table.
+- **C6: `plan-approved` is consumed inside send(), never surfaced** — print
+  and task-runner sessions never sample plan mode, so the status cannot reach
+  their status routing; the TaskRunner TaskStatus member exists only so the
+  passthrough typechecks, mapping fail-closed to needs-human if ever reached.
+  Keeping the continuation private to the interactive session means the
+  approval semantics (one re-issue, same guards) are stated once.
+- **C6: at most one continuation per approval** — the re-issue happens exactly
+  once inside the same send(); a second approval cannot arrive because
+  exit_plan_mode is gone from the execution toolset by construction. The
+  approved plan rides into history as framed feedback, so the execution turn
+  has the plan verbatim even if the model's own context was compacted.
+- **C6: no "always allow" for plan approval** — the TUI approval prompt for
+  exit_plan_mode offers approve/reject only, and the always-persist guard
+  excludes the tool by construction. "Always allow exit_plan_mode" would mean
+  "never see plans" — it defeats the mode's purpose, and persisting it would
+  smuggle a mode bypass into the rules file.
 
 ## Risks
 
@@ -332,3 +398,18 @@ when a turn completed:
   hook never runs and nothing errors. Accepted: identical semantics to Claude
   Code; the audit event trail records which hooks actually ran, so a silently
   skipped hook is diagnosable from the rollout.
+- **C6 allowlist drift** — a newly added tool with write or execution
+  capability is excluded from plan mode by default (fail-closed), but a newly
+  added READ tool stays excluded until someone lists it in
+  `PLAN_MODE_READ_ONLY_TOOLS`. Accepted: the failure direction is safe (the
+  agent asks rather than silently gaining capability), and the allowlist lives
+  next to the tool registry so the omission is visible in review.
+- **C6 plan-mode exploration cost** — a plan-mode turn that never calls
+  exit_plan_mode burns the turn's token/wall guards and completes without
+  execution. Accepted: the guards police it exactly as any other turn, and
+  the settle reason makes the outcome visible in the transcript.
+- **C6 approval mid-turn races steering** — queued steering text can arrive
+  between the approval and the loop's plan-approved check. Accepted: the
+  steering drain runs AFTER the planApproved check, so queued text survives
+  into the execution turn as one user message — typed intent is never
+  discarded, matching the C1 interrupt-over-steering invariant.

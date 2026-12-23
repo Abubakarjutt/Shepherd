@@ -180,7 +180,7 @@ const HELP_TEXT =
   "  /remember <fact> append a dated fact — injected into every session\n" +
   "  /permissions     show permission mode + active rules\n" +
   "  /mode            cycle permission mode (same as shift+tab)\n" +
-  "  /mode <name>      set directly: default, edits, or bypass\n" +
+  "  /mode <name>      set directly: default, edits, plan, or bypass\n" +
   "  /compact         preview a compaction summary, confirm to apply\n" +
   "  /<skill> [args]  invoke a skill with your request\n" +
   "  /clear           start a new conversation\n" +
@@ -189,9 +189,10 @@ const HELP_TEXT =
   "tab completes a command while typing. anything else is sent to the model.\n" +
   "approval prompts: 1/y = allow once · 2/a = always allow (rule saved to .shepherd/permissions.json) · 3/n = deny\n" +
   "  (esc also denies — enter never allows).\n" +
+  "plan approval: 1/y = approve (begin execution with full tools) · 3/n/esc = reject (revise the plan) — no always option.\n" +
   "question prompts: press a number to pick an option · type an answer + Enter · esc skips.\n" +
   "during a turn: esc requests an interrupt (applies at the next safe point) · typed text + Enter queues steering for the running turn.\n" +
-  "shift+tab cycles permission mode: default → auto-edits (file edits auto-approved) → bypass (all prompts auto-approved).\n" +
+  "shift+tab cycles permission mode: default → auto-edits (file edits auto-approved) → plan (read-only exploration — the agent proposes a plan for your approval) → bypass (all prompts auto-approved).\n" +
   "read-only commands and the repo's own test/typecheck commands are auto-approved; everything else asks.\n" +
   "hard rails never bend: banned interpreter/shell wrappers are denied, deny rules win, unattended runs ignore modes.";
 
@@ -199,6 +200,7 @@ const HELP_TEXT =
 const MODE_NOTES: Record<PermissionMode, string> = {
   default: "permission mode: default — asks route to you",
   edits: "permission mode: auto-edits — file edits are approved automatically; commands still ask",
+  plan: "permission mode: plan — read-only exploration; the agent proposes a plan via exit_plan_mode for your approval before any changes",
   bypass: "permission mode: bypass — ALL prompts are approved automatically; deny rules and banned wrappers still block",
 };
 
@@ -561,7 +563,10 @@ export function ChatApp({
    */
   const resolveApproval = useCallback(
     (choice: "allow" | "always" | "deny") => {
-      if (choice === "always" && pending !== null) {
+      // C6: plan approval (exit_plan_mode) is allow/deny only — persisting an
+      // "always" rule for it would let future plans auto-execute without review
+      // (the key handler never offers "always"; this guard is defense in depth).
+      if (choice === "always" && pending !== null && pending.tool !== "exit_plan_mode") {
         const rule = ruleForApproval(pending);
         const scope = rule.resource !== undefined ? ` ${rule.resource}` : "";
         try {
@@ -585,6 +590,14 @@ export function ChatApp({
             ),
           ]);
         }
+      }
+      // C6: approving the plan exits the TUI's own mode display state — the
+      // session flips its mode in onPlanApproved when the tool executes.
+      if (choice !== "deny" && pending !== null && pending.tool === "exit_plan_mode") {
+        modeRef.current = "default";
+        setMode("default");
+        bridge.mode = "default";
+        setItems((prev) => [...prev, nextItem("system", "plan approved — executing with full tools")]);
       }
       pendingResolve.current?.(choice !== "deny");
       pendingResolve.current = null;
@@ -875,7 +888,7 @@ export function ChatApp({
         ...prev,
         nextItem(
           "system",
-          `permission mode: ${modeRef.current} (shift+tab or /mode cycles default → auto-edits → bypass)\n` +
+          `permission mode: ${modeRef.current} (shift+tab or /mode cycles default → auto-edits → plan → bypass)\n` +
             `rules (ordered, last match wins):\n${rulesText}\n${sourceNote}\n` +
             "hard rails: banned interpreter/shell wrappers are never granted; deny rules always win over asks",
         ),
@@ -884,17 +897,25 @@ export function ChatApp({
     }
 
     // /mode — encoding-independent alternative to Shift+Tab: cycle (no arg)
-    // or set directly (default | edits | bypass). Some terminals' Shift+Tab
-    // bytes never reach the parser as tab+shift, so this command is the
-    // guaranteed way to switch modes.
+    // or set directly (default | edits | plan | bypass). Some terminals'
+    // Shift+Tab bytes never reach the parser as tab+shift, so this command is
+    // the guaranteed way to switch modes.
     if (text === "/mode" || text.startsWith("/mode ")) {
       const arg = text.slice("/mode".length).trim();
       const named: PermissionMode | null =
-        arg === "default" ? "default" : arg === "edits" ? "edits" : arg === "bypass" ? "bypass" : null;
+        arg === "default"
+          ? "default"
+          : arg === "edits"
+            ? "edits"
+            : arg === "plan"
+              ? "plan"
+              : arg === "bypass"
+                ? "bypass"
+                : null;
       if (arg !== "" && named === null) {
         setItems((prev) => [
           ...prev,
-          nextItem("system", `unknown mode "${arg}" — use /mode (cycle) or /mode default|edits|bypass`),
+          nextItem("system", `unknown mode "${arg}" — use /mode (cycle) or /mode default|edits|plan|bypass`),
         ]);
         return;
       }
@@ -1027,11 +1048,15 @@ export function ChatApp({
     // Approval prompt swallows all input until decided. Enter deliberately does
     // nothing — an accidental return must never allow an action.
     if (pending !== null) {
+      // C6: plan approval (exit_plan_mode) is allow/deny only — "always" does
+      // nothing here (a persisted rule would let future plans auto-execute
+      // without review). Enter deliberately does nothing either way.
+      const isPlanApproval = pending.tool === "exit_plan_mode";
       // Claude Code-style options: 1 = allow once, 2 = always allow (persisted
       // rule), 3 = deny. Enter deliberately does nothing — an accidental return
       // must never allow an action; esc denies like Claude Code.
       if (input === "y" || input === "Y" || input === "1") resolveApproval("allow");
-      else if (input === "a" || input === "A" || input === "2") resolveApproval("always");
+      else if (!isPlanApproval && (input === "a" || input === "A" || input === "2")) resolveApproval("always");
       else if (input === "n" || input === "N" || input === "3" || key.escape) resolveApproval("deny");
       return;
     }
@@ -1267,25 +1292,50 @@ export function ChatApp({
         )}
       </Static>
       {pending !== null && (
-        <Box flexDirection="column" borderStyle="round" borderColor="yellow" margin={1} paddingX={1}>
-          <Text bold color="yellow">
-            approval
+        <Box
+          flexDirection="column"
+          borderStyle="round"
+          borderColor={pending.tool === "exit_plan_mode" ? "magenta" : "yellow"}
+          margin={1}
+          paddingX={1}
+        >
+          <Text bold color={pending.tool === "exit_plan_mode" ? "magenta" : "yellow"}>
+            {pending.tool === "exit_plan_mode" ? "plan approval" : "approval"}
           </Text>
-          <Text>
-            <Text bold>{pending.tool}</Text>
-            <Text> · {truncate(pending.resource, 200)}</Text>
-          </Text>
+          {pending.tool === "exit_plan_mode" ? (
+            // C6: the plan itself is the resource — rendered truncated (the
+            // full plan rides into history via the approval feedback anyway).
+            <Text>{truncate(pending.resource, 2000)}</Text>
+          ) : (
+            <Text>
+              <Text bold>{pending.tool}</Text>
+              <Text> · {truncate(pending.resource, 200)}</Text>
+            </Text>
+          )}
           <Text dimColor>{pending.reason}</Text>
           <Box flexDirection="column" marginTop={1}>
-            <Text>
-              <Text color="green" bold>1</Text>/y  allow once
-            </Text>
-            <Text>
-              <Text color="green" bold>2</Text>/a  always allow — save rule (.shepherd/permissions.json)
-            </Text>
-            <Text>
-              <Text color="red" bold>3</Text>/n  deny (esc also denies — enter never allows)
-            </Text>
+            {pending.tool === "exit_plan_mode" ? (
+              <>
+                <Text>
+                  <Text color="green" bold>1</Text>/y  approve — begin execution with full tools
+                </Text>
+                <Text>
+                  <Text color="red" bold>3</Text>/n  reject — revise the plan (esc also rejects — enter never allows)
+                </Text>
+              </>
+            ) : (
+              <>
+                <Text>
+                  <Text color="green" bold>1</Text>/y  allow once
+                </Text>
+                <Text>
+                  <Text color="green" bold>2</Text>/a  always allow — save rule (.shepherd/permissions.json)
+                </Text>
+                <Text>
+                  <Text color="red" bold>3</Text>/n  deny (esc also denies — enter never allows)
+                </Text>
+              </>
+            )}
           </Box>
         </Box>
       )}
@@ -1368,8 +1418,8 @@ export function ChatApp({
         </Text>
         <Text dimColor>
           {mode !== "default" && (
-            <Text color={mode === "bypass" ? "red" : "yellow"} bold>
-              {mode === "bypass" ? "bypass" : "auto-edits"} ·{" "}
+            <Text color={mode === "bypass" ? "red" : mode === "plan" ? "magenta" : "yellow"} bold>
+              {mode === "bypass" ? "bypass" : mode === "plan" ? "plan" : "auto-edits"} ·{" "}
             </Text>
           )}
           {currentKey} · {truncate(session.model, 28)}

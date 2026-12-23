@@ -42,7 +42,8 @@ import type { BackgroundJobRegistry } from "./jobs";
 import { webFetchTool } from "../tools/webFetch";
 import { LoopGuards } from "../loop/guards";
 import { runAgentTurn } from "../loop/step";
-import type { AgentTurnResult } from "../loop/step";
+import type { AgentTurnOptions, AgentTurnResult } from "../loop/step";
+import { appendFeedback } from "../loop/history";
 import { createTaskTool } from "../loop/task";
 import { loadPromotedPrinciples } from "../loop/retro";
 import { loadMemory } from "./memory";
@@ -51,7 +52,8 @@ import type { StopHookConfig } from "../hooks/stop";
 import { createQuestionTool } from "./question";
 import { createTodoTool } from "./todo";
 import type { TodoItem } from "./todo";
-import { CHAT_SYSTEM_PROMPT, docsMandate } from "./prompt";
+import { CHAT_SYSTEM_PROMPT, docsMandate, PLAN_MODE_NOTE } from "./prompt";
+import { createExitPlanModeTool, filterPlanModeTools } from "./planMode";
 import { loadProjectContext } from "../context/agents";
 import { appendSessionEvent, sessionsDir } from "./persistence";
 import { validateImageBlocks } from "./images";
@@ -226,6 +228,17 @@ export class ChatSession {
   private interruptRequested = false;
   /** C1: texts typed mid-turn, queued for injection as steering at the next loop boundary. */
   private steeringQueue: string[] = [];
+  /**
+   * C6: exit_plan_mode — built in the constructor body ONLY when an approval
+   * seam exists (field initializers run before the body, so they can't read
+   * this.approval). Not part of this.tools: send() samples it onto the turn
+   * toolset only while the session is in "plan" mode.
+   */
+  private exitPlanTool: ToolExecutor | undefined;
+  /** C6: flipped by onPlanApproved when the user approves — the loop settles "plan-approved" at the next boundary. */
+  private planApprovalRequested = false;
+  /** C6: the approved plan text — send() consumes it and feeds it back as the execution directive. */
+  private approvedPlan: string | null = null;
 
   get sessionId(): string {
     return this._sessionId;
@@ -403,6 +416,17 @@ export class ChatSession {
     // is a harness service, not a command. Private/local addresses are blocked.
     if (!seen.has("web_fetch")) extra.push(webFetchTool());
     this.tools = [...workspace, ...extra];
+    // C6 plan mode: exit_plan_mode exists only when a host approval seam is
+    // present — a headless session has no one to approve a plan, so the tool
+    // is never offered and plan mode degrades to read-only exploration under
+    // the loop guards. Assigned here (constructor body) because the field
+    // initializer above can't read this.approval yet.
+    if (this.approval !== undefined && !seen.has("exit_plan_mode")) {
+      this.exitPlanTool = createExitPlanModeTool({
+        approve: this.approval,
+        onApproved: (plan) => this.onPlanApproved(plan),
+      });
+    }
 
     if (this.persist) {
       try {
@@ -426,9 +450,21 @@ export class ChatSession {
     this.provider = provider;
   }
 
-  /** Shift+Tab auto mode: hot-swap the permission mode (TUI cycles default → edits → bypass). */
+  /** Shift+Tab auto mode: hot-swap the permission mode (TUI cycles default → edits → plan → bypass). */
   setMode(mode: PermissionMode): void {
     this.currentMode = mode;
+  }
+
+  /**
+   * C6: the user approved the plan — exit plan mode (the session's own mode
+   * state flips here, so the re-issued execution turn reads "default"), record
+   * the plan for send() to feed back, and flag the loop so it settles
+   * "plan-approved" at the next safe boundary.
+   */
+  private onPlanApproved(plan: string): void {
+    this.approvedPlan = plan;
+    this.planApprovalRequested = true;
+    this.currentMode = "default";
   }
 
   /**
@@ -457,6 +493,10 @@ export class ChatSession {
    * no guards, no compaction. The TUI's /attach queue is the only producer:
    * task runner, print mode, and subagents stay on the three-argument form,
    * byte-identical behavior.
+   * C6 plan mode: when currentMode is "plan", the turn runs on the read-only
+   * toolset + PLAN_MODE_NOTE; once the user approves via exit_plan_mode, send()
+   * consumes the "plan-approved" settle, feeds the approved plan back as the
+   * execution directive, and re-issues the turn ONCE with the full toolset.
    */
   async send(
     text: string,
@@ -469,6 +509,10 @@ export class ChatSession {
     // the previous turn is cleared — Esc applies to exactly one turn.
     this.fanOutReset?.();
     this.interruptRequested = false;
+    // C6: clear any leftover plan-approval state from a previous turn (e.g. an
+    // approval that an interrupt overtook) — every send() starts clean.
+    this.planApprovalRequested = false;
+    this.approvedPlan = null;
     // C3 fail-closed validation BEFORE any mutation: a malformed attachment
     // throws AttachmentError here — history, guards, and compaction untouched.
     if (attachments !== undefined) validateImageBlocks(attachments);
@@ -490,49 +534,86 @@ export class ChatSession {
     let historyReplaced = await this.maybeCompact();
 
     const guards = new LoopGuards(CHAT_GUARD_CONFIG);
+    // C6 plan mode: toolset + system note are sampled per turn boundary —
+    // submit() is busy-gated, so a mode change cannot happen mid-turn. The
+    // plan phase carries the read-only tools + PLAN_MODE_NOTE + exit_plan_mode
+    // (only when a seam exists); on approval send() re-issues with the full
+    // toolset under the SAME guards.
+    const planMode = this.currentMode === "plan";
+    const planSeam = planMode && this.exitPlanTool !== undefined;
+    const turnTools = planMode
+      ? [...filterPlanModeTools(this.tools), ...(this.exitPlanTool !== undefined ? [this.exitPlanTool] : [])]
+      : this.tools;
+    const turnSystem = planMode ? `${this.system}\n\n${PLAN_MODE_NOTE}` : this.system;
+    /** Build one runAgentTurn option set. permissionMode reads this.currentMode
+     *  at BUILD time, so the execution re-issue picks up "default" after
+     *  onPlanApproved flipped the mode. */
+    const buildTurnOptions = (system: string, tools: ToolExecutor[], withPlanSeam: boolean): AgentTurnOptions => ({
+      provider: this.provider,
+      system,
+      messages: this.messages,
+      tools,
+      permissions: this.permissions,
+      guards,
+      runId: this.runId,
+      sessionId: this.sessionId,
+      ...(this.onEvent !== undefined ? { onEvent: this.onEvent } : {}),
+      interactive: this.approval !== undefined,
+      permissionMode: this.currentMode,
+      ...(this.approval !== undefined ? { approval: this.approval } : {}),
+      ...(onDelta !== undefined ? { onDelta } : {}),
+      ...(onThinking !== undefined ? { onThinking } : {}),
+      // C1 mid-turn control: boundary-only interrupt + steering drain. The
+      // queue SURVIVES an interrupt (the loop checks interrupt before
+      // steering), so remaining steering starts the next turn automatically.
+      interrupted: () => this.interruptRequested,
+      takeSteering: () => this.drainSteering(),
+      // C6: the plan-approval seam rides the plan-phase call only — the loop
+      // settles "plan-approved" at the next boundary once the user approves.
+      ...(withPlanSeam ? { planApproved: () => this.planApprovalRequested } : {}),
+      // Measured usage: the provider-reported prompt size anchors the
+      // context meter and compaction thresholds (chars/4 fills the gaps).
+      onUsage: (usage) => this.recordUsage(usage),
+      // Mid-turn compaction: between loop iterations, after tool results are
+      // appended — a long turn can't overflow the window mid-flight.
+      // maybeCompact never throws, so the loop is never killed by compaction.
+      onContextPressure: async () => {
+        historyReplaced = (await this.maybeCompact()) || historyReplaced;
+      },
+      // Tool hooks run under the session's sandbox — local, no network —
+      // with cwd baked in at construction (the same config the task tool
+      // forwards to subagent delegates).
+      ...(this.toolHooks !== undefined ? { toolHooks: this.toolHooks } : {}),
+      // C5 Stop hooks: fired at this turn's completed settles only — NOT
+      // forwarded to the task tool / subagent delegates (SubagentStop is a
+      // separate event, out of scope here).
+      ...(this.stopHooks !== undefined ? { stopHooks: this.stopHooks } : {}),
+      // Docs-driven tool policy (same instance the task tool forwards):
+      // judged after hooks, before the permission gate — a blocked write
+      // never reaches approval.
+      ...(this.toolPolicy !== undefined ? { toolPolicy: this.toolPolicy } : {}),
+    });
     try {
-      return await runAgentTurn({
-        provider: this.provider,
-        system: this.system,
-        messages: this.messages,
-        tools: this.tools,
-        permissions: this.permissions,
-        guards,
-        runId: this.runId,
-        sessionId: this.sessionId,
-        ...(this.onEvent !== undefined ? { onEvent: this.onEvent } : {}),
-        interactive: this.approval !== undefined,
-        permissionMode: this.currentMode,
-        ...(this.approval !== undefined ? { approval: this.approval } : {}),
-        ...(onDelta !== undefined ? { onDelta } : {}),
-        ...(onThinking !== undefined ? { onThinking } : {}),
-        // C1 mid-turn control: boundary-only interrupt + steering drain. The
-        // queue SURVIVES an interrupt (the loop checks interrupt before
-        // steering), so remaining steering starts the next turn automatically.
-        interrupted: () => this.interruptRequested,
-        takeSteering: () => this.drainSteering(),
-        // Measured usage: the provider-reported prompt size anchors the
-        // context meter and compaction thresholds (chars/4 fills the gaps).
-        onUsage: (usage) => this.recordUsage(usage),
-        // Mid-turn compaction: between loop iterations, after tool results are
-        // appended — a long turn can't overflow the window mid-flight.
-        // maybeCompact never throws, so the loop is never killed by compaction.
-        onContextPressure: async () => {
-          historyReplaced = (await this.maybeCompact()) || historyReplaced;
-        },
-        // Tool hooks run under the session's sandbox — local, no network —
-        // with cwd baked in at construction (the same config the task tool
-        // forwards to subagent delegates).
-        ...(this.toolHooks !== undefined ? { toolHooks: this.toolHooks } : {}),
-        // C5 Stop hooks: fired at this turn's completed settles only — NOT
-        // forwarded to the task tool / subagent delegates (SubagentStop is a
-        // separate event, out of scope here).
-        ...(this.stopHooks !== undefined ? { stopHooks: this.stopHooks } : {}),
-        // Docs-driven tool policy (same instance the task tool forwards):
-        // judged after hooks, before the permission gate — a blocked write
-        // never reaches approval.
-        ...(this.toolPolicy !== undefined ? { toolPolicy: this.toolPolicy } : {}),
-      });
+      let result = await runAgentTurn(buildTurnOptions(turnSystem, turnTools, planSeam));
+      // C6 consumption: the user approved the plan mid-turn — feed the approved
+      // plan back as a user message (it survives compaction and anchors the
+      // execution turn; consecutive user messages are API-safe — they merge,
+      // the same shape steering takes after tool results), then re-issue with
+      // the FULL toolset and the default-mode system. At most ONE continuation:
+      // the mode is now "default", so exit_plan_mode is absent from the re-issued
+      // toolset and the planApproved seam is unwired. Same LoopGuards keep the
+      // accounting honest across both phases; the finally below covers both.
+      if (result.status === "plan-approved" && this.approvedPlan !== null) {
+        const plan = this.approvedPlan;
+        this.planApprovalRequested = false;
+        this.approvedPlan = null;
+        appendFeedback(
+          this.messages,
+          `The user approved your plan — execute it now with the full toolset:\n\n${plan}\n\nBegin execution.`,
+        );
+        result = await runAgentTurn(buildTurnOptions(this.system, this.tools, false));
+      }
+      return result;
     } finally {
       // Portability: thinking blocks never survive into stored/resumable history.
       this.stripThinking();

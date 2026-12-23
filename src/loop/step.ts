@@ -51,7 +51,8 @@ export type TurnStatus =
   | "guard-stop" // a loop guard fired (stuck / budget / wall clock)
   | "provider-error" // provider failed (auth / rate-limit / api / unexpected stop)
   | "retries-exhausted" // consecutive truncated / re-issued turns hit the cap
-  | "interrupted"; // C1: the user interrupted the turn at a safe boundary (Esc)
+  | "interrupted" // C1: the user interrupted the turn at a safe boundary (Esc)
+  | "plan-approved"; // C6: the user approved the plan mid-turn — the caller re-issues a full-toolset turn to execute
 
 export interface AgentTurnOptions {
   provider: Provider;
@@ -91,6 +92,16 @@ export interface AgentTurnOptions {
    * Optional: loops behave identically without it.
    */
   takeSteering?: () => string[];
+  /**
+   * C6 plan-approval seam: returns true once the user approved the plan during
+   * a plan-mode turn (the exit_plan_mode tool flips the session's flag). Checked
+   * at the top of every iteration AFTER the interrupt check and BEFORE the
+   * steering drain — Esc still wins; a queued steering queue survives and starts
+   * the execution turn instead of being lost. The caller (ChatSession.send)
+   * consumes the "plan-approved" settle and re-issues the turn with the full
+   * toolset. Optional: loops behave identically without it.
+   */
+  planApproved?: () => boolean;
   /** Per-tool hooks (PreToolUse/PostToolUse) — Claude Code-compatible; pre-tool-use is fail-closed. */
   toolHooks?: ToolHookConfig;
   /**
@@ -144,7 +155,7 @@ const MAX_STOP_CONTINUATIONS = 3;
 export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurnResult> {
   const {
     provider, system, messages, tools, permissions, guards, runId, sessionId, onEvent,
-    interactive, permissionMode, approval, onDelta, onThinking, interrupted, takeSteering,
+    interactive, permissionMode, approval, onDelta, onThinking, interrupted, takeSteering, planApproved,
     toolHooks, toolPolicy, stopHooks, onUsage, onContextPressure,
   } = options;
   const maxRetries = options.maxConsecutiveRetries ?? 2;
@@ -209,6 +220,15 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
     // the end of the previous iteration), so settling is always valid.
     if (interrupted?.() === true) {
       return settle("interrupted", "the user interrupted the turn at the next safe boundary");
+    }
+
+    // C6 plan-approval seam: checked AFTER the interrupt check (Esc wins) and
+    // BEFORE the steering drain (queued steering survives into the execution
+    // turn). The exit_plan_mode tool flips the session's flag when the user
+    // approves; settling here lets send() re-issue the turn with the full
+    // toolset instead of continuing the read-only loop.
+    if (planApproved?.() === true) {
+      return settle("plan-approved", "the user approved the plan — execution continues in a follow-up turn with the full toolset");
     }
 
     // C1 steering seam: drained AFTER the interrupt check and BEFORE the

@@ -58,7 +58,12 @@ export type TaskStatus =
   // C1 turn status: the task runner never requests interrupts, so this is
   // unreachable at runtime — it exists so the turn-status passthrough above
   // typechecks (fail-closed: an unknown status would map to needs-human).
-  | "interrupted";
+  | "interrupted"
+  // C6 turn status: task-runner sessions never set permissionMode "plan" (and
+  // send() consumes "plan-approved" internally), so this is unreachable at
+  // runtime — it exists so the turn-status passthrough typechecks (fail-closed:
+  // an unknown status would map to needs-human).
+  | "plan-approved";
 
 export type TaskOutcome = "completed" | "failed" | "needs-human";
 
