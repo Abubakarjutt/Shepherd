@@ -618,8 +618,8 @@ export function validateConfig(raw: Record<string, unknown>, path = "<config>"):
     const rec = asMapping(raw.sandbox, `${path}:sandbox`);
     assertKeys(rec, SANDBOX_KEYS, `${path}:sandbox`);
     const mode = rec.mode;
-    if (mode !== undefined && mode !== "docker" && mode !== "local") {
-      throw new ConfigError(`${path}:sandbox.mode: expected "docker" or "local"`);
+    if (mode !== undefined && mode !== "docker" && mode !== "local" && mode !== "seatbelt") {
+      throw new ConfigError(`${path}:sandbox.mode: expected "docker", "local", or "seatbelt"`);
     }
     const network = rec.network;
     if (network !== undefined && network !== "none" && network !== "allow") {
@@ -628,7 +628,7 @@ export function validateConfig(raw: Record<string, unknown>, path = "<config>"):
     const image = optString(rec, "image", `${path}:sandbox`);
     const timeoutMs = optNumber(rec, "timeoutMs", `${path}:sandbox`);
     config.sandbox = {
-      mode: mode === "docker" || mode === "local" ? mode : "docker",
+      mode: mode === "docker" || mode === "local" || mode === "seatbelt" ? mode : "docker",
       ...(image !== undefined ? { image } : {}),
       network: network === "none" || network === "allow" ? network : "none",
       ...(timeoutMs !== undefined ? { timeoutMs } : {}),
@@ -954,7 +954,7 @@ export const CONFIG_TEMPLATE = `# Shepherd configuration — mandatory verificat
 # Blueprint: docs/design.md · Full example: .shepherd.example.yaml
 
 sandbox:
-  mode: docker        # docker isolates gate runs (network off); local = run on the CI runner
+  mode: docker        # docker isolates gate runs (network off); seatbelt confines on macOS via sandbox-exec; local = run on the CI runner
   network: none
   image: ""           # REQUIRED for docker mode — must contain your toolchain (e.g. oven/bun:1.3, node:22, python:3.12)
   timeoutMs: 600000

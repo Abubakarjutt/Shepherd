@@ -56,7 +56,7 @@ export type KillResult = { ok: true } | { ok: false; error: string };
 export interface BackgroundJobRegistryOptions {
   /** Workspace root — jobs spawn here (same cwd as the foreground run_command). */
   cwd: string;
-  /** Chat sandbox — only local mode is supported; docker background jobs are out of scope. */
+  /** Chat sandbox — only local mode is supported; docker and seatbelt background jobs are out of scope. */
   sandbox: SandboxConfig;
   /**
    * C11: job-completion callback — fires ONCE per job after the status
@@ -118,7 +118,7 @@ export class BackgroundJobRegistry {
     if (this.sandbox.mode !== "local") {
       return {
         ok: false,
-        error: `background jobs require the local sandbox (got "${this.sandbox.mode}") — docker background jobs are out of scope`,
+        error: `background jobs require the local sandbox (got "${this.sandbox.mode}") — docker and seatbelt background jobs are out of scope`,
       };
     }
     if (command.trim() === "") {

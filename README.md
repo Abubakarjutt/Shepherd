@@ -300,6 +300,13 @@ never loads the TUI code (dynamic import).
 
 Sandboxing: gates run in a throwaway Docker container by default (`--network none`, workspace
 mounted at `/workspace`). `--sandbox local` runs directly on the runner for development.
+`--sandbox seatbelt` (macOS only) confines runs under `sandbox-exec` without Docker: with
+`network: none` it cuts ALL network operations (including loopback bind/connect and AF_UNIX
+sockets), and file writes are confined to the workspace root plus temp dirs plus `/dev/null`
+and `/dev/tty`. Limitations: reads and exec stay allowed (toolchains need system reads —
+Docker remains the strong isolation for truly untrusted code), and loopback-dependent
+workloads (mock servers, e2e probes) need `network: allow` or docker. On non-macOS runners
+seatbelt returns an honest error, never a fabricated run.
 
 ## Auto-fix loop (M2)
 

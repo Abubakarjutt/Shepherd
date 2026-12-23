@@ -95,7 +95,7 @@ type Command = (typeof COMMANDS)[number];
 interface CliOptions {
   cmd: Command | "help";
   config?: string;
-  sandbox?: "docker" | "local";
+  sandbox?: "docker" | "local" | "seatbelt";
   image?: string;
   cwd?: string;
   jsonOut?: string;
@@ -274,7 +274,7 @@ init flags:
 gate flags:
   --config <path>     config file (default: .shepherd.yaml)
   --cwd <path>        repository root to gate (default: .)
-  --sandbox <mode>    docker | local — overrides config
+  --sandbox <mode>    docker | local | seatbelt — overrides config
   --image <image>     docker image for sandboxed runs — overrides config
   --json-out <path>   also write the verdict JSON to a file
   --no-fix            disable the bounded auto-fix loop (runs only when enforcement: enforce)
@@ -398,8 +398,8 @@ function parseArgs(argv: string[]): CliOptions {
   }
   if (flags.has("sandbox")) {
     const v = flags.get("sandbox");
-    if (v !== "docker" && v !== "local") {
-      log(`invalid --sandbox: "${v}" (expected docker or local)`);
+    if (v !== "docker" && v !== "local" && v !== "seatbelt") {
+      log(`invalid --sandbox: "${v}" (expected docker, local, or seatbelt)`);
       process.exit(EXIT_CONFIG_ERROR);
     }
     opts.sandbox = v;

@@ -233,6 +233,33 @@
     parse + fail-closed rejects) → README.md + .shepherd/docs/DESIGN.md +
     .shepherd/docs/PLAN.md (D2 blocks). Internal task tool and eval loops never
     wire a registry — the tool is absent there by construction.
+19. **D3 seatbelt sandbox** — src/types.ts (`SandboxMode` gains `"seatbelt"` +
+    doc-comment line) → src/gates/seatbelt.ts (NEW — pure deterministic
+    `seatbeltProfile(root, network)` in the exact last-match-wins rule order:
+    version 1, allow default, deny network* iff none, write-confinement deny
+    over realpath'd root + /tmp + /private/tmp + /private/var/folders +
+    /var/folders, /dev/null+/dev/tty allow LAST; `seatbeltArgv` →
+    `["sandbox-exec", "-p", profile, "sh", "-c", command]`;
+    `seatbeltAvailable()` = platform === darwin) → src/gates/runner.ts
+    (seatbelt branch after local/before docker: honest platform-guard error on
+    non-macOS — docker-missing precedent, never throws; realpathSync cwd for
+    the profile root with try/catch fallback; detached spawnTracked mirroring
+    local mode so timeout kills the whole tree through sandbox-exec) →
+    src/config/index.ts (mode validation accepts seatbelt, message names all
+    three modes, built-entry passthrough, template comment names all three;
+    SANDBOX_KEYS + defaults unchanged) → src/index.ts (`--sandbox seatbelt`:
+    type, help, validation message) → src/chat/jobs.ts + src/gates/stages/
+    runtime.ts (guard messages name both non-local modes — `sandbox.mode`
+    substring kept) → tests/seatbelt.test.ts (pure platform-independent
+    profile tests pinning rule order + determinism + argv shape; macOS-gated
+    execution tests with fresh tmpdir fixtures per writing test — echo/
+    workspace-write/$HOME-write-denied//tmp-write//dev/null, bun -e loopback
+    probe EPERM under none vs ECONNREFUSED under allow, exit-code propagation,
+    stdin passthrough, timeout tree-kill, stderr capture; Linux-gated honest-
+    error test; zero live API calls) → tests/config.test.ts (seatbelt mode
+    accepted) → README.md + .shepherd/docs/DESIGN.md + .shepherd/docs/PLAN.md
+    (D3 blocks). Defaults unchanged — gate stays docker, task-runner stays
+    local, chat jobs stay local; seatbelt is always explicit opt-in.
 
 ## Test Plan
 
@@ -440,3 +467,8 @@
   `bun run test` + typecheck green, fixture language servers in tmpdir
   workspaces only — zero live API calls, zero real language servers, docs carry
   the D2 blocks).
+- The D3 PR passes the shepherd-gate check with verdict pass against spec
+  seatbelt-sandbox loaded from the base ref (acceptance checks A1–A6: full
+  `bun run test` + typecheck green, pure profile tests platform-independent +
+  macOS-gated execution tests with fresh tmpdir fixtures per writing test —
+  zero live API calls, defaults unchanged, docs carry the D3 blocks).

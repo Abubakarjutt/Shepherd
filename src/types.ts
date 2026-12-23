@@ -284,14 +284,18 @@ export interface TaskConfig {
 
 // ── Sandbox ──────────────────────────────────────────────────────────────
 
-export type SandboxMode = "docker" | "local";
+export type SandboxMode = "docker" | "local" | "seatbelt";
 export type SandboxNetwork = "none" | "allow";
 
 /**
  * Gate execution isolation. `docker` mounts the workspace at /workspace,
  * runs `sh -c <command>` in a throwaway container, and (by default) cuts
  * the network. `local` runs directly on the (ephemeral) CI runner — for
- * development and trusted repos only.
+ * development and trusted repos only. `seatbelt` confines via macOS
+ * `sandbox-exec`: full network cut when network=none (including loopback
+ * and AF_UNIX sockets), file writes confined to the workspace root +
+ * temp dirs + /dev/null//dev/tty. Reads and exec stay allowed (a
+ * documented limitation — docker remains the strong isolation). macOS only.
  */
 export interface SandboxConfig {
   mode: SandboxMode;

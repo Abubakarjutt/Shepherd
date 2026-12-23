@@ -276,6 +276,13 @@ present a plan before touching anything:
 4. **`lsp_diagnostics` tool** (src/tools/index.ts) — fail-closed by absence: the tool exists only when at least one server is enabled (it rides the same extraTools channel as MCP tools). Strict schema `{paths: string[]}` (≤20 per call); execute is defensive — non-object input, non-array paths, and empty paths are is_error results, never throws. Workspace confinement runs FIRST (any escape fails the whole call before any server starts). Rendering: `relPath:line:col [severity] source: message` (0-based LSP → 1-based; severity 1–4 → error/warning/information/hint, missing → "unknown"; source omitted when absent), empty → `no diagnostics`, >100 diagnostics per file → truncation note, >20 paths → truncation note.
 5. **Fix-loop resource + wiring** (src/loop/step.ts, src/index.ts) — `toolResource` for lsp_diagnostics is the comma-joined requested paths (strings only — it runs on raw pre-validation input for display and hooks); default-allowed like file tools, plan-mode allowlist unchanged. All three surfaces (chat, print, `shepherd task`) build the registry beside MCP and dispose it on every exit path (including the MentionError path); the internal task tool and eval loops call workspaceTools directly and never get a registry — the tool is absent there by construction.
 
+**Seatbelt sandbox (D3)** gives macOS users a real sandbox without Docker — a third `sandbox.mode`, `seatbelt`, runs gate stages and agent commands under `sandbox-exec` with a generated Seatbelt profile. The profile generator is pure and deterministic; the runner branch mirrors local mode's detached spawn/timeout semantics exactly:
+
+1. **Profile generator — pure, deterministic** (src/gates/seatbelt.ts) — `seatbeltProfile(root, network)` emits the profile in one exact rule order; Seatbelt is last-match-wins (verified empirically), so order is load-bearing: `(version 1)` → `(allow default)` (baseline: reads, exec, and mach IPC stay allowed) → `(deny network*)` ONLY when `network: none` (cuts every network operation — TCP/IP, loopback bind/connect, and AF_UNIX sockets, verified EPERM; stricter than docker's isolated loopback, documented) → write-confinement `(deny file-write* (require-not (subpath ...)))` over the workspace root plus all four temp-path forms (`/tmp`, `/private/tmp`, `/private/var/folders`, `/var/folders`) → `(allow file-write* ...)` for `/dev/null` and `/dev/tty` LAST, so it wins over the write deny for those two devices. `root` is embedded verbatim — the runner realpath's the cwd before calling; Seatbelt resolves symlinks before path matching (verified), so both symlink forms match either access form. `seatbeltArgv` passes the profile as a single argv element (no shell interpolation hazard); the command goes through `sh -c` exactly like local mode. `seatbeltAvailable()` is the platform check — sandbox-exec ships with every macOS.
+2. **Runner branch** (src/gates/runner.ts) — after local, before docker. `!seatbeltAvailable()` → the full honest-error RunResult (`sandbox-exec is unavailable` — the docker-missing precedent), never a fabricated run. Otherwise the cwd is realpath'd for the profile root (try/catch — a truly unusable cwd surfaces honestly through spawnTracked's existing spawn error, so runCommand never throws), then detached `spawnTracked` exactly like local mode, so timeout kills the whole tree through sandbox-exec (SIGTERM → grace beat → SIGKILL). stdin passthrough is native — no docker `-i` equivalent needed.
+3. **Every mode-enumerating surface names seatbelt honestly** — config validation accepts `"seatbelt"` (the error message names all three modes; `SANDBOX_KEYS` and the built-entry default unchanged), the CLI `--sandbox` flag accepts seatbelt (type, help, validation), the background-jobs guard names both non-local modes (`docker and seatbelt background jobs are out of scope`), and the runtime-stage guard generalizes (`docker and seatbelt cannot serve the loopback probe`). The config template's sandbox comment names all three modes. Defaults unchanged — gate stays docker, task-runner stays local, chat jobs stay local; seatbelt is always an explicit opt-in.
+4. **Documented limitations** — reads and exec stay allowed (toolchains need system + cache reads; with the network cut and write confinement, exfiltration and persistence are blocked, but captured output could echo secret content into logs — docker remains the mode for truly untrusted code). `network: none` cuts loopback too: Seatbelt cannot separate TCP bind from unix listen (both are `network-bind`, verified), so loopback-server workloads (mock servers, e2e probes) use `network: allow` or docker. The profile shape is closed — no per-command or user-editable profiles, no injection from config or command strings; the inline `-p` profile string only.
+
 ## Decisions
 
 - **Block at the tool-policy seam, after hooks and before the permission gate** —
@@ -704,3 +711,30 @@ present a plan before touching anything:
   loops never wire a registry, so subagents cannot ask for diagnostics.
   Accepted: fail-closed by absence (the C4 precedent); `shepherd task` and
   the chat surfaces do wire it.
+- **D3: rule order is load-bearing** — Seatbelt is last-match-wins (verified
+  empirically): the `/dev/null`+`/dev/tty` allow must come AFTER the write
+  deny, or the devices get blocked. Mitigated: the pure tests pin the order,
+  so a future refactor cannot silently invert it.
+- **D3: `network: none` also cuts AF_UNIX sockets** — toolchains needing
+  local sockets fail honestly under the cut. Verified on the macOS dev
+  machine: Shepherd's own suite is unaffected except exactly 24
+  loopback-dependent tests (OpenAI wire-protocol mock servers, webFetch
+  Bun.serve, runtime e2e fetch probe) fail under the cut and all 1210 pass
+  under write-confinement with network=allow. Documented; network=allow is
+  the escape hatch.
+- **D3: reads stay allowed** — untrusted code can read host files (~/.ssh)
+  and exec host binaries. Accepted: with the network cut and write
+  confinement, exfiltration and persistence are blocked, but captured
+  output could echo secret content into logs — docker remains the mode for
+  truly untrusted code. Documented in README.
+- **D3: macOS tmpdir is a symlink** — `/tmp` → `/private/tmp`, `/var` →
+  `/private/var`: the profile carries the realpath'd root and both temp-path
+  forms; Seatbelt resolves symlinks before matching (verified), so both
+  access forms match.
+- **D3: sandbox-exec is legacy** — Apple ships it but has not extended it.
+  Accepted: it is the only userspace MAC sandbox available without
+  entitlements, and it ships with every macOS version.
+- **D3: Scheme-special characters in the workspace root** — a root
+  containing quotes would produce a malformed profile. Accepted:
+  pathological, and docker mode has the same unescaped-mount parity;
+  documented as a limitation.

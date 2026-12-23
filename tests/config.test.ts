@@ -73,6 +73,14 @@ test("invalid sandbox mode → ConfigError", async () => {
   expect(() => loadConfig(p)).toThrow(ConfigError);
 });
 
+test("seatbelt mode accepted (D3)", async () => {
+  const p = await writeConfig("seatbelt.yaml", "sandbox:\n  mode: seatbelt\n  network: none\n  timeoutMs: 30000\n");
+  const c = loadConfig(p);
+  expect(c.sandbox?.mode).toBe("seatbelt");
+  expect(c.sandbox?.network).toBe("none");
+  expect(c.sandbox?.timeoutMs).toBe(30000);
+});
+
 test("permissions validated, ordered preserved", async () => {
   const p = await writeConfig(
     "perms.yaml",
