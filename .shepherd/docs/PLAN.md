@@ -285,6 +285,34 @@
     .shepherd/docs/PLAN.md (D4 blocks). Defaults unchanged — no `plugins:` key =
     zero behavior change; the fix loop, eval loops, and the internal task tool never
     wire plugins (absent by construction, the D2 precedent).
+21. **D5 session fork** — src/chat/persistence.ts (`SessionLogEvent` gains
+    `{ type: "session.fork"; parentId; messages; at }`; replay REPLACES the
+    history with the carried messages — the session.compact mechanism — so the
+    fork's log is self-contained; fail-closed on a corrupt marker (parentId a
+    non-empty string, messages an array); checkpoints NOT carried — the fork's
+    store starts at the fork point; header doc comment) → src/chat/tui.tsx
+    (`/fork` handler beside the `/resume` block in the idle-gated dispatch:
+    argument → honest note, empty history → `nothing to fork yet` + no session,
+    else `crypto.randomUUID()` + `structuredClone(session.messages)` +
+    `makeSession({ sessionId: forkId, messages })` through the existing
+    `resumeFrom` seam; when `persisted` → `appendSessionEvent` session.fork
+    marker in try/catch (write failure → honest in-memory-only note, the switch
+    still proceeds); `setSession(next)` + `setAttachments([])`;
+    `appendSessionEvent` joins the persistence import; BUILTIN_HINTS +
+    HELP_TEXT gain `/fork`; header doc comment D5 paragraph) →
+    tests/persistence.test.ts (fork marker replaces history, post-fork
+    checkpoint snapshots post-fork history, corrupt markers fail loudly) →
+    tests/session-fork.test.ts (NEW — MockProvider + fresh tmpdir per persist
+    scenario: fork built exactly as the TUI handler does, loadSession returns
+    fork-time history + own start meta, parent log unchanged, fork send()
+    independent, checkpoint store starts empty + first capture IS the fork
+    point + rewind restores fork-time history, post-fork log round-trip,
+    saving-off in-memory-only; zero live API calls) → README.md +
+    .shepherd/docs/DESIGN.md + .shepherd/docs/PLAN.md (D5 blocks). No new
+    config keys — `/fork` is a command, not configuration; print mode, the
+    task runner, and subagents never fork (absent by construction, the C4/C7
+    precedent); src/chat/session.ts, src/index.ts, and src/config/index.ts
+    UNCHANGED (the fork rides the existing resumeFrom + makeSession seams).
 
 ## Test Plan
 
@@ -501,3 +529,8 @@
   plugin-system loaded from the base ref (acceptance checks A1–A6: full
   `bun run test` + typecheck green, fresh tmpdir plugin fixtures per writing
   test — zero live API calls, defaults unchanged, docs carry the D4 blocks).
+- The D5 PR passes the shepherd-gate check with verdict pass against spec
+  session-fork loaded from the base ref (acceptance checks A1–A6: full
+  `bun run test` + typecheck green, MockProvider + fresh tmpdir fixtures per
+  persist scenario — zero live API calls, no new config keys, docs carry the
+  D5 blocks).

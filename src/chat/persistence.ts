@@ -11,6 +11,12 @@
  * copy of the looked-up checkpoint; an unknown checkpointId fails closed.
  * `session.reset` clears both messages and the checkpoint map.
  *
+ * D5 session fork: a `session.fork` marker makes the fork's log SELF-CONTAINED —
+ * replay REPLACES the history with the carried messages (the session.compact
+ * mechanism), so a forked session resumes standalone under its own id while
+ * the parent's log stays untouched. Checkpoints are not carried: the fork's
+ * store starts at the fork point.
+ *
  * Persistence is opt-in (ChatSession only writes when `persist` is set) and
  * best-effort: a write failure logs and never kills the turn.
  */
@@ -33,6 +39,8 @@ export type SessionLogEvent =
     }
   | { type: "message"; message: Anthropic.Beta.BetaMessageParam; at: string }
   | { type: "session.compact"; messages: Anthropic.Beta.BetaMessageParam[]; mode?: CompactionMode; at: string }
+  /** D5: the conversation was forked — replay replaces the history with the carried messages (self-contained fork log). */
+  | { type: "session.fork"; parentId: string; messages: Anthropic.Beta.BetaMessageParam[]; at: string }
   /** C7: a checkpoint was captured — replay snapshots the current messages here. */
   | { type: "session.checkpoint"; checkpointId: string; preview?: string; at: string }
   /** C7: history was rewound to a checkpoint — replay restores that snapshot. */
@@ -131,6 +139,23 @@ export function loadSession(cwd: string, sessionId: string): LoadedSession | nul
       }
       case "session.compact": {
         messages = [...(rec as { messages: Anthropic.Beta.BetaMessageParam[] }).messages];
+        break;
+      }
+      // D5: the fork's log is self-contained — replay replaces the history with
+      // the carried messages (the session.compact mechanism), so the fork
+      // resumes standalone. Fail-closed on a corrupt marker: parentId must be a
+      // non-empty string and messages an array. Checkpoints are NOT carried —
+      // the fork's store starts at the fork point (the first post-fork capture
+      // IS the fork state).
+      case "session.fork": {
+        const fk = rec as { parentId?: unknown; messages?: unknown };
+        if (typeof fk.parentId !== "string" || fk.parentId === "") {
+          throw new Error(`session log ${file} line ${i + 1}: corrupt — session.fork missing parentId`);
+        }
+        if (!Array.isArray(fk.messages)) {
+          throw new Error(`session log ${file} line ${i + 1}: corrupt — session.fork messages must be an array`);
+        }
+        messages = [...(fk.messages as Anthropic.Beta.BetaMessageParam[])];
         break;
       }
       // C7: snapshot the current replayed messages — fail-closed on a missing

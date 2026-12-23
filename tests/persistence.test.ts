@@ -1,6 +1,6 @@
 /**
  * M6 session-persistence tests — append-only JSONL logs, replay after
- * reset/compact markers, loud corruption failures, newest-first listing.
+ * reset/compact/fork markers, loud corruption failures, newest-first listing.
  * All filesystem work in a temp tree.
  */
 import { test, expect, afterAll } from "bun:test";
@@ -72,6 +72,46 @@ test("session.compact marker replaces the replayed history", () => {
 
   const loaded = loadSession(cwd, "s3");
   expect(loaded?.messages).toEqual([...replacement, asstMsg("post-compaction reply")]);
+});
+
+test("session.fork marker replaces the replayed history (self-contained fork log)", () => {
+  const cwd = join(root, "fork");
+  mkdirSync(cwd, { recursive: true });
+  appendSessionEvent(cwd, "fork-1", { type: "session.start", sessionId: "fork-1", runId: "r", provider: "p", model: "m", cwd, at });
+  const carried = [userMsg("parent turn"), asstMsg("parent reply")];
+  appendSessionEvent(cwd, "fork-1", { type: "session.fork", parentId: "parent-1", messages: carried, at });
+  appendSessionEvent(cwd, "fork-1", { type: "message", message: asstMsg("fork reply"), at });
+
+  const loaded = loadSession(cwd, "fork-1");
+  expect(loaded?.messages).toEqual([...carried, asstMsg("fork reply")]);
+});
+
+test("post-fork checkpoint marker snapshots the post-fork history", () => {
+  const cwd = join(root, "fork-cp");
+  mkdirSync(cwd, { recursive: true });
+  appendSessionEvent(cwd, "fork-2", { type: "session.start", sessionId: "fork-2", runId: "r", provider: "p", model: "m", cwd, at });
+  appendSessionEvent(cwd, "fork-2", { type: "session.fork", parentId: "parent-2", messages: [userMsg("carried")], at });
+  appendSessionEvent(cwd, "fork-2", { type: "message", message: asstMsg("post-fork"), at });
+  appendSessionEvent(cwd, "fork-2", { type: "session.checkpoint", checkpointId: "cp-fork", preview: "post-fork", at });
+
+  const loaded = loadSession(cwd, "fork-2");
+  expect(loaded?.checkpoints.length).toBe(1);
+  expect(loaded?.checkpoints[0]?.messages).toEqual([userMsg("carried"), asstMsg("post-fork")]);
+});
+
+test("corrupt session.fork markers fail loudly", () => {
+  const cases: Array<[string, string, RegExp]> = [
+    ["fork-no-parent", `{"type":"session.fork","messages":[],"at":"${at}"}\n`, /session\.fork missing parentId/],
+    ["fork-empty-parent", `{"type":"session.fork","parentId":"","messages":[],"at":"${at}"}\n`, /session\.fork missing parentId/],
+    ["fork-no-messages", `{"type":"session.fork","parentId":"p1","at":"${at}"}\n`, /session\.fork messages must be an array/],
+    ["fork-bad-messages", `{"type":"session.fork","parentId":"p1","messages":"nope","at":"${at}"}\n`, /session\.fork messages must be an array/],
+  ];
+  for (const [name, content, pattern] of cases) {
+    const cwd = join(root, name);
+    mkdirSync(sessionsDir(cwd), { recursive: true });
+    writeFileSync(join(sessionsDir(cwd), "x.jsonl"), content);
+    expect(() => loadSession(cwd, "x")).toThrow(pattern);
+  }
 });
 
 test("corrupted lines fail loudly", () => {
