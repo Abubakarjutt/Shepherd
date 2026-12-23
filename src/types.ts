@@ -316,6 +316,26 @@ export interface ProviderEntryConfig {
   contextWindow?: number;
 }
 
+/**
+ * C8: one `pricing` entry — USD per million tokens for ONE model id, the ONLY
+ * source of the dollar figures `/cost` shows (the harness refuses to ship a
+ * built-in price table: prices change, and invented numbers are lies). All
+ * values are ≥ 0 finite numbers (0 = free, e.g. local models); `inputPerMTok`
+ * and `outputPerMTok` are required, the cache fields optional — cache tokens
+ * with no cache price are reported but EXCLUDED from the estimate, and the
+ * exclusion is stated instead of silently under-reporting.
+ */
+export interface ModelPricing {
+  /** USD per million input tokens. */
+  inputPerMTok: number;
+  /** USD per million output tokens. */
+  outputPerMTok: number;
+  /** USD per million cache-read tokens (optional — see above). */
+  cacheReadPerMTok?: number;
+  /** USD per million cache-write (creation) tokens (optional — see above). */
+  cacheWritePerMTok?: number;
+}
+
 /** One `mcpServers` entry (M6): a stdio MCP server whose tools join the
  *  interactive harness's tool list. Configured servers are user-trusted —
  *  their tools are not shell commands, so the permission policy's default
@@ -473,6 +493,12 @@ export interface ShepherdConfig {
   providers: Record<string, ProviderEntryConfig>; // BYOK / OpenAI-compatible servers
   defaultProvider?: string;
   defaultModel?: string;
+  /**
+   * C8: per-model pricing (USD per million tokens) — the ONLY source of the
+   * dollar estimates `/cost` renders. Keyed by model id; unpriced models show
+   * tokens only. No built-in table ships — the user maintains this.
+   */
+  pricing?: Record<string, ModelPricing>;
   /** MCP servers (M6) exposed to the interactive chat surface as tools. */
   mcpServers?: Record<string, McpServerConfig>;
 }

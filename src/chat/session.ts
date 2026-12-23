@@ -21,6 +21,9 @@
  *    call AND between loop iterations, so a long turn can't overflow mid-turn.
  *  - measured context tokens: provider-reported usage (input + cache tokens)
  *    drives the thresholds and the TUI meter; chars/4 fills the gaps
+ *  - C8 cost tracking: the same provider usage feeds a per-model ledger;
+ *    /cost renders token breakdown + dollar estimates from config pricing
+ *    only (process-local; billing is fact — /clear and rewind preserve it)
  *  - JSONL persistence under .shepherd/sessions/ for /resume
  *  - provider hot-swap (setProvider) for /model
  *  - permission modes (auto mode, Shift+Tab) + live "always allow" rules
@@ -32,13 +35,14 @@
 
 import path from "node:path";
 import type Anthropic from "@anthropic-ai/sdk";
-import type { ApprovalRequest, CompactionMode, DocsConfig, FixLoopConfig, HookEntry, PermissionMode, PermissionRule, QuestionRequest, SandboxConfig, SessionEvent, ToolPolicy } from "../types";
+import type { ApprovalRequest, CompactionMode, DocsConfig, FixLoopConfig, HookEntry, ModelPricing, PermissionMode, PermissionRule, QuestionRequest, SandboxConfig, SessionEvent, ToolPolicy } from "../types";
 import { ConfigError, parsePermissionRules } from "../config";
 import { createDocsGate } from "../docs/enforce";
 import type { Provider } from "../providers";
 import type { ToolExecutor } from "../tools";
 import { workspaceTools } from "../tools";
 import type { BackgroundJobRegistry } from "./jobs";
+import { UsageLedger, estimateModelCost, type CostRow } from "./cost";
 import { webFetchTool } from "../tools/webFetch";
 import { LoopGuards } from "../loop/guards";
 import { runAgentTurn } from "../loop/step";
@@ -129,6 +133,15 @@ export interface ChatSessionOptions {
    */
   jobs?: BackgroundJobRegistry;
   /**
+   * C8: per-model pricing (config `pricing:` — USD per million tokens), the
+   * ONLY source of the dollar estimates costUsage() computes. Only the
+   * interactive chat wires it (cmdChat → launchChat); print mode and the task
+   * runner build sessions without it — their ledgers accumulate tokens but
+   * every row reports "not priced" (interactive-only display by absence, the
+   * C7 precedent).
+   */
+  pricing?: Record<string, ModelPricing>;
+  /**
    * Discovered skills (builtin + workspace + Claude Code). A compact catalog is
    * injected into the system prompt and the use_skill tool loads full content on
    * demand — so only skills relevant to a task enter the context.
@@ -210,6 +223,17 @@ export class ChatSession {
    */
   private readonly checkpointStore: CheckpointStore | undefined;
   private readonly contextWindow: number;
+  /**
+   * C8: process-local per-model token ledger — every provider step's usage is
+   * noted under the provider's CURRENT model string (a /model hot-swap starts
+   * a separate entry). reset() (/clear) and rewind PRESERVE it (billing is
+   * fact, R6); it is never persisted — a resumed session starts fresh
+   * accounting.
+   */
+  private readonly ledger = new UsageLedger();
+  /** C8: per-model pricing table (config `pricing:`) — the only source of the
+   *  dollar estimates. Undefined for print/task-runner sessions (tokens only). */
+  private readonly pricing: Record<string, ModelPricing> | undefined;
   /** Full hook config (cwd + sandbox baked in) — governs session turns, subagent turns, and delegates. */
   private readonly toolHooks: ToolHookConfig | undefined;
   /**
@@ -326,6 +350,10 @@ export class ChatSession {
     this.cwd = options.cwd;
     this.persist = options.persist === true;
     this.contextWindow = options.contextWindow ?? DEFAULT_CONTEXT_WINDOW;
+    // C8: pricing reaches the session ONLY through the interactive chat launch
+    // (cmdChat → launchChat → makeSession); print/task sessions omit it, so
+    // their cost rows report tokens only ("not priced").
+    this.pricing = options.pricing;
     // Tool hooks are harness-side policy: they run under the session's
     // local/no-network sandbox regardless of workspace configuration. Built
     // once — the same config governs session turns, subagent turns, and (via
@@ -689,6 +717,8 @@ export class ChatSession {
     this.todoClear?.(); // the checklist belonged to the cleared conversation
     // C7 (R7): the checkpoints belonged to the cleared conversation too.
     this.checkpointStore?.clear();
+    // C8 (R6): the usage ledger is deliberately NOT cleared — discarded turns
+    // were still billed, so /cost after /clear shows the process's real spend.
     if (this.persist) {
       try {
         appendSessionEvent(this.cwd, this._sessionId, { type: "session.reset", at: now() });
@@ -802,6 +832,23 @@ export class ChatSession {
   private recordUsage(usage: Anthropic.Beta.BetaUsage): void {
     const measured = usage.input_tokens + (usage.cache_read_input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0);
     this.measuredBase = { measured, estimated: estimateTokens(this.messages) };
+    // C8: the same provider report feeds the per-model usage ledger — noted
+    // under the provider's CURRENT model string, so a /model hot-swap starts
+    // a separate entry. Never throws (the ledger clamps malformed counts).
+    this.ledger.note(this.provider.model, usage);
+  }
+
+  /**
+   * C8: /cost rows — the process-local ledger's per-model tokens paired with
+   * estimates computed from the configured pricing table. Unpriced models
+   * carry estimate null ("not priced"); cache tokens without a cache price
+   * are excluded and flagged. Never throws.
+   */
+  costUsage(): CostRow[] {
+    return this.ledger.entries().map(({ model, tokens }) => {
+      const { estimate, cacheExcluded } = estimateModelCost(tokens, this.pricing?.[model]);
+      return { model, tokens, estimate, cacheExcluded };
+    });
   }
 
   /**

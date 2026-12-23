@@ -111,6 +111,13 @@ shepherd gate                   # runs the gates, prints the verdict
   list). Captures and rewinds are recorded in the saved transcript
   (`session.checkpoint` / `session.rewind` markers), so resumed sessions rewind too.
   Headless runs (`--print`, the task runner) never capture.
+- **Cost tracking:** `/cost` reports this session's provider token usage — steps,
+  input/output/cache tokens per model — with a dollar estimate computed ONLY from the
+  `pricing:` config entries (USD per million tokens). No built-in price table ships:
+  prices change, so an unpriced model shows tokens only (`not priced`), and cache tokens
+  without a cache price are excluded from the estimate — the report says so explicitly.
+  The ledger survives `/clear` and `/rewind` (billing is fact) but is never persisted —
+  a resumed session starts a fresh ledger. Headless runs never show costs.
 - **Permissions:** safe commands (`ls`, `cat`, `grep`, `git status`, `bun test`, …) run
   without asking. Anything else a config rule marks `ask` — or any command not in the safe
   list — prompts you with three options: `1`/`y` allow once, `2`/`a` always allow (the rule
@@ -142,7 +149,8 @@ shepherd gate                   # runs the gates, prints the verdict
 Slash commands: `/help`, `/model` (list configured providers, `(current)` marked;
 `/model <name>` hot-swaps mid-session), `/resume` (list saved sessions; `/resume <n|id>`
 continues one), `/checkpoints` (list rewind checkpoints), `/rewind <n>` (restore
-checkpoint n), `/skills`, `/remember` (show or append dated workspace facts to
+checkpoint n), `/cost` (this session's token usage + estimate), `/skills`,
+`/remember` (show or append dated workspace facts to
 `.shepherd/memory.md` — injected into every session), `/<skill> [args]`,
 `/permissions` (current mode + the effective rules, tagged `[config]` or `[local]`),
 `/clear` (reset the conversation), `/exit`. Ctrl+C quits.
@@ -270,6 +278,21 @@ providers:
     baseUrl: "http://localhost:8000/v1"
 defaultProvider: omlx
 defaultModel: "Qwen4-35B-A3B-oQ3e-mtp"
+```
+
+**Cost estimates (`pricing:`).** `/cost` renders dollar estimates only from a `pricing:`
+section you configure — USD per million tokens, keyed by model id. `inputPerMTok` and
+`outputPerMTok` are required; the cache rates are optional (tokens seen without a cache
+price are excluded from the estimate and the exclusion is stated). Values must be finite
+numbers ≥ 0 — `0` is legal for free/local models — and unknown fields are rejected:
+
+```yaml
+pricing:
+  claude-opus-5-5:
+    inputPerMTok: 15
+    outputPerMTok: 75
+    cacheReadPerMTok: 1.5
+    cacheWritePerMTok: 18.75
 ```
 
 For chat that works from **any directory**, put the provider block in `~/.shepherd.yaml`

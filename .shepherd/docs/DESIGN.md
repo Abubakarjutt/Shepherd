@@ -229,6 +229,13 @@ present a plan before touching anything:
 3. **Durable log markers** (src/chat/persistence.ts) — capture appends `session.checkpoint {checkpointId, preview?, at}` and rewind appends `session.rewind {checkpointId, at}` to the session JSONL (no sidecar file, no verbatim message dumps). loadSession replays in one pass over the strict-replay rules: a checkpoint event snapshots the CURRENT replayed messages (the marker precedes the message events it guards), a rewind marker restores a deep copy of the looked-up checkpoint (unknown id throws — fail-closed like every other corrupt-log case), and session.reset clears both messages and checkpoints. LoadedSession carries the reconstructed checkpoints; resumeFrom rehydrates them, so resumed sessions keep rewinding across restarts.
 4. **TUI commands + wiring** (src/chat/tui.tsx, src/index.ts) — `/checkpoints` renders numbered preview + timestamp rows (newest-first); `/rewind <n>` reads the fresh listing at selection time (never a stale reference), restores history, and appends a system marker item — ink Static is append-only, so discarded turns stay visible above the marker (the marker documents the rewind rather than hiding history). Commands dispatch only while idle (busy/pending gating), so a rewind cannot race a running turn. Only cmdChat → launchChat wires `checkpoints: true`; cmdChatPrint and the task runner pass no enablement, so their logs stay free of checkpoint events.
 
+**Cost tracking (C8)** records provider usage per step and renders per-model token totals with optional dollar estimates via `/cost` — estimates come ONLY from user-configured `pricing:` entries, and the ledger survives `/clear` and rewind:
+
+1. **Usage ledger** (src/chat/cost.ts) — `UsageLedger` accumulates steps and token counts (input, output, cache read/write) keyed by model. The key is the provider's CURRENT model string at note time, so a `/model` hot-swap starts a separate entry (R1). `note` clamps every reported count through a never-throws helper: missing, non-finite, or negative → 0, so malformed or foreign-provider usage can never crash a turn. `entries()` returns copies in first-seen order — callers cannot mutate the ledger through them.
+2. **Estimates from config only** (src/chat/cost.ts, src/config/index.ts) — `estimateModelCost` sums the priced components: input/output at the required `inputPerMTok`/`outputPerMTok`, cache at the optional `cacheReadPerMTok`/`cacheWritePerMTok`. No built-in price table ships (prices change — invented numbers are lies); a model with no `pricing:` entry yields `estimate: null` ("not priced"). Cache tokens reported without a cache price are EXCLUDED from the estimate and flagged (`cacheExcluded`), and the report states the exclusion explicitly. Config validation is fail-closed like every other section: closed record (`PRICING_KEYS`), finite numbers ≥ 0 (0 = free/local is legal), unknown fields → ConfigError.
+3. **Session wiring** (src/chat/session.ts) — `recordUsage` feeds every completed provider step's usage into the ledger; `costUsage()` pairs ledger entries with estimates from the session's `pricing` option. `reset()` (/clear) deliberately does NOT clear the ledger — billing is fact (R6): a discarded turn was still billed, and the report shows it. The ledger is never persisted (no JSONL markers): resume starts a fresh ledger. Pricing is wired only through cmdChat → launchChat (R5/A6); print-mode and task-runner sessions pass no pricing, so their reports are tokens-only.
+4. **Report formatting + TUI** (src/chat/cost.ts, src/chat/tui.tsx) — `formatTokenCount` (999 / 1.2k / 3.4M), `formatCost` (≥$1 → 2 decimals; <$1 → up to 4 with trailing zeros stripped; rounds-to-zero → "$0.00"), and `costReportLines` are pure never-throws formatters: per-model rows, an explicit cache-exclusion note, totals summing the priced estimates only, and a pricing-status note when no row is priced. `/cost` renders the report as a system item; the command is interactive-only by absence — print and task-runner have no surface for it.
+
 ## Decisions
 
 - **Block at the tool-policy seam, after hooks and before the permission gate** —
@@ -359,6 +366,25 @@ present a plan before touching anything:
   when the selection runs, never from a reference captured at listing time; an
   auto-continued turn between the two shifts rows, and the fresh read reflects
   that honestly (a stale reference could instead point at a pruned checkpoint).
+- **C8: no built-in price table** — prices change per provider and model; a
+  shipped table would make `/cost` estimates quietly wrong the day it goes
+  stale. The user's `pricing:` config is the ONLY source of dollar estimates;
+  an unpriced model honestly shows tokens only ("not priced").
+- **C8: billing is fact — the ledger survives /clear and rewind** — a
+  discarded turn still consumed provider tokens; clearing history or rewinding
+  does not un-bill it. `reset()` deliberately skips the ledger, and the report
+  shows what was billed even after a clear (R6).
+- **C8: cache exclusion is stated, not silent** — cache tokens without a cache
+  price are excluded from the estimate (counting them at zero would understate;
+  guessing a price would invent). The report prints the exclusion note
+  explicitly, so a reader knows the estimate covers priced components only.
+- **C8: the ledger is process-local, never persisted** — token counts are
+  session facts, not conversation state; persisting them would need JSONL
+  markers and replay rules for data that is cheap to re-accumulate. Resume
+  starts a fresh ledger, and the report says "this session".
+- **C8: malformed usage clamps, never throws** — a provider reporting negative
+  or non-finite counts (or a foreign provider with a different usage shape)
+  gets 0 for those fields; a billing display must never be able to kill a turn.
 
 ## Risks
 
@@ -457,3 +483,17 @@ present a plan before touching anything:
 - **C7 numbering drift** — a turn between listing and selection shifts `/rewind`
   row numbers. Accepted: selection reads the fresh listing at selection time,
   so rows always reflect the store as it is when the command runs.
+- **C8 stale pricing config** — a `pricing:` entry that no longer matches the
+  provider's current prices makes estimates wrong in the same quiet way a
+  missing estimate would not. Accepted: prices are the user's responsibility
+  (the config template says to verify against current pricing), and the report
+  shows the estimate next to the raw token counts, so a wrong price is
+  detectable by inspection.
+- **C8 ledger growth** — the ledger accumulates every step of a session.
+  Accepted: rows are bounded by the number of models used in one session and
+  each row is five counters — memory is negligible even for long sessions, and
+  the ledger dies with the process (never persisted).
+- **C8 estimates are not billing** — the estimate is derived from config
+  prices, excludes unpriced cache components, and says "est.". Accepted: the
+  report labels it as an estimate and states exclusions explicitly; actual
+  billing belongs to the provider, and Shepherd never claims otherwise.
