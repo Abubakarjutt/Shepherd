@@ -75,7 +75,8 @@ shepherd gate                   # runs the gates, prints the verdict
   private/local hosts are blocked, HTML is stripped to text), `question` (ask you a
   decision when the agent genuinely needs one; offered only when the host can present it,
   never in `--print` mode), and `jobs` (list, poll, and kill the chat's background jobs —
-  interactive chat only). Also any tools your configured MCP servers expose (see below).
+  interactive chat only). Also any tools your configured MCP servers expose, plus
+  `mcp_resource` when a server advertises resources (see below).
 - **Streaming:** the reply renders live as the model produces it; the model's
   thinking renders dim above it, capped to the last 10 lines — display-only,
   never saved to the transcript or resumed.
@@ -152,6 +153,8 @@ continues one), `/checkpoints` (list rewind checkpoints), `/rewind <n>` (restore
 checkpoint n), `/cost` (this session's token usage + estimate), `/skills`,
 `/remember` (show or append dated workspace facts to
 `.shepherd/memory.md` — injected into every session), `/<skill> [args]`,
+`/mcp_<server>_<prompt>` `key=value ...` (invoke an MCP server prompt — rendered into
+your message; interactive chat only),
 `/permissions` (current mode + the effective rules, tagged `[config]` or `[local]`),
 `/clear` (reset the conversation), `/exit`. Ctrl+C quits.
 
@@ -196,7 +199,25 @@ mcpServers:
 ```
 
 A server that fails to start is a logged note, never fatal — the session continues without
-it. `enabled: false` skips a server entirely.
+it. `enabled: false` skips a server entirely. The connected note reports the full surface
+(`mcp: server 'fetch' connected (2 tools, 5 resources, 1 prompts)`).
+
+Beyond tools, Shepherd uses the protocol's other two primitive surfaces — but only when the
+server **advertises** them (MCP capability negotiation: a server that never claimed
+resources/prompts is never probed, and an advertised surface that fails degrades to an empty
+list, never killing the healthy tool connection):
+
+- **`mcp_resource` tool** (present only when at least one server exposes resources):
+  `action: "list"` enumerates every resource across servers (`server · uri · name —
+  description` rows); `action: "read"` fetches one by URI. Text contents are joined and
+  returned verbatim; binary (blob) resources come back as an honest placeholder
+  (`[blob: image/png, 1234 bytes decoded]`), never invented text. When the same URI exists
+  on multiple servers, the read refuses until you pass `server` to disambiguate.
+- **Prompt slash commands** (interactive chat only): each advertised server prompt becomes a
+  `/mcp_<server>_<prompt>` command — pass arguments as `key=value` tokens, and the rendered
+  prompt messages are injected as your next message. Command names are sanitized to
+  `[a-zA-Z0-9_-]` with `_2`/`_3` collision suffixes; typing `/mcp` surfaces matching hints
+  and Tab completes them, like skills.
 
 One-shot, no TTY required:
 

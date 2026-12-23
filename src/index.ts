@@ -64,6 +64,7 @@ import { loadPermissionRules } from "./permissions/store";
 import { ProviderResolutionError, resolveProvider, resolveProviderEntry } from "./providers";
 import type { Provider, ResolvedProvider } from "./providers";
 import type { McpServerClient } from "./mcp/client";
+import type { McpPromptCommand } from "./mcp/prompts";
 import type { ToolExecutor } from "./tools";
 import { isValidRunId, latestRunId, readRollout, Rollout, runsDir } from "./sessions/rollout";
 import { loadSpec } from "./specs/loader";
@@ -1182,11 +1183,17 @@ function loadPersistedRules(cwd: string): PermissionRule[] {
   }
 }
 
-/** M6 MCP startup: every configured (enabled) stdio server; failures become notes, never fatal. */
+/** M6 MCP startup: every configured (enabled) stdio server; failures become notes, never fatal.
+ *  C9 additionally surfaces the servers' optional capabilities: resources ride
+ *  extraTools as the `mcp_resource` tool (absent when no server exposes
+ *  resources — fail-closed by absence), prompts become `/mcp_<server>_<prompt>`
+ *  slash commands for the interactive chat only. */
 async function startMcpServers(
   config: ShepherdConfig,
-): Promise<{ clients: McpServerClient[]; extraTools: ToolExecutor[]; notes: string[] }> {
+): Promise<{ clients: McpServerClient[]; extraTools: ToolExecutor[]; notes: string[]; promptCommands: McpPromptCommand[] }> {
   const { McpServerClient } = await import("./mcp/client");
+  const { createMcpResourceTool } = await import("./mcp/resourceTool");
+  const { buildPromptCommands } = await import("./mcp/prompts");
   const clients: McpServerClient[] = [];
   const extraTools: ToolExecutor[] = [];
   const notes: string[] = [];
@@ -1206,14 +1213,22 @@ async function startMcpServers(
       clients.push(client);
       const tools = client.toolExecutors();
       extraTools.push(...tools);
-      notes.push(`mcp: server '${name}' connected (${tools.length} tools)`);
+      notes.push(
+        `mcp: server '${name}' connected (${tools.length} tools, ${client.mcpResources().length} resources, ${client.mcpPrompts().length} prompts)`,
+      );
     } catch (err) {
       notes.push(
         `mcp: server '${name}' failed to start — continuing without it (${err instanceof Error ? err.message : String(err)})`,
       );
     }
   }
-  return { clients, extraTools, notes };
+  // C9: the resource tool rides extraTools — it reaches every surface where MCP
+  // tools ride (cmdChat / cmdChatPrint / cmdTask) automatically. Undefined when
+  // no server exposes resources (absent = fail-closed, C4 precedent).
+  const resourceTool = createMcpResourceTool(clients);
+  if (resourceTool !== undefined) extraTools.push(resourceTool);
+  const promptCommands = buildPromptCommands(clients);
+  return { clients, extraTools, notes, promptCommands };
 }
 
 async function stopMcpServers(clients: McpServerClient[]): Promise<void> {
@@ -1446,6 +1461,9 @@ async function cmdChat(opts: CliOptions): Promise<void> {
     extraTools: mcp.extraTools,
     catalog: buildProviderCatalog(config),
     mcpNotes: mcp.notes,
+    // C9: server prompts become /mcp_<server>_<prompt> slash commands — the
+    // interactive chat is the only surface that gets them (print/task never).
+    mcpPrompts: mcp.promptCommands,
     ...(config.fanOut?.perTurn !== undefined ? { fanOutCap: config.fanOut.perTurn } : {}),
     ...(toolHooks !== undefined ? { toolHooks } : {}),
     // C5 Stop hooks: every session the TUI builds fires them at completion.
