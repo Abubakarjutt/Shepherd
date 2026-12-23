@@ -244,6 +244,14 @@ present a plan before touching anything:
 4. **Prompt slash commands** (src/mcp/prompts.ts) — buildPromptCommands names each advertised prompt `/mcp_<server>_<prompt>` through the shared `sanitizeMcpName` (characters outside [a-zA-Z0-9_-] → `_`, 64-char cap, `_2`/`_3` collision suffixes), so commands stay unique across servers. `parsePromptArgs` is pure: `key=value` tokens, unknown-name and missing-required errors, values may contain `=`. `renderPromptText` joins rendered messages with blank lines; an empty render refuses to send rather than posting nothing.
 5. **Wiring** (src/index.ts, src/chat/tui.tsx) — the connected note reports the full surface (`N tools, M resources, K prompts`); the resource tool joins extraTools on all three surfaces (chat, print, task runner — it is a tool, not TUI state); prompt commands are cmdChat-only by absence (print/task never build them — the C4 jobs precedent). The TUI dispatches prompt commands between /attach and the generic slash fallback (the skill regex `/^\/([a-z0-9-]+).../` excludes underscores, so the two cannot collide), with hints + Tab completion. The plan-mode allowlist is unchanged — mcp_resource is not added. No new config keys; no SessionEvent/persistence changes.
 
+**@-mentions (C10)** attach workspace files to human-typed messages: every whitespace-delimited `@path` token resolves under the same confinement rules every file tool enforces, and the file contents ride verbatim after the typed text. Expansion sits at the session seam, and an unresolvable mention fails the turn loudly before any mutation:
+
+1. **Strict syntax** (src/chat/mentions.ts) — `parseMentions` splits on whitespace; a token starting with `@` plus ≥1 character is a mention — bare `@` and mid-token `@` (`email@host`) are not. Tokens are taken literally: no punctuation stripping, no space-containing paths (a stated limitation), no escape syntax. The same rule governs every surface.
+2. **Resolution reuses the tool confinement** (src/chat/mentions.ts) — `resolveMention` resolves through the exported `resolveWorkspacePath` (the single confinement rule: absolute paths rejected, lexical escapes rejected, symlink canonicalization), requires a regular file, fits `MENTION_MAX_BYTES` (1 MB — the scan-cap precedent; size messages reuse `formatBytes`), and is text (a NUL byte rejects). It never throws — every failure is `{ok:false, error}` naming the token. `relPath` is computed against `realpath(cwd)`, so `[file:]` headers show workspace-relative paths.
+3. **Session-level fail-closed seam** (src/chat/session.ts) — `expandMentions` runs inside `send()` exactly where C3's `validateImageBlocks` sits: before the history push, before checkpoint capture, before guards/compaction. Zero mentions → byte-identical text (the seam is invisible when unused); otherwise the typed text first, then `[file: <relPath>]\n<content>` sections joined by blank lines — first-occurrence order, deduplicated by resolved path (`@foo` and `./foo` attach once). The first unresolvable token throws `MentionError` (same shape as `AttachmentError`): no message pushed, no checkpoint captured, provider never called. Subagents are excluded by construction — the task tool builds `childMessages` directly and never passes through `send()`.
+4. **Per-surface error routing** (src/index.ts, src/chat/taskRunner.ts) — the TUI surfaces `MentionError` through the existing runTurn catch as an error item (the typed text stays echoed). Print catches it around `session.send`, logs `mention error: <message>`, and exits with the config-error code. The task runner returns a needs-human result naming the failing token — the session stays resumable for inspection.
+5. **Hints + Tab completion** (src/chat/tui.tsx) — while idle, when the input's last token starts with `@`, the hint slot shows up to 6 prefix-matched workspace files from `listMentionCandidates`: `git ls-files --cached --others --exclude-standard` inside a repo (ignored files never hint), falling back to a bounded sorted walk (noise dirs skipped, 500 cap) outside one. The list is cached per mention episode and cleared at turn start; lone Tab replaces the trailing token with the first candidate (keeping the `@`, so the result stays a mention); the slash and mention hint sets are mutually exclusive by construction.
+
 ## Decisions
 
 - **Block at the tool-policy seam, after hooks and before the permission gate** —
@@ -418,6 +426,31 @@ present a plan before touching anything:
   there by construction (the C4 jobs precedent). mcp_resource stays a plain
   tool on all three surfaces, and the plan-mode allowlist is unchanged — C9
   does not expand plan-mode capability.
+- **C10: strict syntax, literal tokens** — a mention is exactly a
+  whitespace-delimited token starting with `@` plus ≥1 character. No
+  punctuation stripping, no escape syntax: prose carrying `@support` fails
+  the turn loudly rather than silently attaching a wrong file or dropping the
+  token — guessing at intent is how the wrong file gets attached.
+- **C10: one confinement rule, borrowed** — mention resolution reuses the
+  exported `resolveWorkspacePath` instead of carrying a second path policy.
+  Absolute paths, `..` escapes, and symlink escapes are rejected by exactly
+  the rules the file tools enforce; a mention cannot become an escape hatch
+  around the file sandbox.
+- **C10: expansion at the session seam** — `send()` expands after image
+  validation and before checkpoint/history, so every text passing through the
+  session (typed turns, steering, skill messages, MCP-rendered prompts,
+  print, task goals) gets identical treatment, and subagent delegates are
+  excluded by construction. The transcript echo stays the typed text; only
+  the provider sees the expanded message.
+- **C10: fail closed before any mutation** — the first unresolvable token
+  throws `MentionError` before the history push, checkpoint capture, or
+  provider call. A half-expanded message would make the model's context
+  untrustworthy; a loud error naming the token is recoverable by rephrasing.
+- **C10: git-visible enumeration for hints** — candidates come from
+  `git ls-files` (tracked + untracked, ignored excluded), so generated and
+  vendored files never hint; a non-git workspace falls back to a bounded walk
+  with noise dirs skipped. Hint staleness mid-session is accepted as a
+  convenience cost — resolution is authoritative and never stale.
 
 ## Risks
 
@@ -545,3 +578,15 @@ present a plan before touching anything:
   Accepted: the size is bounded by what the server itself sent over stdio, the
   decoded bytes never ride into context (only the count), and a malformed blob
   degrades to `{ok:false}` like any other malformed result.
+- **C10: prose carrying `@token` fails the turn** — "contact @support" inside a
+  message is a mention that resolves to nothing, and the send fails loudly.
+  Accepted: the error names the offending token and history stays untouched,
+  so recovery is rephrasing; strict syntax cannot silently drop or guess.
+- **C10: 1 MB mentions pressure context** — a mentioned file's full contents
+  ride with the message and can push compaction sooner. Accepted: the cap
+  matches the scan-cap precedent, binary is rejected, and the compaction
+  pipeline handles pressure; the user chooses what to attach.
+- **C10: hint staleness mid-session** — files created during a session may miss
+  from hints until the next episode clears the cached list. Accepted: hints
+  are capped at 6 and convenience-only — resolution is authoritative and
+  never stale, so a missing hint costs discovery, not correctness.

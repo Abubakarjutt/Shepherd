@@ -22,6 +22,7 @@
  */
 
 import { ChatSession } from "./session";
+import { MentionError } from "./mentions";
 import type { TodoItem } from "./todo";
 import type {
   ShepherdConfig,
@@ -55,6 +56,11 @@ export type TaskStatus =
   | "provider-error"
   | "refused"
   | "retries-exhausted"
+  // C10: the goal/continuation prompt carried an @token that could not be
+  // resolved — send() threw MentionError BEFORE the turn started (history
+  // untouched). Reachable at runtime: continuation prompts embed agent-authored
+  // todo contents verbatim, which may carry @tokens. Fail-closed needs-human.
+  | "mention-error"
   // C1 turn status: the task runner never requests interrupts, so this is
   // unreachable at runtime — it exists so the turn-status passthrough above
   // typechecks (fail-closed: an unknown status would map to needs-human).
@@ -161,7 +167,19 @@ export async function runAutonomousTask(options: TaskRunnerOptions): Promise<Tas
     }
     turns++;
     options.log(`▶ turn ${turns}/${cfg.maxTurns} · tokens ${tokensUsed}/${cfg.tokenBudget}`);
-    const result = await session.send(prompt);
+    let result;
+    try {
+      result = await session.send(prompt);
+    } catch (err) {
+      // C10 fail-closed: an unresolvable @token in the goal/continuation prompt
+      // throws MentionError before any mutation — needs-human naming the token,
+      // session stays resumable for inspection (no blind continuation).
+      if (err instanceof MentionError) {
+        return makeResult(runId, session, turns, tokensUsed, replyText, "mention-error", "needs-human",
+          `${err.message} — needs-human`);
+      }
+      throw err;
+    }
     replyText = result.replyText;
     tokensUsed += result.tokensUsed;
     const todos = session.getTodos();

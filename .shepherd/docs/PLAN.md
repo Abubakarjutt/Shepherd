@@ -133,6 +133,27 @@
     surfaces, connected note reports the counts, cmdChat wires `mcpPrompts` —
     print/task never do). No new config keys, no SessionEvent/persistence
     changes.
+15. **C10 @-mentions** — src/chat/mentions.ts (`MentionError`, strict
+    `parseMentions`/`lastAtToken`/`replaceTrailingToken`, never-throwing
+    `resolveMention` via the exported `resolveWorkspacePath` — regular files
+    only, 1 MB cap, NUL byte → binary rejection, `relPath` against
+    `realpath(cwd)`; `expandMentions` — byte-identical without mentions,
+    `[file:]` framing in first-occurrence order, dedup by resolved path,
+    first-violation throw; `listMentionCandidates` — git ls-files enumeration
+    with a bounded sorted walk fallback) → src/chat/session.ts (`send()`
+    expands after `validateImageBlocks`, before checkpoint capture and history
+    push — `MentionError` leaves history, checkpoints, and the provider
+    untouched) → src/chat/taskRunner.ts (`mention-error` status routes
+    needs-human naming the token) → src/index.ts (cmdChatPrint catches
+    `MentionError` → log + EXIT_CONFIG_ERROR) → src/chat/tui.tsx (idle-only
+    mention hints, episode-cached candidate list cleared at turn start, lone-Tab
+    completion keeping the `@`, caret counts hint rows, one `/help` line) →
+    tests/at-mentions.test.ts (syntax/resolve/expand pins, git + walk fixtures,
+    fail-closed session seam with untouched history/checkpoints, task-runner
+    routing — MockProvider + tmpdir fixtures only) → README.md +
+    .shepherd/docs/DESIGN.md + .shepherd/docs/PLAN.md (C10 blocks). No new
+    config keys, no SessionEvent/persistence changes, plan-mode allowlist
+    unchanged.
 
 ## Test Plan
 
@@ -323,3 +344,7 @@
   mcp-resources-prompts loaded from the base ref (acceptance checks A1–A6:
   full `bun run test` + typecheck green, fixture servers only — zero live API
   calls, docs carry the C9 blocks).
+- The C10 PR passes the shepherd-gate check with verdict pass against spec
+  at-mentions loaded from the base ref (acceptance checks A1–A6: full
+  `bun run test` + typecheck green, local git/tmpdir fixtures only — zero
+  live API calls, docs carry the C10 blocks).
