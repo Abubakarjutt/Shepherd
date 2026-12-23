@@ -79,6 +79,25 @@
     plan render, mode-exit + system item on approval) → src/chat/taskRunner.ts
     (`TaskStatus` += `plan-approved` — unreachable-at-runtime passthrough,
     fail-closed needs-human mapping).
+12. **C7 checkpoints + rewind** — src/chat/checkpoints.ts (`CheckpointEntry`,
+    MAX_CHECKPOINTS = 20, `CheckpointStore` — capture with structuredClone deep
+    copy + oldest-first pruning, newest-first `list`, deterministic preview
+    (80-char truncation / "(attachment)" / "(empty conversation)", never
+    throws), `rehydrate` under the same cap) → src/chat/persistence.ts
+    (`session.checkpoint` + `session.rewind` SessionEvent variants, single-pass
+    replay — checkpoint snapshots the current replayed messages, rewind
+    restores a deep copy (unknown id throws fail-closed), reset clears both,
+    LoadedSession carries the reconstructed checkpoints) → src/chat/session.ts
+    (`checkpoints` option — only cmdChat wires it; capture after attachment
+    validation and before the user message push (an AttachmentError send
+    captures nothing), best-effort marker writes with loud console.error;
+    `rewindToCheckpoint` — in-place fresh deep copy with the checkpoint
+    retained, measured baseline reset, todo cleared, persistFrom tracked;
+    `checkpoints()` listing; reset clears the store) → src/chat/tui.tsx
+    (`/checkpoints` newest-first numbered rows, `/rewind <n>` fresh-listing-at-
+    selection + system marker item, idle-only dispatch, help text + hints) →
+    src/index.ts (loadResume carries checkpoints, cmdChat → launchChat
+    `checkpoints: true` — print mode and the task runner never enable).
 
 ## Test Plan
 
@@ -185,6 +204,18 @@
   provider step). tests/permissions.test.ts additions — plan auto-approves
   nothing, the four-state cycle, plan never downgrades ask rules, hard rails
   include plan.
+- tests/checkpoints.test.ts — capture timing (the checkpoint precedes the user
+  message; an AttachmentError send captures nothing), deep-copy isolation
+  (mutating live history does not touch snapshots), cap/prune at 20 (oldest
+  pruned, newest leads, clear), preview cases (empty, 81-char truncation with
+  ellipsis, "(attachment)", "(non-text state)"), rewind restores +
+  reversibility (rewinding twice to the same checkpoint, forward to a later
+  one), unknown-id fail-closed (session method AND log replay), reset clears,
+  persist=false in-memory only (no log events), the log round-trip
+  reconstructs checkpoints + rewind via loadSession (including the
+  compaction-interaction rewind), resume rehydration respects the cap with
+  tamper isolation, and non-enabled sessions never capture (their logs carry
+  no checkpoint/rewind events). MockProvider only; isolated homeDir.
 
 ## Completion Criteria
 
@@ -208,4 +239,7 @@
   existing hook suites unchanged).
 - The C6 PR passes the shepherd-gate check with verdict pass against spec
   plan-mode loaded from the base ref (acceptance checks A1–A8: full
+  `bun run test` + typecheck green, mock providers only, zero live API calls).
+- The C7 PR passes the shepherd-gate check with verdict pass against spec
+  checkpoints loaded from the base ref (acceptance checks A1–A6: full
   `bun run test` + typecheck green, mock providers only, zero live API calls).

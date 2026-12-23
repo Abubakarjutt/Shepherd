@@ -5,6 +5,12 @@
  * replacement history so compaction survives restarts, and `session.reset`
  * starts the replay over.
  *
+ * C7 checkpoints: a `session.checkpoint` marker snapshots the CURRENT replayed
+ * messages (exact pre-turn state by event order — the marker precedes the
+ * message events it guards), and a `session.rewind` marker restores a deep
+ * copy of the looked-up checkpoint; an unknown checkpointId fails closed.
+ * `session.reset` clears both messages and the checkpoint map.
+ *
  * Persistence is opt-in (ChatSession only writes when `persist` is set) and
  * best-effort: a write failure logs and never kills the turn.
  */
@@ -13,6 +19,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type Anthropic from "@anthropic-ai/sdk";
 import type { CompactionMode } from "../types";
+import { MAX_CHECKPOINTS, type CheckpointEntry } from "./checkpoints";
 
 export type SessionLogEvent =
   | {
@@ -26,14 +33,24 @@ export type SessionLogEvent =
     }
   | { type: "message"; message: Anthropic.Beta.BetaMessageParam; at: string }
   | { type: "session.compact"; messages: Anthropic.Beta.BetaMessageParam[]; mode?: CompactionMode; at: string }
+  /** C7: a checkpoint was captured — replay snapshots the current messages here. */
+  | { type: "session.checkpoint"; checkpointId: string; preview?: string; at: string }
+  /** C7: history was rewound to a checkpoint — replay restores that snapshot. */
+  | { type: "session.rewind"; checkpointId: string; at: string }
   | { type: "session.reset"; at: string };
 
 export interface LoadedSession {
   sessionId: string;
   provider: string;
   model: string;
-  /** Conversation history after the last reset/compact marker. */
+  /** Conversation history after the last reset/compact/rewind marker. */
   messages: Anthropic.Beta.BetaMessageParam[];
+  /**
+   * Reconstructed checkpoints (insertion order, newest MAX_CHECKPOINTS), each
+   * carrying its snapshot messages — resumeFrom carries them into the new
+   * session so /resume and --resume keep rewinding across restarts (R6).
+   */
+  checkpoints: CheckpointEntry[];
 }
 
 export interface SessionSummary {
@@ -79,6 +96,10 @@ export function loadSession(cwd: string, sessionId: string): LoadedSession | nul
   let provider = "";
   let model = "";
   let messages: Anthropic.Beta.BetaMessageParam[] = [];
+  /** C7: reconstructed checkpoints, insertion order — a checkpoint event
+   *  snapshots the CURRENT messages here (the marker precedes the message
+   *  events it guards, so the snapshot IS the exact pre-turn state). */
+  let checkpoints: CheckpointEntry[] = [];
 
   const lines = fs.readFileSync(file, "utf8").split("\n");
   for (let i = 0; i < lines.length; i++) {
@@ -112,8 +133,39 @@ export function loadSession(cwd: string, sessionId: string): LoadedSession | nul
         messages = [...(rec as { messages: Anthropic.Beta.BetaMessageParam[] }).messages];
         break;
       }
+      // C7: snapshot the current replayed messages — fail-closed on a missing
+      // checkpointId (a marker without an identity could never be rewound to).
+      case "session.checkpoint": {
+        const cp = rec as { checkpointId?: unknown; preview?: unknown; at?: unknown };
+        if (typeof cp.checkpointId !== "string" || cp.checkpointId === "") {
+          throw new Error(`session log ${file} line ${i + 1}: corrupt — session.checkpoint missing checkpointId`);
+        }
+        checkpoints.push({
+          checkpointId: cp.checkpointId,
+          at: typeof cp.at === "string" ? cp.at : "",
+          preview: typeof cp.preview === "string" ? cp.preview : "",
+          messages: structuredClone(messages),
+        });
+        break;
+      }
+      // C7: restore the looked-up checkpoint — fail-closed on an unknown id,
+      // like every other corrupt-log case. The checkpoint map keeps every
+      // entry: rewound checkpoints stay rewritable (rewinding is reversible).
+      case "session.rewind": {
+        const rw = rec as { checkpointId?: unknown };
+        if (typeof rw.checkpointId !== "string" || rw.checkpointId === "") {
+          throw new Error(`session log ${file} line ${i + 1}: corrupt — session.rewind missing checkpointId`);
+        }
+        const target = checkpoints.find((c) => c.checkpointId === rw.checkpointId);
+        if (target === undefined) {
+          throw new Error(`session log ${file} line ${i + 1}: rewind marker names unknown checkpoint '${rw.checkpointId}'`);
+        }
+        messages = structuredClone(target.messages);
+        break;
+      }
       case "session.reset": {
         messages = [];
+        checkpoints = []; // C7: checkpoints belonged to the cleared conversation
         break;
       }
       default:
@@ -121,7 +173,8 @@ export function loadSession(cwd: string, sessionId: string): LoadedSession | nul
     }
   }
 
-  return { sessionId, provider, model, messages };
+  // C7: the same cap the in-memory store enforces — newest MAX_CHECKPOINTS survive.
+  return { sessionId, provider, model, messages, checkpoints: checkpoints.slice(-MAX_CHECKPOINTS) };
 }
 
 /**

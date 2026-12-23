@@ -222,6 +222,13 @@ present a plan before touching anything:
    there (the task-runner TaskStatus member exists solely for the
    passthrough typecheck — fail-closed needs-human if ever reached).
 
+**Checkpoints & rewind (C7)** captures the conversation state before every accepted turn so `/checkpoints` can list the states and `/rewind <n>` can restore history to any of them — interactive only, with durable markers in the session JSONL:
+
+1. **Checkpoint store** (src/chat/checkpoints.ts) — `CheckpointStore` keeps at most MAX_CHECKPOINTS (20) entries, pruning oldest-first by insertion order; `capture` deep-copies the whole history with `structuredClone` (later mutations cannot corrupt a snapshot), `list` returns newest-first, and each entry carries a deterministic preview (80-char truncation of the last user/text message, "(attachment)" for image-only, "(empty conversation)" when history is empty — computed by a never-throws helper). `rehydrate` rebuilds a store from replayed entries under the same cap.
+2. **Session capture + rewind** (src/chat/session.ts) — a session built with `checkpoints: true` captures one checkpoint per send() after attachment validation and before the user message is pushed (an AttachmentError send captures nothing); capture and marker writes are best-effort (loud console.error, never a dead turn). `rewindToCheckpoint` replaces messages in place with a fresh deep copy (the checkpoint stays in the store — rewinding is reversible), resets the measured-token baseline, clears the todo checklist, and tracks persistFrom for the replacement; `checkpoints()` lists newest-first, and `reset()` clears the store along with messages. The store exists only when enablement is set — print/task-runner/subagent sessions never enable it (the C4 jobs precedent), and a rewind on a non-enabled session throws fail-closed.
+3. **Durable log markers** (src/chat/persistence.ts) — capture appends `session.checkpoint {checkpointId, preview?, at}` and rewind appends `session.rewind {checkpointId, at}` to the session JSONL (no sidecar file, no verbatim message dumps). loadSession replays in one pass over the strict-replay rules: a checkpoint event snapshots the CURRENT replayed messages (the marker precedes the message events it guards), a rewind marker restores a deep copy of the looked-up checkpoint (unknown id throws — fail-closed like every other corrupt-log case), and session.reset clears both messages and checkpoints. LoadedSession carries the reconstructed checkpoints; resumeFrom rehydrates them, so resumed sessions keep rewinding across restarts.
+4. **TUI commands + wiring** (src/chat/tui.tsx, src/index.ts) — `/checkpoints` renders numbered preview + timestamp rows (newest-first); `/rewind <n>` reads the fresh listing at selection time (never a stale reference), restores history, and appends a system marker item — ink Static is append-only, so discarded turns stay visible above the marker (the marker documents the rewind rather than hiding history). Commands dispatch only while idle (busy/pending gating), so a rewind cannot race a running turn. Only cmdChat → launchChat wires `checkpoints: true`; cmdChatPrint and the task runner pass no enablement, so their logs stay free of checkpoint events.
+
 ## Decisions
 
 - **Block at the tool-policy seam, after hooks and before the permission gate** —
@@ -331,6 +338,27 @@ present a plan before touching anything:
   excludes the tool by construction. "Always allow exit_plan_mode" would mean
   "never see plans" — it defeats the mode's purpose, and persisting it would
   smuggle a mode bypass into the rules file.
+- **C7: capture before the turn, never after** — the checkpoint is the state the
+  turn will see; capturing after the user message is pushed would put the very
+  message the turn answers inside its own snapshot, and an AttachmentError send
+  (which must create nothing) would need to retroactively remove a checkpoint.
+  Before-the-push ordering makes both cases structural.
+- **C7: deep copy at capture AND at restore** — structuredClone on both sides:
+  a snapshot must be immune to later history mutations (live message objects are
+  shared by the loop), and a restore must not hand the session the same array
+  the store holds — rewinding twice to one checkpoint must work.
+- **C7: the checkpoint survives its own rewind** — restoring is in place against
+  the store, not a removal: checkpoints after the target are retained, so
+  rewinding is reversible both ways (forward to a later checkpoint restores the
+  post-state; the same checkpoint twice restores identically).
+- **C7: interactive-only by absence, not by flag** — enablement is a constructor
+  option only cmdChat sets; print/task-runner/subagent sessions simply never
+  build the store, so capture, markers, and rewind are unreachable there by
+  construction — the C4 jobs-registry precedent applied to checkpoints.
+- **C7: fresh listing at selection time** — /rewind <n> re-reads checkpoints()
+  when the selection runs, never from a reference captured at listing time; an
+  auto-continued turn between the two shifts rows, and the fresh read reflects
+  that honestly (a stale reference could instead point at a pruned checkpoint).
 
 ## Risks
 
@@ -413,3 +441,19 @@ present a plan before touching anything:
   steering drain runs AFTER the planApproved check, so queued text survives
   into the execution turn as one user message — typed intent is never
   discarded, matching the C1 interrupt-over-steering invariant.
+- **C7 memory bound** — up to 20 deep copies of the conversation history, plus
+  a structuredClone cost at every capture. Accepted: the cap is bounded and
+  small, and a failed capture degrades to a skipped checkpoint (best-effort),
+  never a dead turn.
+- **C7 log divergence** — a failed marker write diverges the session JSONL from
+  the in-memory store (same best-effort honesty as every other session write).
+  Accepted: replay reconstructs from what was written, and the in-memory store
+  keeps working within the process.
+- **C7 rewind across compaction** — rewinding to a pre-compaction checkpoint
+  restores the pre-compaction history while the compaction marker stays in the
+  log. Stated as a feature: the replay order (checkpoint snapshot → compact
+  marker → rewind marker) reconstructs correctly and the marker is never
+  rewritten.
+- **C7 numbering drift** — a turn between listing and selection shifts `/rewind`
+  row numbers. Accepted: selection reads the fresh listing at selection time,
+  so rows always reflect the store as it is when the command runs.

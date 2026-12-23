@@ -52,6 +52,13 @@
  * /resume empty it. Token estimation charges a fixed per-image constant, so
  * base64 payload size never spikes the context meter or compaction thresholds.
  *
+ * C7 checkpoints (Claude Code parity): send() captures a pre-turn snapshot
+ * before every turn (bounded store — newest MAX_CHECKPOINTS survive);
+ * /checkpoints lists them and /rewind <n> restores one in place — history,
+ * todo checklist, and usage baseline reset to the captured state. The session
+ * log records capture/rewind markers, so a resumed session rehydrates the
+ * checkpoints and can rewind again (rewinding is reversible).
+ *
  * The ChatSession is built BEFORE render by a factory the TUI can call again
  * for /resume; both the approval and event seams delegate into a mutable
  * bridge that ChatApp installs on mount and nulls on unmount. Before mount
@@ -75,6 +82,7 @@ import type { TodoItem } from "./todo";
 import { loadMemory, rememberFact, memoryFilePath, MEMORY_MAX_CHARS } from "./memory";
 import { listSessions, loadSession } from "./persistence";
 import type { SessionSummary } from "./persistence";
+import type { CheckpointEntry } from "./checkpoints";
 import { appendPermissionRule, loadPermissionRules, permissionsFilePath, ruleForApproval } from "../permissions/store";
 import { cyclePermissionMode } from "../permissions/policy";
 import { CLEAR_START_FRACTION, SUMMARIZE_THRESHOLD_FRACTION } from "./compaction";
@@ -111,7 +119,18 @@ export interface ChatLaunchOptions {
   /** M6: persist the conversation to .shepherd/sessions/ for /resume. */
   persist?: boolean;
   /** M6: start from a saved session instead of a fresh one. */
-  resumeFrom?: { sessionId: string; messages: Anthropic.Beta.BetaMessageParam[] };
+  resumeFrom?: {
+    sessionId: string;
+    messages: Anthropic.Beta.BetaMessageParam[];
+    /** C7 (R6): reconstructed checkpoints from the session log. */
+    checkpoints?: readonly CheckpointEntry[];
+  };
+  /**
+   * C7: interactive rewind checkpoints — the chat launch enables this (print/
+   * task surfaces don't); every session the TUI builds captures pre-turn
+   * snapshots so /checkpoints and /rewind work on fresh AND resumed sessions.
+   */
+  checkpoints?: boolean;
   /** M6: context window for compaction (tokens). */
   contextWindow?: number;
   /** Back-pressure: max sub-agent fan-out per turn (config fanOut.perTurn). */
@@ -158,6 +177,8 @@ const BUILTIN_HINTS: ReadonlyArray<[string, string]> = [
   ["/attach", "queue an image for the next message"],
   ["/model", "list or switch providers"],
   ["/resume", "list saved sessions"],
+  ["/checkpoints", "list rewind checkpoints"],
+  ["/rewind", "restore an earlier state"],
   ["/skills", "list available skills"],
   ["/remember", "remember a workspace fact"],
   ["/permissions", "show mode + rules"],
@@ -175,6 +196,8 @@ const HELP_TEXT =
   "  /model <name>    switch provider mid-conversation\n" +
   "  /resume          list saved sessions\n" +
   "  /resume <n|id>   resume a saved session (number from /resume, or session id)\n" +
+  "  /checkpoints     list rewind checkpoints (captured before every turn)\n" +
+  "  /rewind <n>      restore checkpoint n — history returns to that point\n" +
   "  /skills          list skills (builtin, workspace, Claude Code ~/.claude/skills)\n" +
   "  /remember        show workspace memory (.shepherd/memory.md)\n" +
   "  /remember <fact> append a dated fact — injected into every session\n" +
@@ -435,7 +458,11 @@ export function caretPosition(
 export interface ChatAppProps {
   initialSession: ChatSession;
   /** Builds a fresh session (same seams/options); /resume calls it with the loaded history. */
-  makeSession: (resumeFrom?: { sessionId: string; messages: Anthropic.Beta.BetaMessageParam[] }) => ChatSession;
+  makeSession: (resumeFrom?: {
+    sessionId: string;
+    messages: Anthropic.Beta.BetaMessageParam[];
+    checkpoints?: readonly CheckpointEntry[];
+  }) => ChatSession;
   bridge: ChatBridge;
   cwd: string;
   /** Effective permission rules (shared array — /permissions lists it live). */
@@ -806,13 +833,69 @@ export function ChatApp({
         setItems((prev) => [...prev, nextItem("system", `session '${target.sessionId}' could not be loaded`)]);
         return;
       }
-      const next = makeSession({ sessionId: loaded.sessionId, messages: loaded.messages });
+      // C7 (R6): the resumed session rehydrates the log's reconstructed
+      // checkpoints — /checkpoints and /rewind work on resumed sessions too.
+      const next = makeSession({
+        sessionId: loaded.sessionId,
+        messages: loaded.messages,
+        checkpoints: loaded.checkpoints,
+      });
       setSession(next);
       setAttachments([]); // C3: the resumed history decides — the pending queue drops
       setItems((prev) => [
         ...prev,
         nextItem("system", `resumed session ${loaded.sessionId} (${loaded.messages.length} messages)`),
       ]);
+      return;
+    }
+
+    // /checkpoints + /rewind — C7: list the session's rewind checkpoints or
+    // restore one by listing number. The listing is read FRESH at selection
+    // time (no stale ref — captures only append, so numbering is stable);
+    // the handler only runs when idle (submit() is busy/pending-gated).
+    if (text === "/checkpoints" || text === "/rewind" || text.startsWith("/rewind ")) {
+      const isRewind = text !== "/checkpoints";
+      const arg = isRewind ? text.slice("/rewind".length).trim() : "";
+      const list = session.checkpoints(); // fresh newest-first read
+      if (!isRewind) {
+        if (list.length === 0) {
+          setItems((prev) => [
+            ...prev,
+            nextItem("system", "no checkpoints yet — a checkpoint is captured before every turn"),
+          ]);
+          return;
+        }
+        const lines = list.map((c, i) => `  ${i + 1}. ${c.preview} · ${c.at}`);
+        setItems((prev) => [
+          ...prev,
+          nextItem("system", `checkpoints (rewind with /rewind <n>):\n${lines.join("\n")}`),
+        ]);
+        return;
+      }
+      if (arg === "" || !/^\d+$/.test(arg)) {
+        setItems((prev) => [
+          ...prev,
+          nextItem("system", "/rewind takes a checkpoint number — /checkpoints to list"),
+        ]);
+        return;
+      }
+      const target = list[Number(arg) - 1];
+      if (target === undefined) {
+        setItems((prev) => [...prev, nextItem("system", `no checkpoint ${arg} — /checkpoints to list`)]);
+        return;
+      }
+      try {
+        session.rewindToCheckpoint(target.checkpointId);
+        setItems((prev) => [
+          ...prev,
+          nextItem("system", `⟲ rewound to checkpoint ${arg} — history restored ("${target.preview}")`),
+        ]);
+      } catch (err) {
+        setItems((prev) => [
+          ...prev,
+          nextItem("error", `rewind failed (${err instanceof Error ? err.message : String(err)})`),
+        ]);
+      }
       return;
     }
 
@@ -1472,7 +1555,11 @@ export function launchChat(options: ChatLaunchOptions): Instance {
   // and shared by the session (catalog + use_skill tool) and the /skills listing.
   const skills = loadSkills(options.cwd);
   const makeSession = (
-    resumeFrom?: { sessionId: string; messages: Anthropic.Beta.BetaMessageParam[] },
+    resumeFrom?: {
+      sessionId: string;
+      messages: Anthropic.Beta.BetaMessageParam[];
+      checkpoints?: readonly CheckpointEntry[];
+    },
   ): ChatSession =>
     new ChatSession({
       provider: currentProvider,
@@ -1495,6 +1582,9 @@ export function launchChat(options: ChatLaunchOptions): Instance {
       ...(options.stopHooks !== undefined ? { stopHooks: options.stopHooks } : {}),
       ...(options.docs !== undefined ? { docs: options.docs } : {}),
       ...(options.jobs !== undefined ? { jobs: options.jobs } : {}),
+      // C7: the interactive chat enables checkpoints for every session it
+      // builds — fresh AND resumed alike (the resumed store rehydrates).
+      ...(options.checkpoints === true ? { checkpoints: true } : {}),
     });
   const instance = render(
     <ChatApp
