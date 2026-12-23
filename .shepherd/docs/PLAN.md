@@ -181,6 +181,27 @@
     .shepherd/docs/DESIGN.md + .shepherd/docs/PLAN.md (C11 blocks). No
     SessionEvent/persistence changes, plan-mode allowlist unchanged, no new
     tool schemas.
+17. **D1 custom slash commands** — src/chat/commands.ts (`CustomCommand`
+    {name, description, template, path, source}; `loadCustomCommands(cwd,
+    homeDir)` three sources — claude-user < ~/.claude/commands, claude-project
+    <cwd>/.claude/commands, workspace <cwd>/.shepherd/commands (.md|.markdown),
+    precedence workspace > project > user, name frontmatter override via the
+    skills.ts exports, sanitization, skip-not-throw, sorted by name;
+    `renderCustomCommand` $ARGUMENTS/$1-$9 one-pass substitution + framed-request
+    append when no placeholder + empty placeholder-only render;
+    `resolveSlashInvocation` command-over-skill resolver carrying the /name args
+    regex) → src/chat/skills.ts (export-only: parseFrontmatter + descriptionOf —
+    no behavior change) → src/chat/tui.tsx (launchChat loads commands beside
+    skills with the real home, optional `customCommands` prop, dispatch branch
+    replaces the inline skill regex with the resolver — empty render errors
+    BEFORE the queue is consumed, snapshot-consumed exactly once, hints + Tab
+    completion passes between built-ins and skills, /help line) →
+    tests/commands.test.ts (discovery/precedence/sanitization/skips, rendering
+    substitution/append/empty, resolver shadowing/args/null — tmpdir fixtures,
+    fresh isolated homeDir per writing test, zero live API calls) → README.md +
+    .shepherd/docs/DESIGN.md + .shepherd/docs/PLAN.md (D1 blocks). No new config
+    keys, no SessionEvent/persistence changes, plan-mode allowlist unchanged, no
+    tool schemas — print/task/subagents never load commands.
 
 ## Test Plan
 
@@ -379,3 +400,7 @@
   notifications loaded from the base ref (acceptance checks A1–A6: full
   `bun run test` + typecheck green, MockProvider + tmpdir fixtures only —
   zero live API calls, docs carry the C11 blocks).
+- The D1 PR passes the shepherd-gate check with verdict pass against spec
+  custom-slash-commands loaded from the base ref (acceptance checks A1–A6: full
+  `bun run test` + typecheck green, tmpdir fixtures with isolated homeDir —
+  zero live API calls, docs carry the D1 blocks).

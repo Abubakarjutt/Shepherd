@@ -169,6 +169,8 @@ continues one), `/checkpoints` (list rewind checkpoints), `/rewind <n>` (restore
 checkpoint n), `/cost` (this session's token usage + estimate), `/skills`,
 `/remember` (show or append dated workspace facts to
 `.shepherd/memory.md` — injected into every session), `/<skill> [args]`,
+`/<command> [args]` (invoke a custom command template — see **Custom slash commands**;
+interactive chat only),
 `/mcp_<server>_<prompt>` `key=value ...` (invoke an MCP server prompt — rendered into
 your message; interactive chat only),
 `/permissions` (current mode + the effective rules, tagged `[config]` or `[local]`),
@@ -202,6 +204,17 @@ Skills are **loaded on demand, not preloaded**: the system prompt carries only a
 (name + one-line description), and the agent pulls full content in with the `use_skill` tool when
 a skill actually helps with the task — so 100+ installed skills cost a few lines of metadata, not
 100+ skill bodies in every context.
+
+**Custom slash commands:** markdown prompt templates under `.shepherd/commands/<name>.md`
+(Shepherd workspace), `<cwd>/.claude/commands/<name>.md` (Claude Code project), and
+`~/.claude/commands/<name>.md` (Claude Code user) become `/name args` invocations —
+`$ARGUMENTS` and `$1`–`$9` are substituted with your arguments, and a template with no
+placeholder gets the arguments appended under a separator, so input is never dropped.
+Same name across sources? The more specific source wins (workspace > project > user). A
+custom command shadows a same-name skill. Interactive chat only — print mode and the task
+runner never load commands. `!command` bash lines and `@file` references stay literal (no
+shell executes from a command template); Claude Code frontmatter beyond `description`/`name`
+is ignored.
 
 **MCP servers:** `mcpServers` in `.shepherd.yaml` start stdio servers at launch and merge
 their tools into the session (named `mcp_<server>_<tool>`):

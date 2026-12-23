@@ -260,6 +260,14 @@ present a plan before touching anything:
 4. **Job completion** (src/chat/jobs.ts) — `BackgroundJobRegistryOptions.onJobFinished` fires ONCE after the status transition, the `finishedAt` stamp, and pruning: natural completion (`"completed"` + exit code) and kill (`"killed"`, exitCode null) both converge in the single exit-watcher resolution (dispose's kills too). A throwing callback never skips pruning and never escapes the watcher.
 5. **Wiring — interactive chat only** (src/index.ts, src/chat/tui.tsx) — cmdChat builds the notifier from `config.notifications` (cwd + log) and forwards it through `ChatLaunchOptions.notify` to every session the TUI builds, fresh AND resumed alike; the registry's `onJobFinished` adapts the finished-job snapshot into the `job-complete` event. cmdChatPrint and the task runner never wire notify (absent by construction — the C4 precedent); no new TUI surface, no SessionEvent/persistence changes, no new tool schemas, plan-mode allowlist unchanged.
 
+**Custom slash commands (D1)** let users define `/name` prompt templates — markdown files under `.shepherd/commands/` (Shepherd workspace), `<cwd>/.claude/commands/` (Claude Code project), and `~/.claude/commands/` (Claude Code user) — discovered at chat launch, rendered with argument substitution, and sent as one user turn:
+
+1. **Three-source discovery** (src/chat/commands.ts) — `loadCustomCommands(cwd, homeDir)` scans ascending precedence: claude-user, claude-project, workspace (highest — a later source replaces an earlier one with the same sanitized name). Frontmatter parsing, the description fallback, and the name sanitizer ([a-z0-9-], 64-char cap) are shared with the skills system (exported from src/chat/skills.ts — one honest parser, no second dialect); `name` frontmatter overrides the filename stem; empty templates, unreadable entries, directories named like commands, and missing dirs are skipped without error. Output sorted by name.
+2. **Honest rendering** — `renderCustomCommand` substitutes `$ARGUMENTS` (the full trimmed args string) and `$1`–`$9` (nth whitespace-split token, empty when absent) in one pass (`.match()` for detection — `.test()` on a /g regex is stateful). A placeholder-free template with non-empty args gets the args appended under a `---` separator, so user input is never silently dropped; a placeholder-only template with no args renders empty and the dispatch reports that honestly without sending a turn (the C9 precedent).
+3. **Dispatch — commands before skills** (src/chat/tui.tsx) — the exported pure `resolveSlashInvocation(text, commands, skills)` carries the `/name args` regex (the same shape the inline skill dispatch used) and prefers a custom command over a same-name skill. Built-in TUI commands and MCP prompt commands dispatch ahead of it and are untouched; sanitized command names never contain underscores, so `/mcp_<server>_<prompt>` collisions are impossible by construction. The queued attachment snapshot is consumed exactly once per command/skill turn (C3); an empty render errors BEFORE the queue is consumed, so queued images survive to the next message.
+4. **Hints + Tab completion** — custom commands appear between built-ins and skills in both the slash-hint and completion passes (same 48-char truncation, 6-item cap, idle-only single-token `/` gates); `/help` gains one line documenting `/<command>` and its discovery directories.
+5. **Interactive-chat-only wiring** — launchChat loads commands once beside skills (real home, so `~/.claude/commands` is discovered in production) and passes them to ChatApp as an optional `customCommands` prop; cmdChatPrint, the task runner, and subagents never load commands (absent by construction — the C9/C11 precedent). No new config keys, no SessionEvent/persistence changes, no tool schemas — commands are user-facing templates; the agent never invokes them (no catalog, no use_command tool), and the plan-mode allowlist is unchanged.
+
 ## Decisions
 
 - **Block at the tool-policy seam, after hooks and before the permission gate** —
@@ -478,6 +486,25 @@ present a plan before touching anything:
   exit-watcher resolution after the status transition, the `finishedAt` stamp,
   and pruning: completed and killed converge, dispose's kills converge, and the
   callback can neither fire twice nor skip pruning.
+- **D1: commands over skills on collision** — a custom command and a skill
+  sharing a name: the command wins. Typing `/name` means the user's explicit
+  prompt template; the skill is the agent's workflow guide. `/skills` stays
+  skills-only.
+- **D1: never drop user input** — a placeholder-free template with args gets
+  the args appended under a separator rather than ignored; the only
+  silently-empty render (placeholder-only template, no args) is surfaced as an
+  honest error, never sent as an empty turn.
+- **D1: no shell from dispatch** — `!command` lines and `@file` references stay
+  literal template text. Claude Code command files with bash blocks do not
+  execute under Shepherd — the model sees the literal lines. No arbitrary shell
+  executes from TUI dispatch.
+- **D1: naive placeholder semantics** — `$1`–`$9` are whitespace-split tokens
+  and `$ARGUMENTS` is the raw trimmed string, replaced everywhere including
+  inside code fences — the same naive semantics Claude Code uses, pinned by
+  tests.
+- **D1: parser shared with skills** — frontmatter parsing, the description
+  fallback, and the name sanitizer are exported from skills.ts and reused by
+  the command loader: one honest parser, no second dialect to document.
 
 ## Risks
 
@@ -629,3 +656,21 @@ present a plan before touching anything:
 - **C11: JSON payload drift** — the hooks-shaped stdin contract is inform-only;
   user commands parse it at their own risk. Mitigated: the shape is documented
   in the README and pinned by tests.
+- **D1: command shadows skill silently** — `/deploy` dispatches the user's
+  template instead of the skill guide when both exist. Accepted: documented
+  precedence is the feature — the command is what the user typed; `/skills`
+  stays skills-only and hints list commands before skills.
+- **D1: built-in names shadow commands** — a command named `help` or `model`
+  never dispatches: built-in exact-match commands win first. Accepted:
+  deterministic limitation, documented.
+- **D1: `!`/`@` lines stay literal** — command templates containing bash blocks
+  or file references do not execute or expand under Shepherd. Accepted: no
+  arbitrary shell from dispatch; the model sees the literal text.
+- **D1: real ~/.claude/commands discovery in production** — launchChat passes
+  the real home, so the machine's Claude Code user commands become Shepherd
+  slash commands. Mitigated: tests pass isolated homeDir fixtures (fresh per
+  test), and discovery is skip-not-throw — a malformed file never breaks
+  launch.
+- **D1: large templates ride whole** — a command's full body rides with its
+  single user turn. Accepted: same as skills — the user writes the template
+  and chooses what goes in it.
