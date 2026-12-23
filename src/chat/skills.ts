@@ -55,9 +55,10 @@ export function sanitizeSkillName(raw: string): string {
 /**
  * Parse optional frontmatter: a leading `---` block of `key: value` lines.
  * Returns the stripped body and the parsed fields. Missing/malformed
- * frontmatter is not an error — the whole file is then the body.
+ * frontmatter is not an error — the whole file is then the body. Exported for
+ * the custom-commands loader (D1) — one honest parser, no second dialect.
  */
-function parseFrontmatter(raw: string): { fields: Record<string, string>; body: string } {
+export function parseFrontmatter(raw: string): { fields: Record<string, string>; body: string } {
   const lines = raw.split("\n");
   if (lines[0]?.trim() !== "---") return { fields: {}, body: raw };
   const fields: Record<string, string> = {};
@@ -87,8 +88,11 @@ function parseFrontmatter(raw: string): { fields: Record<string, string>; body: 
   return { fields, body: lines.slice(i).join("\n") };
 }
 
-/** Description fallback: frontmatter `description`, else first non-empty body line. */
-function descriptionOf(fields: Record<string, string>, content: string): string {
+/**
+ * Description fallback: frontmatter `description`, else first non-empty body
+ * line. Exported for the custom-commands loader (D1).
+ */
+export function descriptionOf(fields: Record<string, string>, content: string): string {
   return fields["description"] ?? content.split("\n").find((l) => l.trim() !== "")?.trim() ?? "";
 }
 

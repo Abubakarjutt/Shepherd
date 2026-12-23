@@ -59,6 +59,12 @@
  * log records capture/rewind markers, so a resumed session rehydrates the
  * checkpoints and can rewind again (rewinding is reversible).
  *
+ * D1 custom slash commands: markdown templates under .shepherd/commands/,
+ * <cwd>/.claude/commands/, and ~/.claude/commands/ become /name invocations —
+ * $ARGUMENTS/$1-$9 substitution, workspace > project > user precedence, a
+ * command shadows a same-name skill. Interactive-chat only; print mode and
+ * the task runner never load them.
+ *
  * The ChatSession is built BEFORE render by a factory the TUI can call again
  * for /resume; both the approval and event seams delegate into a mutable
  * bridge that ChatApp installs on mount and nulls on unmount. Before mount
@@ -79,6 +85,8 @@ import type { BackgroundJobRegistry } from "./jobs";
 import type { NotifyFn } from "./notify";
 import { loadSkills, buildSkillMessage } from "./skills";
 import type { Skill } from "./skills";
+import { loadCustomCommands, renderCustomCommand, resolveSlashInvocation } from "./commands";
+import type { CustomCommand } from "./commands";
 import type { TodoItem } from "./todo";
 import { loadMemory, rememberFact, memoryFilePath, MEMORY_MAX_CHARS } from "./memory";
 import { listSessions, loadSession } from "./persistence";
@@ -234,6 +242,7 @@ const HELP_TEXT =
   "  /mode <name>      set directly: default, edits, plan, or bypass\n" +
   "  /compact         preview a compaction summary, confirm to apply\n" +
   "  /<skill> [args]  invoke a skill with your request\n" +
+  "  /<command> [args] run a custom command template (.shepherd/commands/, .claude/commands/ — $ARGUMENTS/$1-$9 substitution)\n" +
   "  /mcp_<server>_<prompt> [key=value ...]  invoke an MCP server prompt — rendered into your message\n" +
   "  /clear           start a new conversation\n" +
   "  /exit            leave shepherd (also: ctrl+c)\n" +
@@ -505,6 +514,8 @@ export interface ChatAppProps {
   mcpNotes: string[];
   /** C9: MCP server prompts as /mcp_<server>_<prompt> slash commands (empty when none). */
   mcpPrompts: McpPromptCommand[];
+  /** D1: custom slash commands — /<name> prompt templates from the workspace and Claude Code command dirs (empty when none). */
+  customCommands?: CustomCommand[];
   /** Notifies the launcher when /model hot-swaps, so resumed sessions inherit the choice. */
   onProviderSwitch?: (entry: ProviderCatalogEntry) => void;
 }
@@ -521,6 +532,7 @@ export function ChatApp({
   skills,
   mcpNotes,
   mcpPrompts,
+  customCommands = [],
   onProviderSwitch,
 }: ChatAppProps) {
   const { exit } = useApp();
@@ -1184,16 +1196,30 @@ export function ChatApp({
     }
 
     if (text.startsWith("/")) {
-      // Skill invocation: /<name> [args]
-      const m = /^\/([a-z0-9-]+)(?:\s([\s\S]*))?$/.exec(text);
-      const skill = m !== null ? skills.find((s) => s.name === m[1]) : undefined;
-      if (m !== null && skill !== undefined) {
-        // C3: snapshot-consume the queue — the skill turn rides with the
-        // queued images exactly once; clearing before the async turn drops
-        // the indicator immediately and the auto-continue effect carries none.
+      // D1 + skills: /<name> args — resolveSlashInvocation prefers a custom
+      // command over a same-name skill. The command turn renders its template
+      // (an empty render is an honest error, nothing sent — the C9 precedent);
+      // both kinds snapshot-consume the attachment queue exactly once (C3).
+      const resolution = resolveSlashInvocation(text, customCommands, skills);
+      if (resolution !== null) {
+        if (resolution.kind === "command") {
+          const rendered = renderCustomCommand(resolution.command, resolution.args);
+          if (rendered === "") {
+            setItems((prev) => [...prev, nextItem("error", `command '/${resolution.command.name}' rendered no text — nothing sent`)]);
+            return;
+          }
+          // C3: snapshot-consume the queue — the command turn rides with the
+          // queued images exactly once; clearing before the async turn drops
+          // the indicator immediately and the auto-continue effect carries none.
+          const queued = attachments;
+          setAttachments([]);
+          void runTurn(text, rendered, true, queued);
+          return;
+        }
+        // Skill invocation (unchanged behavior): the skill message rides the turn.
         const queued = attachments;
         setAttachments([]);
-        void runTurn(text, buildSkillMessage(skill, m[2] ?? ""), true, queued);
+        void runTurn(text, buildSkillMessage(resolution.skill, resolution.args), true, queued);
         return;
       }
       setItems((prev) => [...prev, nextItem("system", `unknown command "${text}" — /help for commands`)]);
@@ -1204,15 +1230,20 @@ export function ChatApp({
     const queued = attachments;
     setAttachments([]);
     void runTurn(text, text, true, queued);
-  }, [value, busy, pending, session, currentKey, catalog, skills, cwd, permissions, makeSession, runTurn, exit, onProviderSwitch, attachments, mcpPrompts]);
+  }, [value, busy, pending, session, currentKey, catalog, skills, customCommands, cwd, permissions, makeSession, runTurn, exit, onProviderSwitch, attachments, mcpPrompts]);
 
-  // Slash hints while typing a single-token command: built-ins + skills, prefix-matched.
+  // Slash hints while typing a single-token command: built-ins + custom commands + skills, prefix-matched.
   // Never during a question — the input answers the question, not commands.
   // C1: never during a turn either — busy text is steering, not commands.
   const hints: Array<[string, string]> = [];
   if (!busy && pendingQuestion === null && value.startsWith("/") && !value.includes(" ") && value.length >= 2) {
     const word = value.toLowerCase();
     for (const [cmd, desc] of BUILTIN_HINTS) if (cmd.startsWith(word)) hints.push([cmd, desc]);
+    // D1: custom commands — listed before skills (the dispatch precedence).
+    for (const c of customCommands) {
+      const cmd = `/${c.name}`;
+      if (cmd.startsWith(word)) hints.push([cmd, truncate(c.description, 48)]);
+    }
     for (const s of skills) {
       const cmd = `/${s.name}`;
       if (cmd.startsWith(word)) hints.push([cmd, truncate(s.description, 48)]);
@@ -1248,6 +1279,11 @@ export function ChatApp({
     if (!text.startsWith("/") || text.includes(" ") || text.length < 2) return null;
     const word = text.toLowerCase();
     for (const [cmd] of BUILTIN_HINTS) if (cmd.startsWith(word)) return `${cmd} `;
+    // D1: custom commands complete before skills (the dispatch precedence).
+    for (const c of customCommands) {
+      const cmd = `/${c.name}`;
+      if (cmd.startsWith(word)) return `${cmd} `;
+    }
     for (const s of skills) {
       const cmd = `/${s.name}`;
       if (cmd.startsWith(word)) return `${cmd} `;
@@ -1707,6 +1743,10 @@ export function launchChat(options: ChatLaunchOptions): Instance {
   // Skills are discovered once at launch (builtin + workspace + Claude Code dirs)
   // and shared by the session (catalog + use_skill tool) and the /skills listing.
   const skills = loadSkills(options.cwd);
+  // D1: custom slash commands are discovered once at launch beside skills
+  // (workspace + Claude Code command dirs) — interactive-chat only; print
+  // mode and the task runner never load them.
+  const commands = loadCustomCommands(options.cwd);
   const makeSession = (
     resumeFrom?: {
       sessionId: string;
@@ -1759,6 +1799,7 @@ export function launchChat(options: ChatLaunchOptions): Instance {
       skills={skills}
       mcpNotes={options.mcpNotes ?? []}
       mcpPrompts={options.mcpPrompts ?? []}
+      customCommands={commands}
       onProviderSwitch={(entry) => {
         if (entry.provider !== undefined) currentProvider = entry.provider;
       }}
