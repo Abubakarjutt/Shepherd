@@ -16,6 +16,7 @@ import { join, resolve } from "node:path";
 import type Anthropic from "@anthropic-ai/sdk";
 import { appendOverride, findOverride, isValidSha, loadOverrides } from "./ci/overrides";
 import { loadSession } from "./chat/persistence";
+import type { CheckpointEntry } from "./chat/checkpoints";
 import { loadSkills } from "./chat/skills";
 import { countIssues, lintSkills } from "./chat/skillLint";
 import { BackgroundJobRegistry } from "./chat/jobs";
@@ -1257,7 +1258,10 @@ async function loadResume(
   opts: CliOptions,
   cwd: string,
   clients: McpServerClient[],
-): Promise<{ sessionId: string; messages: Anthropic.Beta.BetaMessageParam[] } | undefined> {
+): Promise<
+  | { sessionId: string; messages: Anthropic.Beta.BetaMessageParam[]; checkpoints: CheckpointEntry[] }
+  | undefined
+> {
   if (opts.resume === undefined) return undefined;
   const loaded = loadSession(cwd, opts.resume);
   if (loaded === null) {
@@ -1265,7 +1269,9 @@ async function loadResume(
     await stopMcpServers(clients);
     process.exit(EXIT_CONFIG_ERROR);
   }
-  return { sessionId: loaded.sessionId, messages: loaded.messages };
+  // C7 (R6): the log's reconstructed checkpoints ride along — the resumed
+  // chat rehydrates them, so /checkpoints and /rewind work after --resume.
+  return { sessionId: loaded.sessionId, messages: loaded.messages, checkpoints: loaded.checkpoints };
 }
 
 // ── Code index ───────────────────────────────────────────────────────────
@@ -1449,6 +1455,9 @@ async function cmdChat(opts: CliOptions): Promise<void> {
     ...(config.docs !== undefined ? { docs: config.docs } : {}),
     // Background jobs (C4): one registry per chat process.
     jobs,
+    // C7: interactive rewind checkpoints — only the chat TUI enables them
+    // (print mode and the task runner never capture, R8).
+    checkpoints: true,
   });
   await instance.waitUntilExit();
   // Kill any running background jobs BEFORE tearing down MCP servers (spec R4).

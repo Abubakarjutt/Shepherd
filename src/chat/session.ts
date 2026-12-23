@@ -57,6 +57,7 @@ import { createExitPlanModeTool, filterPlanModeTools } from "./planMode";
 import { loadProjectContext } from "../context/agents";
 import { appendSessionEvent, sessionsDir } from "./persistence";
 import { validateImageBlocks } from "./images";
+import { CheckpointStore, type CheckpointEntry } from "./checkpoints";
 import type { Skill } from "./skills";
 import { buildSkillCatalog, createUseSkillTool } from "./skills";
 import {
@@ -99,7 +100,19 @@ export interface ChatSessionOptions {
   /** M6: append-only JSONL session log under .shepherd/sessions/ (for /resume). */
   persist?: boolean;
   /** M6: resume a saved session's identity + history instead of starting fresh. */
-  resumeFrom?: { sessionId: string; messages: Anthropic.Beta.BetaMessageParam[] };
+  resumeFrom?: {
+    sessionId: string;
+    messages: Anthropic.Beta.BetaMessageParam[];
+    /** C7 (R6): reconstructed checkpoints from the session log — rehydrated into the store. */
+    checkpoints?: readonly CheckpointEntry[];
+  };
+  /**
+   * C7: interactive rewind checkpoints — only the interactive chat wires this
+   * (like the C4 jobs registry). When true, send() captures a pre-turn snapshot
+   * (best-effort, capped) and /rewind restores one. The headless print/task
+   * surfaces never enable it, so they never capture (R8).
+   */
+  checkpoints?: boolean;
   /** M6: context window in tokens for compaction (default 200_000). */
   contextWindow?: number;
   /**
@@ -189,6 +202,13 @@ export class ChatSession {
   private readonly tools: ToolExecutor[];
   private readonly cwd: string;
   private readonly persist: boolean;
+  /**
+   * C7: bounded rewind-checkpoint store — built only when the interactive chat
+   * enables it (options.checkpoints). send() captures the pre-turn state and
+   * rewindToCheckpoint() restores it; undefined otherwise (print/task-runner
+   * never capture).
+   */
+  private readonly checkpointStore: CheckpointStore | undefined;
   private readonly contextWindow: number;
   /** Full hook config (cwd + sandbox baked in) — governs session turns, subagent turns, and delegates. */
   private readonly toolHooks: ToolHookConfig | undefined;
@@ -325,6 +345,13 @@ export class ChatSession {
     // governed by the same docset rule. Undefined when docs enforcement is off.
     this.toolPolicy = createDocsGate(options.cwd, options.docs);
     this.messages.push(...(options.resumeFrom?.messages ?? []));
+
+    // C7 checkpoints: interactive-only enablement — when on, build the store
+    // and rehydrate the resumed session's reconstructed checkpoints (R6).
+    this.checkpointStore = options.checkpoints === true ? new CheckpointStore() : undefined;
+    if (this.checkpointStore !== undefined && options.resumeFrom?.checkpoints !== undefined) {
+      this.checkpointStore.rehydrate(options.resumeFrom.checkpoints);
+    }
 
     // AGENTS.md / CLAUDE.md discovery (M6): project context is injected under
     // the chat system prompt, root-first, capped. Promoted retro principles
@@ -514,8 +541,28 @@ export class ChatSession {
     this.planApprovalRequested = false;
     this.approvedPlan = null;
     // C3 fail-closed validation BEFORE any mutation: a malformed attachment
-    // throws AttachmentError here — history, guards, and compaction untouched.
+    // throws AttachmentError here — history, guards, and compaction untouched
+    // (and no checkpoint is captured for a send that never starts).
     if (attachments !== undefined) validateImageBlocks(attachments);
+    // C7 checkpoint: snapshot the exact pre-turn state before this send touches
+    // history. Best-effort — a failed capture logs loudly and the turn proceeds
+    // (the listing simply misses one entry); the log marker precedes the
+    // message events it guards, so replay reconstructs the same snapshot.
+    if (this.checkpointStore !== undefined) {
+      try {
+        const entry = this.checkpointStore.capture(this.messages);
+        if (this.persist) {
+          appendSessionEvent(this.cwd, this._sessionId, {
+            type: "session.checkpoint",
+            checkpointId: entry.checkpointId,
+            preview: entry.preview,
+            at: now(),
+          });
+        }
+      } catch (err) {
+        console.error(`chat: checkpoint capture failed (${err instanceof Error ? err.message : String(err)})`);
+      }
+    }
     const startIdx = this.messages.length;
     this.messages.push({
       role: "user",
@@ -640,11 +687,47 @@ export class ChatSession {
     this.measuredBase = null;
     this.persistFrom = 0;
     this.todoClear?.(); // the checklist belonged to the cleared conversation
+    // C7 (R7): the checkpoints belonged to the cleared conversation too.
+    this.checkpointStore?.clear();
     if (this.persist) {
       try {
         appendSessionEvent(this.cwd, this._sessionId, { type: "session.reset", at: now() });
       } catch (err) {
         console.error(`chat: failed to persist reset (${err instanceof Error ? err.message : String(err)})`);
+      }
+    }
+  }
+
+  /** C7: the session's checkpoints, newest-first — the `/checkpoints` listing. */
+  checkpoints(): CheckpointEntry[] {
+    return this.checkpointStore?.list() ?? [];
+  }
+
+  /**
+   * C7 (R4): restore a checkpoint in place — the conversation returns to the
+   * captured pre-turn state. Fail-closed on an unknown id (throws; the caller
+   * surfaces it). Best-effort on the log marker: a failed append logs loudly
+   * and the rewind still applies in memory. The checkpoint stays in the store,
+   * so rewinding twice to the same id is reversible. The measured-usage baseline
+   * is dropped (the history contents changed) and persistence restarts from the
+   * restored length. Steering is NOT cleared — C1's typed intent is never
+   * silently discarded; leftover steering joins the next turn as usual.
+   */
+  rewindToCheckpoint(checkpointId: string): void {
+    const store = this.checkpointStore;
+    if (store === undefined) throw new Error("checkpoints are not enabled for this session");
+    const entry = store.get(checkpointId);
+    if (entry === undefined) throw new Error(`unknown checkpoint '${checkpointId}'`);
+    this.messages.length = 0;
+    this.messages.push(...structuredClone(entry.messages));
+    this.measuredBase = null;
+    this.persistFrom = this.messages.length;
+    this.todoClear?.(); // the checklist belonged to the rewound-away turns
+    if (this.persist) {
+      try {
+        appendSessionEvent(this.cwd, this._sessionId, { type: "session.rewind", checkpointId, at: now() });
+      } catch (err) {
+        console.error(`chat: failed to persist rewind (${err instanceof Error ? err.message : String(err)})`);
       }
     }
   }

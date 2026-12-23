@@ -104,6 +104,13 @@ shepherd gate                   # runs the gates, prints the verdict
   to have it revise; there is no "always allow" — seeing plans is the point.
   Ask rules stay asks in plan mode: the mode restricts capability, never
   relaxes approval.
+- **Checkpoints & rewind:** a checkpoint of the conversation is captured before every
+  turn (the newest 20 are kept). `/checkpoints` lists them with a preview of the
+  state; `/rewind <n>` restores one — history returns to that point, todo checklist
+  and usage baseline reset, and rewinding is reversible (the checkpoint stays in the
+  list). Captures and rewinds are recorded in the saved transcript
+  (`session.checkpoint` / `session.rewind` markers), so resumed sessions rewind too.
+  Headless runs (`--print`, the task runner) never capture.
 - **Permissions:** safe commands (`ls`, `cat`, `grep`, `git status`, `bun test`, …) run
   without asking. Anything else a config rule marks `ask` — or any command not in the safe
   list — prompts you with three options: `1`/`y` allow once, `2`/`a` always allow (the rule
@@ -134,7 +141,8 @@ shepherd gate                   # runs the gates, prints the verdict
 
 Slash commands: `/help`, `/model` (list configured providers, `(current)` marked;
 `/model <name>` hot-swaps mid-session), `/resume` (list saved sessions; `/resume <n|id>`
-continues one), `/skills`, `/remember` (show or append dated workspace facts to
+continues one), `/checkpoints` (list rewind checkpoints), `/rewind <n>` (restore
+checkpoint n), `/skills`, `/remember` (show or append dated workspace facts to
 `.shepherd/memory.md` — injected into every session), `/<skill> [args]`,
 `/permissions` (current mode + the effective rules, tagged `[config]` or `[local]`),
 `/clear` (reset the conversation), `/exit`. Ctrl+C quits.
@@ -142,6 +150,8 @@ continues one), `/skills`, `/remember` (show or append dated workspace facts to
 **Sessions are saved** to `.shepherd/sessions/<id>.jsonl` (gitignored — machine-local
 conversation state) and can be continued: `shepherd chat --resume <id>` from the CLI, or
 `/resume` inside the TUI. A print run logs its session id so you can resume it later.
+Checkpoint captures and rewinds ride along as log markers, so a resumed session keeps
+its checkpoint list and `/rewind` works after `--resume`.
 
 **Context compaction:** past 85% of the provider's context window (default 200k tokens;
 override per provider with `contextWindow`), the history is summarized in place by the model
