@@ -65,6 +65,12 @@
  * command shadows a same-name skill. Interactive-chat only; print mode and
  * the task runner never load them.
  *
+ * D5 session fork: /fork branches the live conversation into a new independent
+ * session — the history is deep-copied under a fresh id with its own
+ * self-contained log (the session.fork marker), so both branches diverge
+ * independently and the parent stays untouched. The fork's checkpoint store
+ * starts at the fork point (the parent's rewind points stay with the parent).
+ *
  * The ChatSession is built BEFORE render by a factory the TUI can call again
  * for /resume; both the approval and event seams delegate into a mutable
  * bridge that ChatApp installs on mount and nulls on unmount. Before mount
@@ -89,7 +95,7 @@ import { loadCustomCommands, renderCustomCommand, resolveSlashInvocation } from 
 import type { CustomCommand } from "./commands";
 import type { TodoItem } from "./todo";
 import { loadMemory, rememberFact, memoryFilePath, MEMORY_MAX_CHARS } from "./memory";
-import { listSessions, loadSession } from "./persistence";
+import { appendSessionEvent, listSessions, loadSession } from "./persistence";
 import type { SessionSummary } from "./persistence";
 import type { CheckpointEntry } from "./checkpoints";
 import { costReportLines } from "./cost";
@@ -211,6 +217,7 @@ const BUILTIN_HINTS: ReadonlyArray<[string, string]> = [
   ["/attach", "queue an image for the next message"],
   ["/model", "list or switch providers"],
   ["/resume", "list saved sessions"],
+  ["/fork", "branch this conversation"],
   ["/checkpoints", "list rewind checkpoints"],
   ["/rewind", "restore an earlier state"],
   ["/cost", "token usage + cost estimate"],
@@ -231,6 +238,7 @@ const HELP_TEXT =
   "  /model <name>    switch provider mid-conversation\n" +
   "  /resume          list saved sessions\n" +
   "  /resume <n|id>   resume a saved session (number from /resume, or session id)\n" +
+  "  /fork            branch the conversation into a new session (history copied; the parent stays untouched)\n" +
   "  /checkpoints     list rewind checkpoints (captured before every turn)\n" +
   "  /rewind <n>      restore checkpoint n — history returns to that point\n" +
   "  /cost            token usage per model + dollar estimate (from the pricing: config — no built-in price table)\n" +
@@ -920,6 +928,55 @@ export function ChatApp({
       return;
     }
 
+    // /fork — D5: branch the live conversation into a new independent session.
+    // Idle-gated like /resume (submit() is busy/pending-gated) — a fork
+    // mid-turn is not allowed; the conversation must be at rest to branch
+    // cleanly. The history is deep-copied under a fresh id so both branches
+    // diverge independently, and the parent session + its log stay untouched.
+    // The fork rides the existing resumeFrom + makeSession seams; when saving
+    // is on, the session.fork marker makes the fork's log self-contained
+    // (resumable standalone). Composition: /resume <id> then /fork branches a
+    // saved conversation.
+    if (text === "/fork" || text.startsWith("/fork ")) {
+      const arg = text.slice("/fork".length).trim();
+      if (arg !== "") {
+        setItems((prev) => [
+          ...prev,
+          nextItem("system", "/fork takes no arguments — it branches the current conversation into a new session"),
+        ]);
+        return;
+      }
+      if (session.messages.length === 0) {
+        setItems((prev) => [...prev, nextItem("system", "nothing to fork yet — the conversation has no messages")]);
+        return;
+      }
+      const forkId = crypto.randomUUID();
+      const messages = structuredClone(session.messages);
+      const next = makeSession({ sessionId: forkId, messages });
+      if (persisted) {
+        try {
+          appendSessionEvent(cwd, forkId, {
+            type: "session.fork",
+            parentId: session.sessionId,
+            messages,
+            at: new Date().toISOString(),
+          });
+        } catch (err) {
+          setItems((prev) => [
+            ...prev,
+            nextItem("system", `fork log write failed (${err instanceof Error ? err.message : String(err)}) — the fork is in memory only`),
+          ]);
+        }
+      }
+      setSession(next);
+      setAttachments([]); // C3: the forked history decides — the pending queue drops
+      setItems((prev) => [
+        ...prev,
+        nextItem("system", `forked session ${forkId} from ${session.sessionId} (${messages.length} messages)`),
+      ]);
+      return;
+    }
+
     // /checkpoints + /rewind — C7: list the session's rewind checkpoints or
     // restore one by listing number. The listing is read FRESH at selection
     // time (no stale ref — captures only append, so numbering is stable);
@@ -1230,7 +1287,7 @@ export function ChatApp({
     const queued = attachments;
     setAttachments([]);
     void runTurn(text, text, true, queued);
-  }, [value, busy, pending, session, currentKey, catalog, skills, customCommands, cwd, permissions, makeSession, runTurn, exit, onProviderSwitch, attachments, mcpPrompts]);
+  }, [value, busy, pending, session, currentKey, catalog, skills, customCommands, cwd, permissions, makeSession, runTurn, exit, onProviderSwitch, attachments, mcpPrompts, persisted]);
 
   // Slash hints while typing a single-token command: built-ins + custom commands + skills, prefix-matched.
   // Never during a question — the input answers the question, not commands.

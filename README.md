@@ -165,7 +165,8 @@ shepherd gate                   # runs the gates, prints the verdict
 
 Slash commands: `/help`, `/model` (list configured providers, `(current)` marked;
 `/model <name>` hot-swaps mid-session), `/resume` (list saved sessions; `/resume <n|id>`
-continues one), `/checkpoints` (list rewind checkpoints), `/rewind <n>` (restore
+continues one), `/fork` (branch the conversation into a new session — history copied,
+parent untouched), `/checkpoints` (list rewind checkpoints), `/rewind <n>` (restore
 checkpoint n), `/cost` (this session's token usage + estimate), `/skills`,
 `/remember` (show or append dated workspace facts to
 `.shepherd/memory.md` — injected into every session), `/<skill> [args]`,
@@ -181,6 +182,13 @@ conversation state) and can be continued: `shepherd chat --resume <id>` from the
 `/resume` inside the TUI. A print run logs its session id so you can resume it later.
 Checkpoint captures and rewinds ride along as log markers, so a resumed session keeps
 its checkpoint list and `/rewind` works after `--resume`.
+
+**Forking:** `/fork` branches the live conversation into a new independent session — the
+history at fork time is deep-copied under a fresh session id with its own self-contained
+log (resumable standalone, like any session), and the parent stays untouched; both
+branches then diverge independently. The fork's checkpoint store starts at the fork point
+(the parent's rewind points stay with the parent); with saving off, the fork is in memory
+only. Branching a saved conversation: `/resume <id>` then `/fork`.
 
 **Context compaction:** past 85% of the provider's context window (default 200k tokens;
 override per provider with `contextWindow`), the history is summarized in place by the model

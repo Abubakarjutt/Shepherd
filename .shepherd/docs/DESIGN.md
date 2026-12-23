@@ -290,6 +290,13 @@ present a plan before touching anything:
 3. **Tool wrapping — PluginTool → ToolExecutor** (src/plugins/index.ts) — `definition.input_schema = inputSchema ?? { type: "object" }` (the `strict` flag omitted — the plugin's own schema governs). The wrapped execute: eager `validateToolInput(schema, input)` — a non-null result returns the validation error as `is_error` WITHOUT calling the plugin's execute (the client-owns-validation precedent); else `await tool.execute(input)` in try/catch — a throw returns an attributed `is_error` (`plugin tool "<name>" (plugin "<pluginName>") failed: <message>`), never crashing the loop. Sync and async execute are both supported (the wrapper awaits either).
 4. **Wiring — three surfaces, precedence by order** (src/index.ts) — cmdChat, cmdChatPrint, and cmdTask each call `loadPlugins(config, cwd)` beside `startLspRegistry`; plugin tools append AFTER MCP and LSP in extraTools, so the existing first-wins dedup in src/chat/session.ts gives workspace > MCP > LSP > plugins with NO new collision code. Chat passes the plugin notes into the startup-notes channel (`mcpNotes: [...mcp.notes, ...plugins.notes]`); print mode and the task runner load plugins but never display notes (the MCP precedent). session.ts, planMode.ts, fixLoop.ts, taskRunner.ts, and tui.tsx are UNCHANGED — plugins ride extraTools and inherit workspace-wins collision handling, plan-mode exclusion by absence, and fix-loop/eval/internal-task-tool absence by construction (the D2 precedent).
 
+**Session fork (D5)** adds conversation branching — `/fork` deep-copies the live history into a new independent session under a fresh id, with its own self-contained JSONL log; the parent session and its log stay untouched and both branches diverge independently (later turns on either side never touch the other's history). The fork rides the existing `resumeFrom` + `makeSession` seams — src/chat/session.ts, src/index.ts, and src/config/index.ts are UNCHANGED:
+
+1. **Persistence — session.fork marker + strict replay** (src/chat/persistence.ts) — `SessionLogEvent` gains `{ type: "session.fork"; parentId: string; messages: BetaMessageParam[]; at }`: replay REPLACES the history with the carried messages (the `session.compact` mechanism), so the fork's log is self-contained and resumes standalone (`--resume <forkId>` or `/resume <forkId>` reconstructs the full conversation at fork time). Replay is fail-closed (the checkpoint/rewind-marker precedent): `parentId` a non-empty string, `messages` an array — a corrupt marker fails loudly with a line-numbered error. Checkpoints are NOT carried: the fork's checkpoint store starts empty and the first post-fork capture IS the fork point (the checkpoints.ts "no verbatim message dumps" philosophy — the marker carries history once, never checkpoint snapshots). `LoadedSession` is unchanged — `parentId` stays provenance in the log; lineage surfacing is out of scope.
+2. **/fork command** (src/chat/tui.tsx) — idle-gated beside `/resume` (the same gating `/resume`, `/checkpoints`, `/rewind` use — a fork mid-turn is not allowed). With an argument → an honest note (`/fork takes no arguments`); empty history → `nothing to fork yet` and NO session is built. Otherwise `crypto.randomUUID()` + `structuredClone(session.messages)` + `makeSession({ sessionId: forkId, messages })` — the fork takes the fresh id and copied history through the EXISTING `resumeFrom` mechanism, inheriting every seam (shared permissions array, bridge approval/event seams, persist flag, checkpoints enablement, pricing, notify, jobs, skills). When `persisted` → `appendSessionEvent(cwd, forkId, { type: "session.fork", parentId, messages, at })` in try/catch — a log-write failure appends an honest note (`fork log write failed (<err>) — the fork is in memory only`) and the switch still proceeds. `setSession(next)` + `setAttachments([])` (the `/resume` precedent); note `forked session <forkId> from <parentId> (N messages)`. The parent session and its log stay untouched.
+3. **Hints, help, completion** (src/chat/tui.tsx) — `BUILTIN_HINTS` + `HELP_TEXT` gain `/fork` beside `/resume`; Tab completion derives from `BUILTIN_HINTS` automatically (no new completion code).
+4. **Composition + scope** — `/resume <id>` makes a saved session live, then `/fork` branches it (the natural two-step path). Interactive-chat only: print mode, the task runner, and subagents never fork (absent by construction, the C4/C7 precedent); no config keys — `/fork` is a command, not configuration.
+
 ## Decisions
 
 - **Block at the tool-policy seam, after hooks and before the permission gate** —
@@ -770,3 +777,30 @@ present a plan before touching anything:
   `[a-zA-Z0-9_-]{1,64}` and is validated at load (rejected with an honest
   note, never truncated — truncation could create silent collisions);
   over-length or invalid names fail the whole plugin (strict, fail-closed).
+- **D5: history duplication per fork** — every `/fork` deep-copies the full
+  conversation (`structuredClone`); repeatedly forking a long conversation
+  multiplies memory. Accepted: compaction bounds the history size, so the
+  duplication stays proportional to the working context. Documented.
+- **D5: self-contained-log weight** — the fork marker carries the full
+  fork-time history in ONE JSONL line (the `session.compact` precedent — a
+  marker carrying replacement history). The fork's log is independent of the
+  parent's: corrupting or deleting one never affects the other.
+- **D5: checkpoint gap at the fork point** — the fork's checkpoint store
+  starts empty; the parent's rewind points stay with the parent session. The
+  fork's first capture IS the fork point, so behavior is consistent in-run AND
+  across restarts (no hidden gap — the marker carries no checkpoint snapshots,
+  per the checkpoints.ts philosophy). Documented limitation.
+- **D5: lineage not surfaced** — `parentId` stays provenance inside the fork's
+  log; `/resume` listings and LoadedSession do not show "fork of X" in v1
+  (surfacing is future work), and the parent's log does not record the fork.
+- **D5: in-memory-only fork** — with saving off (`persist=false`), `/fork`
+  branches memory only — the fork cannot be resumed later; the startup banner
+  communicates the saving state, and the marker-write-failure note says the
+  same when a disk error hits.
+- **D5: `resumeFrom` mechanism reuse** — the fork takes a FRESH id through
+  `ChatSessionOptions.resumeFrom` (the constructor's documented purpose is
+  "resume a saved session's identity + history"); using it for a fresh identity
+  is deliberate — the semantics are identical (id + history + optional
+  checkpoints), so zero new session.ts code. `makeSession` inherits every seam
+  identically (permissions, approval, events, persist, checkpoints, pricing,
+  notify, jobs, skills).
