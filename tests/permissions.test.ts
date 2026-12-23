@@ -133,23 +133,37 @@ test("isBannedCommand / isBannedRuleResource units", () => {
   expect(isBannedRuleResource("node script.js")).toBe(false);
 });
 
-// ── auto modes (Claude Code parity: edits / bypass) ─────────────────────
+// ── auto modes (Claude Code parity: edits / plan / bypass) ──────────────
 
-test("modeAutoApproves: edits covers file-edit tools only; bypass covers everything", () => {
+test("modeAutoApproves: edits covers file-edit tools only; plan auto-approves nothing; bypass covers everything", () => {
   expect(modeAutoApproves(undefined, "write_file")).toBe(false);
   expect(modeAutoApproves("default", "write_file")).toBe(false);
   expect(modeAutoApproves("edits", "write_file")).toBe(true);
   expect(modeAutoApproves("edits", "edit_file")).toBe(true);
   expect(modeAutoApproves("edits", "run_command")).toBe(false);
   expect(modeAutoApproves("edits", "read_file")).toBe(false);
+  // C6: plan restricts capability, it never relaxes approval.
+  expect(modeAutoApproves("plan", "write_file")).toBe(false);
+  expect(modeAutoApproves("plan", "edit_file")).toBe(false);
+  expect(modeAutoApproves("plan", "run_command")).toBe(false);
+  expect(modeAutoApproves("plan", "exit_plan_mode")).toBe(false);
   expect(modeAutoApproves("bypass", "run_command")).toBe(true);
   expect(modeAutoApproves("bypass", "mcp_anything")).toBe(true);
 });
 
-test("cyclePermissionMode cycles default → edits → bypass → default", () => {
+test("cyclePermissionMode cycles default → edits → plan → bypass → default", () => {
   expect(cyclePermissionMode("default")).toBe("edits");
-  expect(cyclePermissionMode("edits")).toBe("bypass");
+  expect(cyclePermissionMode("edits")).toBe("plan");
+  expect(cyclePermissionMode("plan")).toBe("bypass");
   expect(cyclePermissionMode("bypass")).toBe("default");
+});
+
+test("plan mode never downgrades asks — interactive asks stay asks in plan mode", () => {
+  const rules: PermissionRule[] = [{ action: "run_command", resource: "git commit", effect: "ask" }];
+  const commit = evaluatePermission(rules, "run_command", "git commit -m x", { interactive: true, mode: "plan" });
+  expect(commit).toEqual({ effect: "ask", rule: rules[0] });
+  const unknown = evaluatePermission([], "run_command", "curl evil.com", { interactive: true, mode: "plan" });
+  expect(unknown.effect).toBe("ask");
 });
 
 test("edits auto mode: file-edit asks auto-approve interactively; command asks still ask", () => {
@@ -181,7 +195,7 @@ test("bypass auto mode: rule-derived asks and the unknown-command fallback both 
 });
 
 test("auto modes never bend hard rails: deny rules and banned wrappers stay denied", () => {
-  for (const mode of ["edits", "bypass"] as const) {
+  for (const mode of ["edits", "plan", "bypass"] as const) {
     const ctx = { interactive: true, mode };
     const denied = evaluatePermission(
       [{ action: "run_command", resource: "rm", effect: "deny" }],

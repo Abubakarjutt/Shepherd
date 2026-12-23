@@ -28,6 +28,15 @@ Working rules:
 - Be direct and concise. When you change code, say what changed and where (file paths); when you answer a question, cite what you read.`;
 
 /**
+ * Plan-mode note (C6): appended to the chat system prompt while the session is
+ * in "plan" permission mode — tells the model the turn is read-only, write
+ * tools are unavailable until the user approves a plan, and how to present one.
+ */
+export const PLAN_MODE_NOTE = `# Plan mode (read-only exploration)
+You are in plan mode: you may only use read-only tools (read_file, glob, grep, find_code, file_api, trace_calls, repo_map, web_fetch, question, todo, use_skill). Write and execution tools (write_file, edit_file, run_command, jobs, task) are unavailable until the user approves your plan — calls to them fail.
+Explore the codebase, then call exit_plan_mode with a complete, specific plan: exactly which files you will create or change, what the changes do, and how you will verify them (the commands or checks that prove done). The user approves or rejects the plan through an approval prompt. If they reject it, revise the plan per their feedback and call exit_plan_mode again — you remain read-only until approval.`;
+
+/**
  * Docs-driven mandate (R7): appended to the chat system prompt and the
  * task-runner goal prompt whenever docs enforcement is enabled; null when it
  * is not — the mandate drops entirely, so a docs-off workspace keeps the plain

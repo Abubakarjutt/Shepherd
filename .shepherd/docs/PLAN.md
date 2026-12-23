@@ -58,6 +58,27 @@
     continuation, generalized `emitHookEvents`) → session/tui/taskRunner/index
     wiring (`stopHooks` option plumbed to every chat-built session; subagents,
     fix loop, and the task tool do not forward it).
+11. **C6 plan mode** — src/permissions/policy.ts + src/types.ts (`PermissionMode`
+    four states; cycle default → edits → plan → bypass; `modeAutoApproves`
+    returns false for plan — capability restriction, not approval relaxation) →
+    src/chat/planMode.ts (`PLAN_MODE_READ_ONLY_TOOLS` allowlist,
+    `filterPlanModeTools` order-preserving filter, `createExitPlanModeTool` —
+    strict `{plan: string}` schema, empty plan is_error, approval seam
+    ApprovalRequest `{tool: "exit_plan_mode", resource: plan}`, reject →
+    revise-and-retry is_error, approve → onApproved + "Plan approved") →
+    src/chat/prompt.ts (`PLAN_MODE_NOTE`) → src/loop/step.ts (`plan-approved`
+    TurnStatus + `planApproved` seam, checked after interrupt and before the
+    steering drain) → src/chat/session.ts (constructor-body `exitPlanTool`
+    wiring — only when the approval seam exists and no custom tool already
+    takes the name; `onPlanApproved` flips currentMode to default; send()
+    samples plan mode per send — restricted toolset + note system +
+    planApproved seam — consumes the `plan-approved` settle, appends framed
+    plan feedback, and re-issues ONE full-toolset turn with the same guards) →
+    src/chat/tui.tsx (four-mode cycle, `/mode plan`, magenta rail badge,
+    plan-approval prompt with approve/reject-only keys — no "always" — 2000-char
+    plan render, mode-exit + system item on approval) → src/chat/taskRunner.ts
+    (`TaskStatus` += `plan-approved` — unreachable-at-runtime passthrough,
+    fail-closed needs-human mapping).
 
 ## Test Plan
 
@@ -150,6 +171,20 @@
   truncation statuses except the text-only truncation), and the wiring seams
   (ChatSession fires, empty array unset, task runner forwards, subagent
   delegates never fire).
+- tests/plan-mode.test.ts — filterPlanModeTools keeps the allowlist and drops
+  write/execution tools (fail-closed by absence), the approve flow (plan-mode
+  phase 1 toolset has exit_plan_mode + read tools but not write_file/
+  run_command/task, phase 2 has the full toolset without exit_plan_mode, the
+  PLAN_MODE_NOTE rides only the plan-mode system prompt, the approval request
+  shape, the framed plan feedback into history, and the execution turn's
+  results), the reject flow (mode stays plan, is_error revise message),
+  empty-plan fail-closed (seam never called), no-seam fail-closed (both
+  exit_plan_mode and write_file unknown-tool is_error), per-send sampling
+  (mode change between sends restores the full toolset), and the loop seam
+  ordering (interrupt beats plan-approved; planApproved settles before any
+  provider step). tests/permissions.test.ts additions — plan auto-approves
+  nothing, the four-state cycle, plan never downgrades ask rules, hard rails
+  include plan.
 
 ## Completion Criteria
 
@@ -171,3 +206,6 @@
   hooks-matcher-stop loaded from the base ref (acceptance checks A1–A6: full
   `bun run test` + typecheck green, mock providers only, zero live API calls,
   existing hook suites unchanged).
+- The C6 PR passes the shepherd-gate check with verdict pass against spec
+  plan-mode loaded from the base ref (acceptance checks A1–A8: full
+  `bun run test` + typecheck green, mock providers only, zero live API calls).
