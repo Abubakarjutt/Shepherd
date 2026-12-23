@@ -10,9 +10,17 @@
  *   killed (SIGTERM, then SIGKILL after a grace beat) and the await is
  *   force-resolved, so a hanging command can never stall the gate by holding
  *   pipes open through an orphaned descendant.
+ * seatbelt mode: `sandbox-exec` (macOS only) with a generated profile —
+ *   full network cut when network=none, writes confined to the realpath'd
+ *   workspace + temp dirs + /dev/null//dev/tty. Spawned detached exactly
+ *   like local mode, so timeout kills the whole tree through sandbox-exec.
+ *   Non-macOS runners get an honest `{ ok: false, error }` (docker-missing
+ *   precedent) — never a fabricated run.
  */
 
+import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
+import { seatbeltArgv, seatbeltAvailable, seatbeltProfile } from "./seatbelt";
 import type { SandboxConfig } from "../types";
 
 /** Output excerpt cap — verdicts stay machine-readable, logs stay bounded. */
@@ -249,6 +257,42 @@ export async function runCommand(command: string, opts: RunOptions): Promise<Run
   if (sandbox.mode === "local") {
     // detached → own process group → timeout kills the whole tree, not just sh.
     return spawnTracked(["sh", "-c", command], cwd, timeoutMs, opts.stdinData, true);
+  }
+
+  // seatbelt mode — macOS sandbox-exec with a generated profile.
+  if (sandbox.mode === "seatbelt") {
+    if (!seatbeltAvailable()) {
+      return {
+        ok: false,
+        exitCode: null,
+        timedOut: false,
+        durationMs: 0,
+        output: "",
+        stdout: "",
+        stderr: "",
+        error:
+          'sandbox.mode is "seatbelt" but this runner is not macOS — ' +
+          "sandbox-exec is unavailable (use --sandbox local or docker)",
+      };
+    }
+    // Seatbelt resolves symlinks before path matching (verified): the profile
+    // carries the realpath'd root so it matches either access form. A truly
+    // unusable cwd surfaces honestly through spawnTracked's spawn error —
+    // runCommand never throws.
+    let root = cwd;
+    try {
+      root = realpathSync(cwd);
+    } catch {
+      /* keep the resolved form */
+    }
+    // detached like local mode → timeout kills the whole tree through sandbox-exec.
+    return spawnTracked(
+      seatbeltArgv(seatbeltProfile(root, sandbox.network ?? "none"), command),
+      cwd,
+      timeoutMs,
+      opts.stdinData,
+      true,
+    );
   }
 
   // docker mode

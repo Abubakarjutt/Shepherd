@@ -173,7 +173,7 @@ export async function runtimeStage(opts: RuntimeStageOptions): Promise<Evidence>
   // 1. v1 guard — fail-closed, never silently skip.
   if (sandbox.mode !== "local") {
     return errorEvidence(
-      `runtime gate requires sandbox.mode "local" (got "${sandbox.mode}") — launching and probing the app on the runner; the docker throwaway container cannot reach a launched app`,
+      `runtime gate requires sandbox.mode "local" (got "${sandbox.mode}") — launching and probing the app on the runner; docker and seatbelt cannot serve the loopback probe`,
     );
   }
 
