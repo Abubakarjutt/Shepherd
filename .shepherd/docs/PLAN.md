@@ -114,6 +114,25 @@
     src/chat/tui.tsx (`/cost` system item, hint + help entries) → src/index.ts
     (cmdChat → launchChat wires `pricing` — print mode and the task runner
     never wire it, so their sessions report tokens only).
+14. **C9 MCP resources + prompts** — src/mcp/client.ts (capability-gated
+    discovery: `advertisedCapabilities` reads the initialize capabilities and
+    probes resources/list + prompts/list ONLY when advertised, any failure
+    degrades to an empty list, invalid entries skipped, defensive-copy
+    accessors; `readResource`/`getPrompt` never throw — text joins, blob
+    placeholders from decoded byte counts, `{ok:false}` on malformed/dead
+    servers; exported `sanitizeMcpName` + `joinContentBlocks` shared across
+    both surfaces) → src/mcp/resourceTool.ts (`mcp_resource` — fail-closed by
+    absence, strict {action, server, uri} schema, list rows, unique/
+    ambiguous-refuse/not-found reads, execute never throws) →
+    src/mcp/prompts.ts (`buildPromptCommands` — `/mcp_<server>_<prompt>`
+    naming with collision suffixes + bound invoke; pure `parsePromptArgs` /
+    `renderPromptText`) → src/chat/tui.tsx (`mcpPrompts` launch option,
+    dispatch between /attach and the generic slash fallback, hints + Tab
+    completion, help line) → src/index.ts (startMcpServers returns
+    promptCommands and pushes the resource tool into extraTools for all three
+    surfaces, connected note reports the counts, cmdChat wires `mcpPrompts` —
+    print/task never do). No new config keys, no SessionEvent/persistence
+    changes.
 
 ## Test Plan
 
@@ -251,6 +270,24 @@
   ledger, pricing option reaches the session, tokens-only shape when pricing
   is unset). MockProvider only; zero live API calls; no loadSkills surface,
   so no isolated homeDir needed.
+- tests/mcp-resources-prompts.test.ts — three deterministic fixture MCP
+  servers (bun child processes, NDJSON over stdio — zero live API calls):
+  discovery parsing on the full fixture (invalid entries skipped, defensive
+  copies), an advertised-but-degraded fixture (resources/list JSON-RPC error +
+  prompts/list malformed → empty lists, tools intact, resource tool absent), a
+  tools-only fixture (capability gating — unadvertised surfaces never probed,
+  so the server's silence on optional calls cannot wedge start()), readResource
+  (text join, blob placeholder with the decoded byte count, unknown/malformed →
+  ok:false), getPrompt (argument echo, role defaults, mixed-block rendering,
+  unknown prompt), dead-server ok:false on both methods, the mcp_resource tool
+  (undefined without resources, strict schema shape, exact list rows,
+  unique/blob/missing-uri/not-found/bad-action reads, ambiguous uri across two
+  clients + server routing + wrong-server refusal), buildPromptCommands
+  (naming/sanitization, collision suffixes, uniqueness, bound invoke, dead
+  server, cross-server collisions), pure parsePromptArgs cases (valid, value
+  containing `=`, missing required, unknown name, no-equals, empty name,
+  no-argument prompt, optional omission), renderPromptText joins. Fixture
+  clients stopped in finally; isolated tmpdir removed in afterAll.
 
 ## Completion Criteria
 
@@ -282,3 +319,7 @@
   cost-tracking loaded from the base ref (acceptance checks A1–A6: full
   `bun run test` + typecheck green, mock providers only, zero live API calls,
   docs carry the C8 blocks).
+- The C9 PR passes the shepherd-gate check with verdict pass against spec
+  mcp-resources-prompts loaded from the base ref (acceptance checks A1–A6:
+  full `bun run test` + typecheck green, fixture servers only — zero live API
+  calls, docs carry the C9 blocks).

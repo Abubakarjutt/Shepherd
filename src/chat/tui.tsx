@@ -88,6 +88,8 @@ import { appendPermissionRule, loadPermissionRules, permissionsFilePath, ruleFor
 import { cyclePermissionMode } from "../permissions/policy";
 import { CLEAR_START_FRACTION, SUMMARIZE_THRESHOLD_FRACTION } from "./compaction";
 import { loadImageAttachment, formatBytes } from "./images";
+import { parsePromptArgs, renderPromptText } from "../mcp/prompts";
+import type { McpPromptCommand } from "../mcp/prompts";
 
 /** Mutable bridge: the TUI installs approval/event/question handlers on mount; ChatSession delegates to them. */
 export interface ChatBridge {
@@ -163,6 +165,13 @@ export interface ChatLaunchOptions {
    * runner pass none — their sessions report tokens only ("not priced").
    */
   pricing?: Record<string, ModelPricing>;
+  /**
+   * C9: MCP server prompts as `/mcp_<server>_<prompt>` slash commands — each
+   * carries a client-bound invoke closure, so the TUI never holds MCP clients
+   * itself. cmdChat only: print mode and the task runner pass none
+   * (interactive-only by absence).
+   */
+  mcpPrompts?: McpPromptCommand[];
 }
 
 type ViewItem = {
@@ -216,6 +225,7 @@ const HELP_TEXT =
   "  /mode <name>      set directly: default, edits, plan, or bypass\n" +
   "  /compact         preview a compaction summary, confirm to apply\n" +
   "  /<skill> [args]  invoke a skill with your request\n" +
+  "  /mcp_<server>_<prompt> [key=value ...]  invoke an MCP server prompt — rendered into your message\n" +
   "  /clear           start a new conversation\n" +
   "  /exit            leave shepherd (also: ctrl+c)\n" +
   "\n" +
@@ -483,6 +493,8 @@ export interface ChatAppProps {
   catalog: ProviderCatalogEntry[];
   skills: Skill[];
   mcpNotes: string[];
+  /** C9: MCP server prompts as /mcp_<server>_<prompt> slash commands (empty when none). */
+  mcpPrompts: McpPromptCommand[];
   /** Notifies the launcher when /model hot-swaps, so resumed sessions inherit the choice. */
   onProviderSwitch?: (entry: ProviderCatalogEntry) => void;
 }
@@ -498,6 +510,7 @@ export function ChatApp({
   catalog,
   skills,
   mcpNotes,
+  mcpPrompts,
   onProviderSwitch,
 }: ChatAppProps) {
   const { exit } = useApp();
@@ -1100,6 +1113,40 @@ export function ChatApp({
       return;
     }
 
+    // C9: MCP prompt slash commands — /mcp_<server>_<prompt> [key=value ...].
+    // The rendered template rides as ONE user turn (the echoed line is what the
+    // user typed, same pattern as skill invocation). Parse/invoke failures are
+    // honest error items — no turn is sent on a failed render. Dispatched here
+    // (before the skill fallback): server prompt names can contain characters
+    // the skill regex [a-z0-9-]+ never matches, so the two can't collide.
+    const firstToken = text.split(/\s+/)[0] ?? "";
+    const promptCmd = mcpPrompts.find((p) => p.command === firstToken);
+    if (promptCmd !== undefined) {
+      const rest = text.slice(firstToken.length).trim();
+      const tokens = rest === "" ? [] : rest.split(/\s+/);
+      const parsed = parsePromptArgs(tokens, promptCmd.arguments);
+      if (!parsed.ok) {
+        setItems((prev) => [...prev, nextItem("error", parsed.error)]);
+        return;
+      }
+      const rendered = await promptCmd.invoke(parsed.args);
+      if (!rendered.ok) {
+        setItems((prev) => [...prev, nextItem("error", `prompt failed: ${rendered.error}`)]);
+        return;
+      }
+      const renderedText = renderPromptText(rendered.messages);
+      if (renderedText === "") {
+        setItems((prev) => [...prev, nextItem("error", `prompt '${promptCmd.command}' rendered no text — nothing sent`)]);
+        return;
+      }
+      // C3: snapshot-consume the queue — the prompt turn rides with the queued
+      // images exactly once; the auto-continue effect carries none.
+      const queued = attachments;
+      setAttachments([]);
+      void runTurn(text, renderedText, true, queued);
+      return;
+    }
+
     if (text.startsWith("/")) {
       // Skill invocation: /<name> [args]
       const m = /^\/([a-z0-9-]+)(?:\s([\s\S]*))?$/.exec(text);
@@ -1121,7 +1168,7 @@ export function ChatApp({
     const queued = attachments;
     setAttachments([]);
     void runTurn(text, text, true, queued);
-  }, [value, busy, pending, session, currentKey, catalog, skills, cwd, permissions, makeSession, runTurn, exit, onProviderSwitch, attachments]);
+  }, [value, busy, pending, session, currentKey, catalog, skills, cwd, permissions, makeSession, runTurn, exit, onProviderSwitch, attachments, mcpPrompts]);
 
   // Slash hints while typing a single-token command: built-ins + skills, prefix-matched.
   // Never during a question — the input answers the question, not commands.
@@ -1134,6 +1181,11 @@ export function ChatApp({
       const cmd = `/${s.name}`;
       if (cmd.startsWith(word)) hints.push([cmd, truncate(s.description, 48)]);
     }
+    // C9: MCP prompt commands — matched lowercased (sanitize preserves the
+    // server/prompt's own capitalization, the typed prefix may not).
+    for (const p of mcpPrompts) {
+      if (p.command.toLowerCase().startsWith(word)) hints.push([p.command, truncate(p.description ?? "", 48)]);
+    }
     if (hints.length > 6) hints.length = 6;
   }
 
@@ -1145,6 +1197,9 @@ export function ChatApp({
     for (const s of skills) {
       const cmd = `/${s.name}`;
       if (cmd.startsWith(word)) return `${cmd} `;
+    }
+    for (const p of mcpPrompts) {
+      if (p.command.toLowerCase().startsWith(word)) return `${p.command} `;
     }
     return null;
   };
@@ -1623,6 +1678,7 @@ export function launchChat(options: ChatLaunchOptions): Instance {
       catalog={options.catalog ?? [{ name: options.providerName, provider: options.provider }]}
       skills={skills}
       mcpNotes={options.mcpNotes ?? []}
+      mcpPrompts={options.mcpPrompts ?? []}
       onProviderSwitch={(entry) => {
         if (entry.provider !== undefined) currentProvider = entry.provider;
       }}

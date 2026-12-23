@@ -2,6 +2,17 @@
  * Model Context Protocol (MCP) stdio client — exposes an MCP server's tools as
  * Shepherd ToolExecutors so the fix agent can use third-party tool servers.
  *
+ * C9 extends the client to the protocol's other two primitive surfaces:
+ * resources (readable content items addressed by URI) and prompts (server-
+ * defined message templates). Both are OPTIONAL server capabilities, probed
+ * per MCP capability negotiation: after tools/list the client fetches
+ * resources/list / prompts/list ONLY for the surfaces the server advertised
+ * in its initialize capabilities, and any failure (JSON-RPC error, timeout,
+ * malformed result) degrades to an empty list — never fatal, because the
+ * server's core contract is tools: a healthy connection must not die over a
+ * missing optional surface, and a server that never claimed one is not even
+ * asked (its silence can't wedge startup).
+ *
  * Wire protocol: MCP over stdio is JSON-RPC 2.0 with NDJSON framing — every
  * message is a single JSON object followed by "\n" (there is NO Content-Length
  * header framing). Handshake: initialize request → response, then an
@@ -52,6 +63,37 @@ export interface McpServerSpec {
   timeoutMs?: number;
 }
 
+/** C9: one resource a server exposes via resources/list — a readable content
+ *  item addressed by URI (text or blob; blobs render as honest placeholders). */
+export interface McpResourceInfo {
+  uri: string;
+  name: string;
+  title?: string;
+  description?: string;
+  mimeType?: string;
+}
+
+/** C9: one declared argument of a server prompt (prompts/get input). */
+export interface McpPromptArgument {
+  name: string;
+  description?: string;
+  required?: boolean;
+}
+
+/** C9: one prompt a server exposes via prompts/list — a message template the
+ *  TUI renders into a user turn via /mcp_<server>_<prompt>. */
+export interface McpPromptInfo {
+  name: string;
+  description?: string;
+  arguments?: McpPromptArgument[];
+}
+
+/** C9: resources/read outcome — text contents joined, or the server's error. */
+export type ReadResourceResult = { ok: true; text: string } | { ok: false; error: string };
+
+/** C9: prompts/get outcome — rendered messages, or the server's error. */
+export type GetPromptResult = { ok: true; messages: { role: string; text: string }[] } | { ok: false; error: string };
+
 /** Typed MCP failure — thrown by start()/stop()-adjacent lifecycle paths and
  *  converted to is_error results inside execute(). */
 export class McpError extends Error {
@@ -93,6 +135,10 @@ export class McpServerClient {
   private stdoutBuffer = "";
   private stderrData = "";
   private executors: ToolExecutor[] = [];
+  /** C9: optional-capability discovery — empty when the server lacks the
+   *  capability or its list call fails (degradation, never fatal). */
+  private resources: McpResourceInfo[] = [];
+  private prompts: McpPromptInfo[] = [];
   private exited = false;
   private exitReason: string | null = null;
 
@@ -120,13 +166,22 @@ export class McpServerClient {
     this.spawnChild();
     try {
       // Handshake per the MCP spec: initialize → notifications/initialized.
-      await this.sendRequest("initialize", {
+      const initResult = await this.sendRequest("initialize", {
         protocolVersion: "2024-11-05",
         capabilities: { tools: {} },
         clientInfo: { name: "shepherd", version: "0.1.0" },
       });
       this.write({ jsonrpc: "2.0", method: "notifications/initialized" });
       this.buildExecutors(await this.sendRequest("tools/list", {}));
+      // C9: optional capabilities — MCP capability negotiation. A surface is
+      // probed ONLY when the server advertised it in its initialize
+      // capabilities: a server that never claimed resources/prompts is not
+      // probed at all (its silence on optional calls can never wedge start()),
+      // and an advertised-but-failing call degrades to an empty list (the
+      // discover* methods catch internally). tools/list stays the fatal core.
+      const caps = advertisedCapabilities(initResult);
+      this.resources = caps.resources ? await this.discoverResources() : [];
+      this.prompts = caps.prompts ? await this.discoverPrompts() : [];
     } catch (err) {
       const base = err instanceof Error ? err.message : String(err);
       const stderr = this.stderrTail();
@@ -140,6 +195,17 @@ export class McpServerClient {
   /** Mapped ToolExecutors — empty until start() succeeds. */
   toolExecutors(): ToolExecutor[] {
     return [...this.executors];
+  }
+
+  /** C9: resources this server exposed at startup — defensive copy. Empty
+   *  when the server lacks the capability or discovery failed (degradation). */
+  mcpResources(): McpResourceInfo[] {
+    return [...this.resources];
+  }
+
+  /** C9: prompts this server exposed at startup — defensive copy. */
+  mcpPrompts(): McpPromptInfo[] {
+    return [...this.prompts];
   }
 
   /**
@@ -354,20 +420,10 @@ export class McpServerClient {
   }
 
   /**
-   * Executor name = `mcp_<server>_<tool>` with characters outside
-   * [a-zA-Z0-9_-] replaced by `_`, truncated to 64 chars; colliding names get
-   * _2/_3 suffixes (the base is re-truncated so the suffixed name still fits).
+   * Executor name = `mcp_<server>_<tool>` via the shared sanitizeMcpName.
    */
   private executorNameFor(serverToolName: string, used: Set<string>): string {
-    const sanitized = `mcp_${this.serverName}_${serverToolName}`.replace(/[^a-zA-Z0-9_-]/g, "_");
-    let candidate = sanitized.slice(0, MAX_EXECUTOR_NAME_CHARS);
-    let n = 2;
-    while (used.has(candidate)) {
-      const suffix = `_${String(n)}`;
-      candidate = `${sanitized.slice(0, MAX_EXECUTOR_NAME_CHARS - suffix.length)}${suffix}`;
-      n++;
-    }
-    return candidate;
+    return sanitizeMcpName(`mcp_${this.serverName}_${serverToolName}`, used);
   }
 
   private makeExecutor(
@@ -408,6 +464,193 @@ export class McpServerClient {
     if (result["isError"] === true) return { content: joined, isError: true };
     return { content: joined };
   }
+
+  // ── C9: optional capabilities (resources + prompts) ───────────────────
+
+  /**
+   * resources/list — only called when the server ADVERTISED the resources
+   * capability (see advertisedCapabilities). Best-effort: ANY failure (JSON-RPC
+   * error, timeout, dead server, malformed result) degrades to an empty list:
+   * resources are an optional capability and must never kill a healthy tool
+   * connection. Entries missing `uri`/`name` strings are skipped (same honesty
+   * as schema-less tools).
+   */
+  private async discoverResources(): Promise<McpResourceInfo[]> {
+    let result: unknown;
+    try {
+      result = await this.sendRequest("resources/list", {});
+    } catch {
+      return []; // optional capability — degrade, never fatal
+    }
+    if (!isPlainObject(result) || !Array.isArray(result["resources"])) return [];
+    const out: McpResourceInfo[] = [];
+    for (const entry of result["resources"]) {
+      if (!isPlainObject(entry)) continue;
+      const uri = entry["uri"];
+      const name = entry["name"];
+      if (typeof uri !== "string" || uri === "" || typeof name !== "string" || name === "") continue;
+      const info: McpResourceInfo = { uri, name };
+      if (typeof entry["title"] === "string") info.title = entry["title"];
+      if (typeof entry["description"] === "string") info.description = entry["description"];
+      if (typeof entry["mimeType"] === "string") info.mimeType = entry["mimeType"];
+      out.push(info);
+    }
+    return out;
+  }
+
+  /**
+   * prompts/list — only called when the server ADVERTISED the prompts
+   * capability. Best-effort, same degradation as resources. Entries need a
+   * `name` string; `arguments` is an optional array of {name, description?,
+   * required?} (invalid argument entries are skipped).
+   */
+  private async discoverPrompts(): Promise<McpPromptInfo[]> {
+    let result: unknown;
+    try {
+      result = await this.sendRequest("prompts/list", {});
+    } catch {
+      return []; // optional capability — degrade, never fatal
+    }
+    if (!isPlainObject(result) || !Array.isArray(result["prompts"])) return [];
+    const out: McpPromptInfo[] = [];
+    for (const entry of result["prompts"]) {
+      if (!isPlainObject(entry)) continue;
+      const name = entry["name"];
+      if (typeof name !== "string" || name === "") continue;
+      const info: McpPromptInfo = { name };
+      if (typeof entry["description"] === "string") info.description = entry["description"];
+      if (Array.isArray(entry["arguments"])) {
+        const args: McpPromptArgument[] = [];
+        for (const arg of entry["arguments"]) {
+          if (!isPlainObject(arg)) continue;
+          const argName = arg["name"];
+          if (typeof argName !== "string" || argName === "") continue;
+          const a: McpPromptArgument = { name: argName };
+          if (typeof arg["description"] === "string") a.description = arg["description"];
+          if (typeof arg["required"] === "boolean") a.required = arg["required"];
+          args.push(a);
+        }
+        if (args.length > 0) info.arguments = args;
+      }
+      out.push(info);
+    }
+    return out;
+  }
+
+  /**
+   * C9: resources/read for one URI. NEVER throws — any failure (server error,
+   * timeout, dead server, malformed result) becomes {ok:false, error}. Text
+   * contents join with "\n"; blob contents become an honest placeholder
+   * naming the mime type and decoded byte count — binary is never rendered
+   * as text, because a guessed decoding would be a lie to the model.
+   */
+  async readResource(uri: string): Promise<ReadResourceResult> {
+    let result: unknown;
+    try {
+      result = await this.sendRequest("resources/read", { uri });
+    } catch (err) {
+      return { ok: false, error: errMessage(err) };
+    }
+    if (!isPlainObject(result) || !Array.isArray(result["contents"])) {
+      return {
+        ok: false,
+        error: `mcp server '${this.serverName}': malformed resources/read result (expected {contents: [...]})`,
+      };
+    }
+    const parts: string[] = [];
+    for (const content of result["contents"]) {
+      if (!isPlainObject(content)) continue;
+      const text = content["text"];
+      if (typeof text === "string") {
+        parts.push(text);
+        continue;
+      }
+      // Blob content — placeholder only, never decoded as text.
+      const mimeType = typeof content["mimeType"] === "string" ? content["mimeType"] : "unknown";
+      const blob = content["blob"];
+      let bytes = 0;
+      if (typeof blob === "string") {
+        try {
+          bytes = Buffer.from(blob, "base64").length;
+        } catch {
+          bytes = 0; // undecodable base64 — the placeholder stays honest (0 bytes decoded)
+        }
+      }
+      parts.push(`[blob: ${mimeType}, ${String(bytes)} bytes decoded]`);
+    }
+    return { ok: true, text: parts.join("\n") };
+  }
+
+  /**
+   * C9: prompts/get for one server prompt. NEVER throws — any failure becomes
+   * {ok:false, error}. Message content blocks render through the SAME honest
+   * block renderer as tool results (joinContentBlocks), so an image block in
+   * a template is named, not dropped or guessed.
+   */
+  async getPrompt(name: string, args?: Record<string, string>): Promise<GetPromptResult> {
+    const params: Record<string, unknown> = { name };
+    if (args !== undefined) params["arguments"] = args;
+    let result: unknown;
+    try {
+      result = await this.sendRequest("prompts/get", params);
+    } catch (err) {
+      return { ok: false, error: errMessage(err) };
+    }
+    if (!isPlainObject(result) || !Array.isArray(result["messages"])) {
+      return {
+        ok: false,
+        error: `mcp server '${this.serverName}': malformed prompts/get result (expected {messages: [...]})`,
+      };
+    }
+    const messages: { role: string; text: string }[] = [];
+    for (const msg of result["messages"]) {
+      if (!isPlainObject(msg)) continue;
+      const role = typeof msg["role"] === "string" ? msg["role"] : "user";
+      const content = Array.isArray(msg["content"]) ? msg["content"] : [];
+      messages.push({ role, text: joinContentBlocks(content) });
+    }
+    return { ok: true, messages };
+  }
+}
+
+/**
+ * C9: which optional surfaces the server ADVERTISED in its initialize result's
+ * capabilities (MCP capability negotiation). Per the protocol, the resources
+ * and prompts capabilities are objects (e.g. {} or {listChanged: true});
+ * anything else — absent, null, or a non-object — means "not advertised", so
+ * the surface is never probed. This is what keeps start() fast against
+ * tools-only servers (and against servers that ignore optional requests
+ * entirely): the client only asks about surfaces the server claimed.
+ */
+function advertisedCapabilities(initResult: unknown): { resources: boolean; prompts: boolean } {
+  if (!isPlainObject(initResult)) return { resources: false, prompts: false };
+  const caps = initResult["capabilities"];
+  if (!isPlainObject(caps)) return { resources: false, prompts: false };
+  return {
+    resources: isPlainObject(caps["resources"]),
+    prompts: isPlainObject(caps["prompts"]),
+  };
+}
+
+/**
+ * C9: sanitize one `mcp_<server>_<item>` name for use as an executor name or
+ * a slash-command name — characters outside [a-zA-Z0-9_-] become `_`, the
+ * result is truncated to 64 chars (Anthropic's tool-name cap), and collisions
+ * with names already in `used` get _2/_3 suffixes (the base is re-truncated
+ * so the suffixed name still fits). The caller adds the returned name to
+ * `used`. Shared by executor naming (client.ts) and prompt-command naming
+ * (prompts.ts) so both surfaces stay consistent.
+ */
+export function sanitizeMcpName(raw: string, used: Set<string>): string {
+  const sanitized = raw.replace(/[^a-zA-Z0-9_-]/g, "_");
+  let candidate = sanitized.slice(0, MAX_EXECUTOR_NAME_CHARS);
+  let n = 2;
+  while (used.has(candidate)) {
+    const suffix = `_${String(n)}`;
+    candidate = `${sanitized.slice(0, MAX_EXECUTOR_NAME_CHARS - suffix.length)}${suffix}`;
+    n++;
+  }
+  return candidate;
 }
 
 /**
@@ -415,9 +658,10 @@ export class McpServerClient {
  * text blocks contribute their text; images contribute a placeholder naming
  * the mime type; resources contribute their text or a uri placeholder;
  * unknown block types are named rather than dropped, so the model can see
- * something was there.
+ * something was there. C9: exported so prompt messages (getPrompt) render
+ * through the SAME honest renderer — one block renderer for both surfaces.
  */
-function joinContentBlocks(blocks: unknown[]): string {
+export function joinContentBlocks(blocks: unknown[]): string {
   const parts: string[] = [];
   for (const block of blocks) {
     if (!isPlainObject(block)) continue;

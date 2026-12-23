@@ -236,6 +236,14 @@ present a plan before touching anything:
 3. **Session wiring** (src/chat/session.ts) — `recordUsage` feeds every completed provider step's usage into the ledger; `costUsage()` pairs ledger entries with estimates from the session's `pricing` option. `reset()` (/clear) deliberately does NOT clear the ledger — billing is fact (R6): a discarded turn was still billed, and the report shows it. The ledger is never persisted (no JSONL markers): resume starts a fresh ledger. Pricing is wired only through cmdChat → launchChat (R5/A6); print-mode and task-runner sessions pass no pricing, so their reports are tokens-only.
 4. **Report formatting + TUI** (src/chat/cost.ts, src/chat/tui.tsx) — `formatTokenCount` (999 / 1.2k / 3.4M), `formatCost` (≥$1 → 2 decimals; <$1 → up to 4 with trailing zeros stripped; rounds-to-zero → "$0.00"), and `costReportLines` are pure never-throws formatters: per-model rows, an explicit cache-exclusion note, totals summing the priced estimates only, and a pricing-status note when no row is priced. `/cost` renders the report as a system item; the command is interactive-only by absence — print and task-runner have no surface for it.
 
+**MCP resources + prompts (C9)** extends the MCP client beyond tools to the protocol's other two primitive surfaces — resources (readable content addressed by URI) and prompts (server-defined message templates) — as optional capabilities negotiated at initialize, with slash-command invocation in the interactive TUI:
+
+1. **Capability-gated discovery** (src/mcp/client.ts) — after the tools/list handshake, the client probes resources/list and prompts/list ONLY for surfaces the server ADVERTISED in its initialize capabilities (`advertisedCapabilities` reads `capabilities.resources`/`capabilities.prompts` as plain objects). A tools-only server is never probed — its silence on optional calls can never wedge start() (the legacy fixture class stays green); an advertised-but-failing probe degrades to an empty list (JSON-RPC error, timeout, transport death, malformed result all caught). Entries missing uri/name strings are skipped; the accessors return defensive copies.
+2. **readResource + getPrompt never throw** (src/mcp/client.ts) — readResource joins text contents verbatim, renders blob resources as an honest placeholder (`[blob: <mime>, N bytes decoded]` from the actual decoded byte count), and surfaces unknown/malformed results as `{ok:false, error}`. getPrompt renders message blocks through the SAME `joinContentBlocks` renderer as tool results (one honest block renderer for both surfaces), defaults missing roles to "user", and returns `{ok:false}` on a dead server or malformed result.
+3. **`mcp_resource` tool** (src/mcp/resourceTool.ts) — fail-closed by absence: the tool exists only when at least one connected client exposes resources (strict schema `{action, server, uri}` — all required, nullable unions; execute validates action values itself). `list` renders `server · uri · name — description` rows ("no MCP server exposes resources" when empty); `read` requires a uri, routes by explicit server, and REFUSES ambiguous uris (`exists on multiple servers (a, b) — pass server to disambiguate`) rather than guessing. execute() never throws — every failure is an is_error result.
+4. **Prompt slash commands** (src/mcp/prompts.ts) — buildPromptCommands names each advertised prompt `/mcp_<server>_<prompt>` through the shared `sanitizeMcpName` (characters outside [a-zA-Z0-9_-] → `_`, 64-char cap, `_2`/`_3` collision suffixes), so commands stay unique across servers. `parsePromptArgs` is pure: `key=value` tokens, unknown-name and missing-required errors, values may contain `=`. `renderPromptText` joins rendered messages with blank lines; an empty render refuses to send rather than posting nothing.
+5. **Wiring** (src/index.ts, src/chat/tui.tsx) — the connected note reports the full surface (`N tools, M resources, K prompts`); the resource tool joins extraTools on all three surfaces (chat, print, task runner — it is a tool, not TUI state); prompt commands are cmdChat-only by absence (print/task never build them — the C4 jobs precedent). The TUI dispatches prompt commands between /attach and the generic slash fallback (the skill regex `/^\/([a-z0-9-]+).../` excludes underscores, so the two cannot collide), with hints + Tab completion. The plan-mode allowlist is unchanged — mcp_resource is not added. No new config keys; no SessionEvent/persistence changes.
+
 ## Decisions
 
 - **Block at the tool-policy seam, after hooks and before the permission gate** —
@@ -385,6 +393,31 @@ present a plan before touching anything:
 - **C8: malformed usage clamps, never throws** — a provider reporting negative
   or non-finite counts (or a foreign provider with a different usage shape)
   gets 0 for those fields; a billing display must never be able to kill a turn.
+- **C9: capability negotiation gates probing** — the client asks only about
+  surfaces the server advertised in its initialize capabilities. Probing
+  unadvertised surfaces would hang against servers that ignore unknown requests
+  (the legacy tests/mcp.test.ts fixture class proves that hazard); the
+  protocol's capabilities field exists precisely to avoid it.
+- **C9: degrade, never kill** — resources/prompts are optional: any discovery
+  or read failure yields empty lists or `{ok:false}` results, never a dead
+  connection. tools/list stays the fatal core contract — a server that cannot
+  list tools still fails start(), unchanged.
+- **C9: blobs are placeholders, never invented text** — binary resources render
+  as `[blob: <mime>, N bytes decoded]` from the real decoded byte count;
+  "decoding" a png into text would be a lie the model could not distinguish
+  from content.
+- **C9: ambiguous uris refuse rather than guess** — the same uri on multiple
+  servers makes `read` fail with the server list until `server` disambiguates;
+  picking the first match would silently read the wrong server's content.
+- **C9: one naming rule for both surfaces** — executor names and slash commands
+  share `sanitizeMcpName` ([a-zA-Z0-9_-], 64-char cap, `_2`/`_3` collision
+  suffixes), so `code.review` becomes `mcp_fixture_code_review` everywhere and
+  cross-server collisions cannot shadow each other.
+- **C9: prompt commands are interactive-only by absence** — only cmdChat builds
+  them; print/task-runner sessions never do, so `/mcp_` commands are unreachable
+  there by construction (the C4 jobs precedent). mcp_resource stays a plain
+  tool on all three surfaces, and the plan-mode allowlist is unchanged — C9
+  does not expand plan-mode capability.
 
 ## Risks
 
@@ -497,3 +530,18 @@ present a plan before touching anything:
   prices, excludes unpriced cache components, and says "est.". Accepted: the
   report labels it as an estimate and states exclusions explicitly; actual
   billing belongs to the provider, and Shepherd never claims otherwise.
+- **C9 unadvertised-but-supported surfaces** — a server that implements
+  resources/prompts without advertising the capabilities is never probed, so
+  its surfaces stay invisible. Accepted: capability negotiation is the
+  protocol's contract, and probing anyway would hang against servers that
+  ignore unknown requests; the connected note's counts make the gap
+  inspectable.
+- **C9 prompt-command surface growth** — many advertised prompts mean many
+  `/mcp_` commands in hints and completion. Accepted: hints are capped and
+  completion matches prefixes only; commands are built once at startup, and
+  the skill-regex collision class is excluded by construction (underscores).
+- **C9 blob byte-count decodes the payload** — the placeholder's byte count
+  comes from `Buffer.from(blob, "base64").length`, decoding the whole blob.
+  Accepted: the size is bounded by what the server itself sent over stdio, the
+  decoded bytes never ride into context (only the count), and a malformed blob
+  degrades to `{ok:false}` like any other malformed result.
