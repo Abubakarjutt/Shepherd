@@ -138,8 +138,19 @@ shepherd gate                   # runs the gates, prints the verdict
   — green, then yellow, then red as compaction nears), the provider · model, and your working
   directory. Turns animate a braille spinner with elapsed seconds; tool calls show as `▸`
   lines with ✓/✗ verdicts. Typing a slash command surfaces matching hints, and Tab completes
-  the first one. The typing caret is drawn at the insertion point — like a real terminal — so
+  the first one; typing `@` surfaces file-path hints, and Tab completes the path. The typing
+  caret is drawn at the insertion point — like a real terminal — so
   you always see where the next character lands, even as a long line wraps or hints stack up.
+- **@-mentions:** typing `@path` attaches a workspace file to your message — its contents ride
+  verbatim in a `[file: <path>]` section appended after your typed text (first-occurrence
+  order; the same file mentioned twice — e.g. `@foo` and `./foo` — attaches once). Resolution
+  is workspace-confined (absolute paths and `..`/symlink escapes are rejected), text-only
+  (binary rejected), capped at 1 MB, and an unresolvable `@token` fails the send loudly —
+  history, checkpoints, and the provider stay untouched. Every whitespace-delimited token
+  starting with `@` is a mention; a bare `@` or `user@host` is not. Hints enumerate the
+  files git would show (ignored files never hint), falling back to a bounded walk outside a
+  git repo. Mentions expand on every surface that sends through the session — typed turns,
+  steering, skills, MCP prompts, `--print`, and task goals.
 - **Guards:** every message gets one bounded agent turn — repeated-tool-call detection, a
   400k-token budget, and a 15-minute wall clock — the same guard machinery the gate fix loop
   uses.

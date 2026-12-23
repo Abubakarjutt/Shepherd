@@ -61,6 +61,7 @@ import { createExitPlanModeTool, filterPlanModeTools } from "./planMode";
 import { loadProjectContext } from "../context/agents";
 import { appendSessionEvent, sessionsDir } from "./persistence";
 import { validateImageBlocks } from "./images";
+import { expandMentions } from "./mentions";
 import { CheckpointStore, type CheckpointEntry } from "./checkpoints";
 import type { Skill } from "./skills";
 import { buildSkillCatalog, createUseSkillTool } from "./skills";
@@ -572,6 +573,15 @@ export class ChatSession {
     // throws AttachmentError here — history, guards, and compaction untouched
     // (and no checkpoint is captured for a send that never starts).
     if (attachments !== undefined) validateImageBlocks(attachments);
+    // C10 @-mentions: expand every @token against the workspace BEFORE any
+    // mutation — an unresolvable mention throws MentionError here, so history,
+    // checkpoints, guards, and the provider are untouched (C3 precedent). The
+    // expanded text replaces the typed text everywhere below; byte-identical
+    // when the input carries no mentions, so every existing call site and test
+    // is unchanged. Subagents never reach this seam (task tool builds
+    // childMessages directly), and skill/MCP-prompt/template text expands the
+    // same way as typed turns — one session-level rule.
+    const expandedText = expandMentions(text, this.cwd);
     // C7 checkpoint: snapshot the exact pre-turn state before this send touches
     // history. Best-effort — a failed capture logs loudly and the turn proceeds
     // (the listing simply misses one entry); the log marker precedes the
@@ -596,8 +606,12 @@ export class ChatSession {
       role: "user",
       // Images ride ahead of the text; with no attachments the content stays
       // the plain string — every existing call site and test is unchanged.
+      // C10: the pushed text is the EXPANDED text (mentions resolved above);
+      // byte-identical to `text` whenever the input carried no mentions.
       content:
-        attachments !== undefined && attachments.length > 0 ? [...attachments, { type: "text", text }] : text,
+        attachments !== undefined && attachments.length > 0
+          ? [...attachments, { type: "text", text: expandedText }]
+          : expandedText,
     });
 
     // Compaction pipeline BEFORE the provider call: clear stale tool outputs,

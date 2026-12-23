@@ -21,6 +21,7 @@ import { loadSkills } from "./chat/skills";
 import { countIssues, lintSkills } from "./chat/skillLint";
 import { BackgroundJobRegistry } from "./chat/jobs";
 import { ABLATION_BAR, ablateFile } from "./chat/proseAblate";
+import { MentionError } from "./chat/mentions";
 import {
   defaultCasesDir,
   EvalCaseError,
@@ -1518,7 +1519,21 @@ async function cmdChatPrint(opts: CliOptions): Promise<void> {
     ...(config.docs !== undefined ? { docs: config.docs } : {}),
   });
   log(`session: ${session.sessionId} (saved under .shepherd/sessions/ — resume with --resume ${session.sessionId})`);
-  const result = await session.send(text);
+  let result;
+  try {
+    result = await session.send(text);
+  } catch (err) {
+    // C10 fail-closed: an unresolvable @token in the printed text throws
+    // MentionError BEFORE the turn starts (history untouched) — honest log
+    // line + config-error exit (MCP servers stopped first); every other error
+    // stays on the main().catch path unchanged.
+    if (err instanceof MentionError) {
+      await stopMcpServers(mcp.clients);
+      log(`mention error: ${err.message}`);
+      process.exit(EXIT_CONFIG_ERROR);
+    }
+    throw err;
+  }
   // replyText is compaction-immune (history indices may have shifted mid-turn).
   const reply = result.replyText;
   await stopMcpServers(mcp.clients);

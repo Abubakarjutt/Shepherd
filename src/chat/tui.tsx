@@ -88,6 +88,7 @@ import { appendPermissionRule, loadPermissionRules, permissionsFilePath, ruleFor
 import { cyclePermissionMode } from "../permissions/policy";
 import { CLEAR_START_FRACTION, SUMMARIZE_THRESHOLD_FRACTION } from "./compaction";
 import { loadImageAttachment, formatBytes } from "./images";
+import { lastAtToken, replaceTrailingToken, listMentionCandidates } from "./mentions";
 import { parsePromptArgs, renderPromptText } from "../mcp/prompts";
 import type { McpPromptCommand } from "../mcp/prompts";
 
@@ -229,7 +230,8 @@ const HELP_TEXT =
   "  /clear           start a new conversation\n" +
   "  /exit            leave shepherd (also: ctrl+c)\n" +
   "\n" +
-  "tab completes a command while typing. anything else is sent to the model.\n" +
+  "tab completes a command or @mention path while typing. anything else is sent to the model.\n" +
+  "@path mentions: every @token is a workspace file path — its contents ride with your message verbatim (≤1 MB, text only); an unresolvable @token fails the send loudly.\n" +
   "approval prompts: 1/y = allow once · 2/a = always allow (rule saved to .shepherd/permissions.json) · 3/n = deny\n" +
   "  (esc also denies — enter never allows).\n" +
   "plan approval: 1/y = approve (begin execution with full tools) · 3/n/esc = reject (revise the plan) — no always option.\n" +
@@ -546,6 +548,9 @@ export function ChatApp({
   // image blocks; the next user message carries them ahead of its text. The
   // queue is snapshot-consumed on submit, so auto-continue turns carry none.
   const [attachments, setAttachments] = useState<Anthropic.Beta.BetaImageBlockParam[]>([]);
+  // C10: cached @mention hint candidates — enumerated once per mention episode
+  // (git-aware, capped); keystrokes inside the episode filter this list.
+  const [mentionCandidates, setMentionCandidates] = useState<string[]>([]);
   const [pending, setPending] = useState<ApprovalRequest | null>(null);
   const [pendingQuestion, setPendingQuestion] = useState<QuestionRequest | null>(null);
   const [spin, setSpin] = useState(0);
@@ -568,6 +573,29 @@ export function ChatApp({
     }, 100);
     return () => clearInterval(id);
   }, [busy]);
+
+  // C10: @mention hint enumeration — runs once per mention episode: the first
+  // keystroke that puts an @token at the tail spawns `git ls-files` (falling
+  // back to a bounded walk); later keystrokes in the same episode reuse the
+  // cached list. The episode ends (and the cache is invalidated) when the
+  // trailing token stops being an @token, a question takes the input, or a
+  // turn starts — after a turn the workspace may have changed, so the next
+  // episode re-enumerates. A stale in-flight enumeration is dropped by the
+  // episode-id guard (the ref IS the cancellation check).
+  const mentionEpisodeRef = useRef(0);
+  useEffect(() => {
+    const token = lastAtToken(value);
+    if (token === null || busy || pendingQuestion !== null) {
+      mentionEpisodeRef.current = 0;
+      if (busy) setMentionCandidates([]);
+      return;
+    }
+    if (mentionEpisodeRef.current !== 0) return; // inside an episode — cached list stays valid
+    const episode = ++mentionEpisodeRef.current;
+    void listMentionCandidates(cwd).then((candidates) => {
+      if (mentionEpisodeRef.current === episode) setMentionCandidates(candidates);
+    });
+  }, [value, busy, pendingQuestion, cwd]);
 
   // Install the session's approval/event seams; remove them on unmount.
   useEffect(() => {
@@ -1189,6 +1217,24 @@ export function ChatApp({
     if (hints.length > 6) hints.length = 6;
   }
 
+  // C10: @mention hints — cached candidates whose path starts with the typed
+  // token (case-insensitive), capped at 6. Mutually exclusive with slash hints
+  // BY CONSTRUCTION: slash hints require a single-token value starting with
+  // "/", which can never end with an @token. Same gates (!busy, no question).
+  const mentionHints: Array<[string, string]> = [];
+  if (!busy && pendingQuestion === null) {
+    const token = lastAtToken(value);
+    if (token !== null) {
+      const prefix = token.slice(1).toLowerCase();
+      for (const candidate of mentionCandidates) {
+        if (candidate.toLowerCase().startsWith(prefix)) mentionHints.push([candidate, ""]);
+        if (mentionHints.length >= 6) break;
+      }
+    }
+  }
+  // The hint box shows whichever set is live — caret math and Tab use the same.
+  const visibleHints = hints.length > 0 ? hints : mentionHints;
+
   // Tab completion: the first command matching a single-token slash prefix.
   const completePrefix = (text: string): string | null => {
     if (!text.startsWith("/") || text.includes(" ") || text.length < 2) return null;
@@ -1200,6 +1246,18 @@ export function ChatApp({
     }
     for (const p of mcpPrompts) {
       if (p.command.toLowerCase().startsWith(word)) return `${p.command} `;
+    }
+    return null;
+  };
+
+  // C10: Tab completion for mentions — replace the trailing @token with the
+  // first matching candidate (keeping the `@`, so the result stays a mention).
+  const completeTrailingMention = (text: string): string | null => {
+    const token = lastAtToken(text);
+    if (token === null) return null;
+    const prefix = token.slice(1).toLowerCase();
+    for (const candidate of mentionCandidates) {
+      if (candidate.toLowerCase().startsWith(prefix)) return replaceTrailingToken(text, `@${candidate}`);
     }
     return null;
   };
@@ -1325,9 +1383,17 @@ export function ChatApp({
       void submit();
       return;
     }
-    if (key.tab && hints.length > 0) {
-      const first = hints[0];
-      if (first !== undefined) setValue(`${first[0]} `);
+    if (key.tab) {
+      // Slash completion first — a single-token slash value can never end with
+      // an @token, so the two completions are mutually exclusive by construction.
+      if (hints.length > 0) {
+        const first = hints[0];
+        if (first !== undefined) setValue(`${first[0]} `);
+        return;
+      }
+      // C10: mention completion — replace the trailing @token with the first match.
+      const done = completeTrailingMention(value);
+      if (done !== null) setValue(done);
       return;
     }
     if (key.backspace || key.delete) {
@@ -1345,6 +1411,8 @@ export function ChatApp({
       if (tabAt !== -1) {
         const head = input.slice(0, tabAt).replace(/[\r\n]+/g, " ").trim();
         const done = completePrefix(`${value}${head}`);
+        // C10: embedded tabs complete slash prefixes only — @mention completion
+        // is lone-Tab (spec out-of-scope); an unmatched embedded tab stays literal.
         if (done !== null) {
           const tail = input.slice(tabAt + 1).replace(/[\r\n]+/g, " ").trim();
           const next = `${done}${tail}`;
@@ -1412,7 +1480,7 @@ export function ChatApp({
         cols,
       );
     }
-    setCursorPosition(caretPosition(value, cols, hints.length, above));
+    setCursorPosition(caretPosition(value, cols, visibleHints.length, above));
   } else {
     setCursorPosition(undefined);
   }
@@ -1586,9 +1654,9 @@ export function ChatApp({
         </Text>
         <Text dimColor>{shortCwd}</Text>
       </Box>
-      {hints.length > 0 && (
+      {visibleHints.length > 0 && (
         <Box flexDirection="column" paddingLeft={2} paddingRight={1}>
-          {hints.map(([cmd, desc]) => (
+          {visibleHints.map(([cmd, desc]) => (
             <Text key={cmd} dimColor>
               {cmd.padEnd(12)}
               {desc}
