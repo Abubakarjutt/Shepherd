@@ -353,6 +353,30 @@ export interface McpServerConfig {
   enabled?: boolean;
 }
 
+/** One `lspServers` entry (D2): a stdio language server whose pushed
+ *  diagnostics the `lsp_diagnostics` tool reports for workspace files.
+ *  Configured servers are user-trusted — the same model as mcpServers: the
+ *  user installs and configures them, Shepherd only spawns what is named. */
+export interface LspServerConfig {
+  /** Executable to spawn (argv[0]). */
+  command: string;
+  /** Arguments passed after the command. */
+  args?: string[];
+  /** Merged OVER the process environment for the spawned server. */
+  env?: Record<string, string>;
+  /** Dot-prefixed file extensions this server handles (".ts", ".py") —
+   *  REQUIRED and non-empty; routing is first-match in config order,
+   *  case-insensitive. */
+  extensions: string[];
+  /** LSP languageId override (".ts" → "ts" by default; real servers often
+   *  want "typescript"). */
+  languageId?: string;
+  /** Per-request timeout in ms; default 60_000. */
+  timeoutMs?: number;
+  /** Default true — false keeps the entry configured but disabled. */
+  enabled?: boolean;
+}
+
 // ── Config (.shepherd.yaml) ──────────────────────────────────────────────
 
 /** Readiness probe — how the runtime gate knows the launched app is up.
@@ -501,6 +525,12 @@ export interface ShepherdConfig {
   pricing?: Record<string, ModelPricing>;
   /** MCP servers (M6) exposed to the interactive chat surface as tools. */
   mcpServers?: Record<string, McpServerConfig>;
+  /**
+   * D2: stdio language servers powering the `lsp_diagnostics` tool — routed
+   * by extension, started lazily on the first file sent to them. Unconfigured
+   * (or all-disabled) = the tool is absent by construction (fail-closed).
+   */
+  lspServers?: Record<string, LspServerConfig>;
   /**
    * C11: notifications — optional terminal bell (`\x07`) and/or an external
    * command invoked with hooks-shaped JSON on stdin when approval is needed, a

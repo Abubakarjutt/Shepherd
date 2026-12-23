@@ -202,6 +202,37 @@
     .shepherd/docs/DESIGN.md + .shepherd/docs/PLAN.md (D1 blocks). No new config
     keys, no SessionEvent/persistence changes, plan-mode allowlist unchanged, no
     tool schemas — print/task/subagents never load commands.
+18. **D2 lsp diagnostics** — src/lsp/client.ts (`LspClient` NDJSON JSON-RPC
+    stdio client: initialize → initialized handshake, didOpen v1 / didChange
+    version bumps, `requestDiagnostics` never throws — timeout/death/
+    malformed/superseded/stopped/not-running are honest results;
+    `normalizeDiagnostics` filters malformed entries; `stop()` idempotent
+    never-throws, stdin no-op listener never detached) → src/lsp/registry.ts
+    (`LspRegistry` extension routing — first match in config order,
+    case-insensitive, languageId defaults to extension minus dot; lazy start;
+    cached single-flight start failure; routing checked BEFORE the read;
+    bounded idempotent `dispose()`) → src/config/index.ts + src/types.ts
+    (`lspServers` closed record LSP_SERVER_KEYS — name regex, command
+    required, extensions REQUIRED non-empty dot-prefixed, args/env/languageId/
+    timeoutMs/enabled optional, unknown → ConfigError; enabled:false parsed but
+    never routed) → src/tools/index.ts (`lsp_diagnostics` tool — strict
+    `{paths}` schema ≤20, defensive execute, confinement FIRST before any
+    server starts, 1-based `path:line:col [severity] source: message` lines,
+    100-per-file + 20-path truncation notes, `no diagnostics` only on an actual
+    empty push) → src/index.ts (startLspRegistry builder; chat/print/task build
+    it beside MCP, extraTools ternary, dispose on every exit path including
+    MentionError) → src/loop/step.ts (toolResource: comma-joined string paths —
+    raw-input defensive filter; default-allowed, plan-mode allowlist unchanged)
+    → tests/lsp.test.ts (fixture stdio servers in a tmpdir workspace —
+    handshake/cwd/rootUri, happy path + 0-based→1-based + severity names +
+    source omission, silent timeout, death, malformed, didChange bump,
+    concurrent supersede, routing first-match/case-insensitive/unknown/
+    missing-file, lazy start, cached failure, enabled:false, dispose kills
+    children, strict schema, both truncation notes, confinement — zero live
+    language servers, zero live API calls) → tests/config.test.ts (lspServers
+    parse + fail-closed rejects) → README.md + .shepherd/docs/DESIGN.md +
+    .shepherd/docs/PLAN.md (D2 blocks). Internal task tool and eval loops never
+    wire a registry — the tool is absent there by construction.
 
 ## Test Plan
 
@@ -404,3 +435,8 @@
   custom-slash-commands loaded from the base ref (acceptance checks A1–A6: full
   `bun run test` + typecheck green, tmpdir fixtures with isolated homeDir —
   zero live API calls, docs carry the D1 blocks).
+- The D2 PR passes the shepherd-gate check with verdict pass against spec
+  lsp-diagnostics loaded from the base ref (acceptance checks A1–A6: full
+  `bun run test` + typecheck green, fixture language servers in tmpdir
+  workspaces only — zero live API calls, zero real language servers, docs carry
+  the D2 blocks).

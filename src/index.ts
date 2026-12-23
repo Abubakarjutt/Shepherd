@@ -67,6 +67,7 @@ import { ProviderResolutionError, resolveProvider, resolveProviderEntry } from "
 import type { Provider, ResolvedProvider } from "./providers";
 import type { McpServerClient } from "./mcp/client";
 import type { McpPromptCommand } from "./mcp/prompts";
+import type { LspRegistry } from "./lsp/registry";
 import type { ToolExecutor } from "./tools";
 import { isValidRunId, latestRunId, readRollout, Rollout, runsDir } from "./sessions/rollout";
 import { loadSpec } from "./specs/loader";
@@ -1243,6 +1244,27 @@ async function stopMcpServers(clients: McpServerClient[]): Promise<void> {
   }
 }
 
+/** D2 LSP startup: the diagnostics registry is built ONLY when config.lspServers
+ *  carries at least one enabled entry — absent by construction otherwise
+ *  (fail-closed, the C4 jobs / C9 mcp_resource precedent). Lazy: clients start
+ *  on the first file routed to them, so no connection note is logged and no
+ *  child exists at launch (R7). The tool rides extraTools, reaching exactly
+ *  the surfaces MCP tools reach (cmdChat / cmdChatPrint / cmdTask); subagents
+ *  inherit the same list. Fix-loop, the internal task tool, and evals call
+ *  workspaceTools directly and never see it. */
+async function startLspRegistry(
+  config: ShepherdConfig,
+  cwd: string,
+): Promise<{ registry: LspRegistry; tool: ToolExecutor } | undefined> {
+  const servers = config.lspServers ?? {};
+  const hasEnabled = Object.values(servers).some((entry) => entry.enabled !== false);
+  if (!hasEnabled) return undefined;
+  const { LspRegistry } = await import("./lsp/registry");
+  const { lspDiagnosticsTool } = await import("./tools");
+  const registry = new LspRegistry(servers, cwd);
+  return { registry, tool: lspDiagnosticsTool(registry) };
+}
+
 /** Per-tool hooks for chat (PreToolUse/PostToolUse) — undefined when neither list is configured. */
 function chatToolHooks(config: ShepherdConfig): { pre?: HookEntry[]; post?: HookEntry[] } | undefined {
   const pre = config.hooks?.preToolUse ?? [];
@@ -1443,6 +1465,10 @@ async function cmdChat(opts: CliOptions): Promise<void> {
   const persisted = loadPersistedRules(cwd);
   const mcp = await startMcpServers(config);
   const resumeFrom = await loadResume(opts, cwd, mcp.clients);
+  // D2: LSP diagnostics registry — built only when config.lspServers carries
+  // an enabled entry. Lazy (no child until the first file is routed), so the
+  // resume-failure exit above never leaves one running.
+  const lsp = await startLspRegistry(config, cwd);
   // Background jobs (C4): process-lifetime registry owned by the chat launch —
   // fresh and resumed sessions share it; disposed when the TUI exits. session.ts
   // stays a dynamic import (gate-path speed), so CHAT_SANDBOX comes through it.
@@ -1475,7 +1501,9 @@ async function cmdChat(opts: CliOptions): Promise<void> {
     persist: true,
     ...(resumeFrom !== undefined ? { resumeFrom } : {}),
     ...(resolved.contextWindow !== undefined ? { contextWindow: resolved.contextWindow } : {}),
-    extraTools: mcp.extraTools,
+    // D2: the lsp_diagnostics tool rides the same extraTools list as MCP tools
+    // — subagents inherit it; absent when no enabled lspServers entry exists.
+    extraTools: lsp !== undefined ? [...mcp.extraTools, lsp.tool] : mcp.extraTools,
     catalog: buildProviderCatalog(config),
     mcpNotes: mcp.notes,
     // C9: server prompts become /mcp_<server>_<prompt> slash commands — the
@@ -1506,6 +1534,9 @@ async function cmdChat(opts: CliOptions): Promise<void> {
   // Kill any running background jobs BEFORE tearing down MCP servers (spec R4).
   await jobs.dispose();
   await stopMcpServers(mcp.clients);
+  // D2: dispose the LSP registry wherever MCP clients are disposed (bounded,
+  // idempotent — kills any lazily started language-server children).
+  if (lsp !== undefined) await lsp.registry.dispose();
 }
 
 /** One-shot print mode: a single turn, the reply on stdout, exit 0 completed / 3 otherwise. No TTY needed. */
@@ -1520,6 +1551,9 @@ async function cmdChatPrint(opts: CliOptions): Promise<void> {
   const persisted = loadPersistedRules(cwd);
   const mcp = await startMcpServers(config);
   const resumeFrom = await loadResume(opts, cwd, mcp.clients);
+  // D2: LSP registry — same laziness as the chat path (no child until the
+  // first file is routed; the resume-failure exit above never leaves one).
+  const lsp = await startLspRegistry(config, cwd);
   const { ChatSession } = await import("./chat/session");
   const toolHooks = chatToolHooks(config);
   const stopHooks = chatStopHooks(config);
@@ -1530,7 +1564,8 @@ async function cmdChatPrint(opts: CliOptions): Promise<void> {
     persist: true,
     ...(resumeFrom !== undefined ? { resumeFrom } : {}),
     ...(resolved.contextWindow !== undefined ? { contextWindow: resolved.contextWindow } : {}),
-    extraTools: mcp.extraTools,
+    // D2: the lsp_diagnostics tool rides the same extraTools list as MCP tools.
+    extraTools: lsp !== undefined ? [...mcp.extraTools, lsp.tool] : mcp.extraTools,
     ...(config.fanOut?.perTurn !== undefined ? { fanOutCap: config.fanOut.perTurn } : {}),
     ...(toolHooks !== undefined ? { toolHooks } : {}),
     // C5 Stop hooks — same config section the TUI path carries.
@@ -1549,6 +1584,7 @@ async function cmdChatPrint(opts: CliOptions): Promise<void> {
     // stays on the main().catch path unchanged.
     if (err instanceof MentionError) {
       await stopMcpServers(mcp.clients);
+      if (lsp !== undefined) await lsp.registry.dispose();
       log(`mention error: ${err.message}`);
       process.exit(EXIT_CONFIG_ERROR);
     }
@@ -1557,6 +1593,7 @@ async function cmdChatPrint(opts: CliOptions): Promise<void> {
   // replyText is compaction-immune (history indices may have shifted mid-turn).
   const reply = result.replyText;
   await stopMcpServers(mcp.clients);
+  if (lsp !== undefined) await lsp.registry.dispose();
   if (result.status === "completed") {
     if (reply !== "") console.log(reply);
     process.exit(0);
@@ -1586,6 +1623,9 @@ async function cmdTask(opts: CliOptions): Promise<void> {
   const { config, resolved } = await loadChatProvider(opts, cwd);
   const persisted = loadPersistedRules(cwd);
   const mcp = await startMcpServers(config);
+  // D2: same fail-closed-by-absence wiring as the chat surfaces — the task
+  // runner gets lsp_diagnostics only when at least one server is enabled.
+  const lsp = await startLspRegistry(config, cwd);
   const toolHooks = chatToolHooks(config);
   const stopHooks = chatStopHooks(config);
   const skills = loadSkills(cwd);
@@ -1620,7 +1660,9 @@ async function cmdTask(opts: CliOptions): Promise<void> {
     log,
     permissions: [...config.permissions, ...persisted],
     ...(resolved.contextWindow !== undefined ? { contextWindow: resolved.contextWindow } : {}),
-    extraTools: mcp.extraTools,
+    // D2: lsp_diagnostics rides the same extraTools channel as MCP tools —
+    // undefined when no server is enabled, so the tool is absent by construction.
+    extraTools: lsp !== undefined ? [...mcp.extraTools, lsp.tool] : mcp.extraTools,
     ...(config.fanOut?.perTurn !== undefined ? { fanOutCap: config.fanOut.perTurn } : {}),
     ...(toolHooks !== undefined ? { toolHooks } : {}),
     // C5 Stop hooks: the task session fires them at each completed continuation turn.
@@ -1657,6 +1699,7 @@ async function cmdTask(opts: CliOptions): Promise<void> {
       : {}),
   });
   await stopMcpServers(mcp.clients);
+  if (lsp !== undefined) await lsp.registry.dispose();
   console.log(JSON.stringify(result, null, 2));
   log(`task ${result.outcome}: ${result.status} · ${result.turns} turns · ${result.tokensUsed} tokens`);
   if (result.reason !== undefined) log(`reason: ${result.reason}`);

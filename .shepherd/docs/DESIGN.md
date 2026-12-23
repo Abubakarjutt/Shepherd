@@ -268,6 +268,14 @@ present a plan before touching anything:
 4. **Hints + Tab completion** — custom commands appear between built-ins and skills in both the slash-hint and completion passes (same 48-char truncation, 6-item cap, idle-only single-token `/` gates); `/help` gains one line documenting `/<command>` and its discovery directories.
 5. **Interactive-chat-only wiring** — launchChat loads commands once beside skills (real home, so `~/.claude/commands` is discovered in production) and passes them to ChatApp as an optional `customCommands` prop; cmdChatPrint, the task runner, and subagents never load commands (absent by construction — the C9/C11 precedent). No new config keys, no SessionEvent/persistence changes, no tool schemas — commands are user-facing templates; the agent never invokes them (no catalog, no use_command tool), and the plan-mode allowlist is unchanged.
 
+**LSP diagnostics (D2)** gives the agent push-based language-server diagnostics for workspace files — a `lsp_diagnostics` tool backed by user-configured stdio LSP servers (`lspServers` in `.shepherd.yaml`), so it can check its own edits without running a full build. Servers are user-installed; a missing or misbehaving server is an honest error, never a fabricated clean report:
+
+1. **Closed config record** (src/config/index.ts, src/types.ts) — `lspServers: Record<string, LspServerConfig>` validates fail-closed like every other section: server names must match `[a-zA-Z0-9_-]+`, `command` required, `extensions` REQUIRED (non-empty array of dot-prefixed strings — a server that watches nothing is a config bug, not a no-op), `args`/`env`/`languageId`/`timeoutMs`/`enabled` optional (closed `LSP_SERVER_KEYS` record; unknown keys → ConfigError). `enabled: false` entries are parsed but never routed or spawned.
+2. **Protocol client** (src/lsp/client.ts) — `LspClient` speaks NDJSON JSON-RPC over stdio: initialize → initialized handshake (clientInfo `{name:"shepherd"}`, rootUri from the workspace, empty capabilities), didOpen v1 / didChange full-text version bumps, and `textDocument/publishDiagnostics` collection keyed per document URI. `requestDiagnostics` NEVER throws — every failure is an honest result: timeout (default 60s, named method), server death (exit code/signal), malformed payload, superseded waiter (concurrent same-uri requests: the newer one wins, the stale waiter gets an honest reason), stopped, not-running. `normalizeDiagnostics` keeps only well-formed entries (string message, numeric 0-based range, severity only when numeric, source only when a non-empty string). `stop()` is idempotent and never throws; the stdin no-op error listener is deliberately never detached (late-EPIPE protection after the child dies).
+3. **Lazy registry** (src/lsp/registry.ts) — `LspRegistry` routes files to servers by extension (first match in config order, case-insensitive; `languageId` defaults to the extension minus the dot), starts servers lazily on first routed file, and caches start failures (single-flight — two concurrent files for one dead server get one honest reason, no spawn storm). Unrouted files get "no language server configured" WITHOUT touching disk (routing is checked before the read); unreadable files get "cannot read file"; `dispose()` is bounded (Promise.allSettled) and idempotent, killing every child.
+4. **`lsp_diagnostics` tool** (src/tools/index.ts) — fail-closed by absence: the tool exists only when at least one server is enabled (it rides the same extraTools channel as MCP tools). Strict schema `{paths: string[]}` (≤20 per call); execute is defensive — non-object input, non-array paths, and empty paths are is_error results, never throws. Workspace confinement runs FIRST (any escape fails the whole call before any server starts). Rendering: `relPath:line:col [severity] source: message` (0-based LSP → 1-based; severity 1–4 → error/warning/information/hint, missing → "unknown"; source omitted when absent), empty → `no diagnostics`, >100 diagnostics per file → truncation note, >20 paths → truncation note.
+5. **Fix-loop resource + wiring** (src/loop/step.ts, src/index.ts) — `toolResource` for lsp_diagnostics is the comma-joined requested paths (strings only — it runs on raw pre-validation input for display and hooks); default-allowed like file tools, plan-mode allowlist unchanged. All three surfaces (chat, print, `shepherd task`) build the registry beside MCP and dispose it on every exit path (including the MentionError path); the internal task tool and eval loops call workspaceTools directly and never get a registry — the tool is absent there by construction.
+
 ## Decisions
 
 - **Block at the tool-policy seam, after hooks and before the permission gate** —
@@ -674,3 +682,25 @@ present a plan before touching anything:
 - **D1: large templates ride whole** — a command's full body rides with its
   single user turn. Accepted: same as skills — the user writes the template
   and chooses what goes in it.
+- **D2: stale or absent pushes** — a server that never answers
+  `publishDiagnostics` (silent, slow, or dead) could tempt a fabricated
+  "clean" report. Mitigated: the client never invents results — timeout,
+  exit, malformed, and superseded are all honest error strings; only an
+  actual empty push renders `no diagnostics`.
+- **D2: user-installed servers are untrusted code** — `lspServers` commands
+  run with the user's privileges. Accepted: same contract as `mcpServers` —
+  the user configures and owns their servers; malformed pushes are
+  normalized away or reported honestly, never executed.
+- **D2: first-call latency** — the first diagnostic for a file pays the
+  handshake plus the server's analysis (default timeout 60s). Accepted:
+  lazy start, per-call timeout, `timeoutMs` config; a timed-out call is an
+  honest result, not a hang.
+- **D2: concurrent same-file requests** — two `requestDiagnostics` calls for
+  one URI would each wait for a push that belongs to the newer call.
+  Mitigated: deterministic supersede — the newer request wins, the stale
+  waiter gets an honest "superseded" reason; the loop never serializes on
+  a dead waiter.
+- **D2: tool absent inside subagents** — the internal task tool and eval
+  loops never wire a registry, so subagents cannot ask for diagnostics.
+  Accepted: fail-closed by absence (the C4 precedent); `shepherd task` and
+  the chat surfaces do wire it.
