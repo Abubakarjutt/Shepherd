@@ -68,6 +68,7 @@ import type { Provider, ResolvedProvider } from "./providers";
 import type { McpServerClient } from "./mcp/client";
 import type { McpPromptCommand } from "./mcp/prompts";
 import type { LspRegistry } from "./lsp/registry";
+import { loadPlugins } from "./plugins";
 import type { ToolExecutor } from "./tools";
 import { isValidRunId, latestRunId, readRollout, Rollout, runsDir } from "./sessions/rollout";
 import { loadSpec } from "./specs/loader";
@@ -1469,6 +1470,10 @@ async function cmdChat(opts: CliOptions): Promise<void> {
   // an enabled entry. Lazy (no child until the first file is routed), so the
   // resume-failure exit above never leaves one running.
   const lsp = await startLspRegistry(config, cwd);
+  // D4: config-declared plugins — fail-soft loader; their tools ride the same
+  // extraTools channel (after MCP + LSP). The loader's notes join the chat's
+  // mcpNotes so a failed/disabled plugin is surfaced honestly in the TUI.
+  const plugins = await loadPlugins(config, cwd);
   // Background jobs (C4): process-lifetime registry owned by the chat launch —
   // fresh and resumed sessions share it; disposed when the TUI exits. session.ts
   // stays a dynamic import (gate-path speed), so CHAT_SANDBOX comes through it.
@@ -1501,11 +1506,12 @@ async function cmdChat(opts: CliOptions): Promise<void> {
     persist: true,
     ...(resumeFrom !== undefined ? { resumeFrom } : {}),
     ...(resolved.contextWindow !== undefined ? { contextWindow: resolved.contextWindow } : {}),
-    // D2: the lsp_diagnostics tool rides the same extraTools list as MCP tools
-    // — subagents inherit it; absent when no enabled lspServers entry exists.
-    extraTools: lsp !== undefined ? [...mcp.extraTools, lsp.tool] : mcp.extraTools,
+    // D2/D4: lsp_diagnostics and plugin tools ride the same extraTools list as
+    // MCP tools — subagents inherit it; each absent by construction when no
+    // enabled lspServers / plugins entry exists. Precedence: workspace > MCP > LSP > plugins.
+    extraTools: [...mcp.extraTools, ...(lsp !== undefined ? [lsp.tool] : []), ...plugins.extraTools],
     catalog: buildProviderCatalog(config),
-    mcpNotes: mcp.notes,
+    mcpNotes: [...mcp.notes, ...plugins.notes],
     // C9: server prompts become /mcp_<server>_<prompt> slash commands — the
     // interactive chat is the only surface that gets them (print/task never).
     mcpPrompts: mcp.promptCommands,
@@ -1554,6 +1560,9 @@ async function cmdChatPrint(opts: CliOptions): Promise<void> {
   // D2: LSP registry — same laziness as the chat path (no child until the
   // first file is routed; the resume-failure exit above never leaves one).
   const lsp = await startLspRegistry(config, cwd);
+  // D4: config-declared plugins — fail-soft loader; tools ride extraTools.
+  // The print surface never displays loader notes (MCP precedent).
+  const plugins = await loadPlugins(config, cwd);
   const { ChatSession } = await import("./chat/session");
   const toolHooks = chatToolHooks(config);
   const stopHooks = chatStopHooks(config);
@@ -1564,8 +1573,9 @@ async function cmdChatPrint(opts: CliOptions): Promise<void> {
     persist: true,
     ...(resumeFrom !== undefined ? { resumeFrom } : {}),
     ...(resolved.contextWindow !== undefined ? { contextWindow: resolved.contextWindow } : {}),
-    // D2: the lsp_diagnostics tool rides the same extraTools list as MCP tools.
-    extraTools: lsp !== undefined ? [...mcp.extraTools, lsp.tool] : mcp.extraTools,
+    // D2/D4: lsp_diagnostics and plugin tools ride the same extraTools list as
+    // MCP tools — each absent by construction when no enabled entry exists.
+    extraTools: [...mcp.extraTools, ...(lsp !== undefined ? [lsp.tool] : []), ...plugins.extraTools],
     ...(config.fanOut?.perTurn !== undefined ? { fanOutCap: config.fanOut.perTurn } : {}),
     ...(toolHooks !== undefined ? { toolHooks } : {}),
     // C5 Stop hooks — same config section the TUI path carries.
@@ -1626,6 +1636,9 @@ async function cmdTask(opts: CliOptions): Promise<void> {
   // D2: same fail-closed-by-absence wiring as the chat surfaces — the task
   // runner gets lsp_diagnostics only when at least one server is enabled.
   const lsp = await startLspRegistry(config, cwd);
+  // D4: config-declared plugins — fail-soft loader; tools ride extraTools.
+  // The task runner never displays loader notes (MCP precedent).
+  const plugins = await loadPlugins(config, cwd);
   const toolHooks = chatToolHooks(config);
   const stopHooks = chatStopHooks(config);
   const skills = loadSkills(cwd);
@@ -1660,9 +1673,9 @@ async function cmdTask(opts: CliOptions): Promise<void> {
     log,
     permissions: [...config.permissions, ...persisted],
     ...(resolved.contextWindow !== undefined ? { contextWindow: resolved.contextWindow } : {}),
-    // D2: lsp_diagnostics rides the same extraTools channel as MCP tools —
-    // undefined when no server is enabled, so the tool is absent by construction.
-    extraTools: lsp !== undefined ? [...mcp.extraTools, lsp.tool] : mcp.extraTools,
+    // D2/D4: lsp_diagnostics and plugin tools ride the same extraTools channel
+    // as MCP tools — each absent by construction when no enabled entry exists.
+    extraTools: [...mcp.extraTools, ...(lsp !== undefined ? [lsp.tool] : []), ...plugins.extraTools],
     ...(config.fanOut?.perTurn !== undefined ? { fanOutCap: config.fanOut.perTurn } : {}),
     ...(toolHooks !== undefined ? { toolHooks } : {}),
     // C5 Stop hooks: the task session fires them at each completed continuation turn.

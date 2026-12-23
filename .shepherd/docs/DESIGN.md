@@ -283,6 +283,13 @@ present a plan before touching anything:
 3. **Every mode-enumerating surface names seatbelt honestly** — config validation accepts `"seatbelt"` (the error message names all three modes; `SANDBOX_KEYS` and the built-entry default unchanged), the CLI `--sandbox` flag accepts seatbelt (type, help, validation), the background-jobs guard names both non-local modes (`docker and seatbelt background jobs are out of scope`), and the runtime-stage guard generalizes (`docker and seatbelt cannot serve the loopback probe`). The config template's sandbox comment names all three modes. Defaults unchanged — gate stays docker, task-runner stays local, chat jobs stay local; seatbelt is always an explicit opt-in.
 4. **Documented limitations** — reads and exec stay allowed (toolchains need system + cache reads; with the network cut and write confinement, exfiltration and persistence are blocked, but captured output could echo secret content into logs — docker remains the mode for truly untrusted code). `network: none` cuts loopback too: Seatbelt cannot separate TCP bind from unix listen (both are `network-bind`, verified), so loopback-server workloads (mock servers, e2e probes) use `network: allow` or docker. The profile shape is closed — no per-command or user-editable profiles, no injection from config or command strings; the inline `-p` profile string only.
 
+**Plugin system (D4)** adds config-declared in-process plugin modules — local TypeScript/JavaScript files named in `plugins:` config whose default export contributes agent tools to every agent surface. Plugins ride the same `extraTools` channel as MCP and LSP tools; loading is fail-soft and the descriptor contract is validated strictly:
+
+1. **Types + config** (src/types.ts, src/config/index.ts) — `PluginSpec = { path: string; enabled?: boolean }` (`path` is the module file, workspace-relative or absolute; `enabled` defaults true; configured plugins are user-trusted, the mcpServers/lspServers trust model, and run in-process with the harness's full privileges — no in-process sandbox). `ShepherdConfig.plugins?: Record<string, PluginSpec>`. Config validation: `"plugins"` joins TOP_LEVEL_KEYS; `PLUGIN_SPEC_KEYS = { path, enabled }` (closed); each plugin name must match `[a-zA-Z0-9_-]+`, `path` is a required non-empty string, `enabled` an optional boolean — strict (unknown keys / invalid names rejected, the mcpServers precedent). No default changes — no `plugins:` key = zero behavior change.
+2. **Loader — fail-soft** (src/plugins/index.ts) — `loadPlugins(config, cwd)` iterates `config.plugins ?? {}` in config order and never throws (the MCP `startMcpServers` precedent): `enabled === false` → disabled note + skip; else resolve `path` against cwd (absolute passes through), `await import(pathToFileURL(abs).href)`, take the default export, validate the descriptor strictly (`{ tools: [...] }` closed keys; each tool `{ name, description, inputSchema?, execute }` closed keys; `name` matches `[a-zA-Z0-9_-]{1,64}` — rejected, never truncated), on success wrap each tool + a loaded note. ANY failure (missing module, import error, missing/invalid default export, descriptor or tool validation failure) → a failed-to-load note naming the plugin + the error, the plugin skipped, the run continues.
+3. **Tool wrapping — PluginTool → ToolExecutor** (src/plugins/index.ts) — `definition.input_schema = inputSchema ?? { type: "object" }` (the `strict` flag omitted — the plugin's own schema governs). The wrapped execute: eager `validateToolInput(schema, input)` — a non-null result returns the validation error as `is_error` WITHOUT calling the plugin's execute (the client-owns-validation precedent); else `await tool.execute(input)` in try/catch — a throw returns an attributed `is_error` (`plugin tool "<name>" (plugin "<pluginName>") failed: <message>`), never crashing the loop. Sync and async execute are both supported (the wrapper awaits either).
+4. **Wiring — three surfaces, precedence by order** (src/index.ts) — cmdChat, cmdChatPrint, and cmdTask each call `loadPlugins(config, cwd)` beside `startLspRegistry`; plugin tools append AFTER MCP and LSP in extraTools, so the existing first-wins dedup in src/chat/session.ts gives workspace > MCP > LSP > plugins with NO new collision code. Chat passes the plugin notes into the startup-notes channel (`mcpNotes: [...mcp.notes, ...plugins.notes]`); print mode and the task runner load plugins but never display notes (the MCP precedent). session.ts, planMode.ts, fixLoop.ts, taskRunner.ts, and tui.tsx are UNCHANGED — plugins ride extraTools and inherit workspace-wins collision handling, plan-mode exclusion by absence, and fix-loop/eval/internal-task-tool absence by construction (the D2 precedent).
+
 ## Decisions
 
 - **Block at the tool-policy seam, after hooks and before the permission gate** —
@@ -738,3 +745,28 @@ present a plan before touching anything:
   containing quotes would produce a malformed profile. Accepted:
   pathological, and docker mode has the same unescaped-mount parity;
   documented as a limitation.
+- **D4: plugin code runs in-process with full privileges** — the module's
+  top-level code executes at import (the same as spawning an MCP server),
+  and a plugin can read/write anything the harness can. Config-declaration
+  is the trust gate (user-trusted, the mcpServers/lspServers model); there
+  is no in-process sandbox in v1 — docker remains the isolation for truly
+  untrusted code. Documented in README.
+- **D4: a hanging execute stalls the turn** — v1 has no timeout on plugin
+  execute (the run_command tool has one; plugin execute does not).
+  Documented limitation — plugin authors keep executes fast; a stuck plugin
+  is the user's to fix.
+- **D4: silent precedence** — a plugin tool whose name collides with a
+  workspace/MCP/LSP tool name is silently dropped by the existing first-wins
+  dedup (src/chat/session.ts). The documented order (workspace > MCP > LSP >
+  plugins) is the feature; users control their names.
+- **D4: dynamic import caching** — re-importing the same plugin path within
+  one process returns the cached module. loadPlugins runs once per launch,
+  so this is fine; a mid-session config change would not re-load (hot reload
+  is out of scope).
+- **D4: descriptor strictness vs ergonomics** — unknown keys in the
+  descriptor or a tool entry are rejected with an honest note (typos must
+  not silently disable); plugin authors must use exactly the contract keys.
+- **D4: Anthropic tool-name constraints** — a plugin tool `name` must match
+  `[a-zA-Z0-9_-]{1,64}` and is validated at load (rejected with an honest
+  note, never truncated — truncation could create silent collisions);
+  over-length or invalid names fail the whole plugin (strict, fail-closed).

@@ -274,6 +274,35 @@ says `no diagnostics`. Chat, print mode, and `shepherd task` wire the tool whene
 server is enabled; the fix loop default-allows it like any file tool. The internal task tool and
 eval loops call the workspace tools directly and never get it — no registry is wired there.
 
+**Plugins:** `plugins` in `.shepherd.yaml` declares in-process plugin modules — local
+TypeScript/JavaScript files whose default export contributes agent tools to every agent
+surface (interactive chat, print mode, `shepherd task`):
+
+```yaml
+plugins:
+  greet:
+    path: "./plugins/greet.ts"   # required — the module file
+    # enabled: true             # false = configured but disabled
+```
+
+A plugin module default-exports a descriptor `{ tools: [...] }`; each tool is
+`{ name, description, execute }` with an optional `inputSchema` (defaults to
+`{ type: "object" }`). `name` must match `[a-zA-Z0-9_-]{1,64}` (rejected, never
+truncated); `description` is a non-empty string; `execute` may return a result or a
+Promise (the wrapper awaits either). Input is validated eagerly against the declared
+schema — a violating input becomes an `is_error` result without calling `execute`, and a
+thrown `execute` becomes an attributed `is_error` result instead of crashing the loop.
+Loading is fail-soft: a missing, broken, or invalid plugin becomes an honest note and is
+skipped (the others still load), never fatal.
+
+Trust model: config-declared plugins are **user-trusted** — the same model as
+`mcpServers`/`lspServers` (the user installs and configures them; Shepherd only loads what
+is named — no auto-discovery). They run **in-process with the harness's full privileges**
+(a documented limitation; there is no in-process sandbox in v1 — docker remains the
+isolation for truly untrusted code). A hanging plugin `execute` stalls the turn (no timeout
+in v1 — keep executes fast). Collision precedence is the existing first-wins dedup:
+workspace tools beat MCP, MCP beats LSP, LSP beats plugins.
+
 One-shot, no TTY required:
 
 ```sh
