@@ -1453,6 +1453,10 @@ async function cmdChat(opts: CliOptions): Promise<void> {
     // Docs-driven enforcement (R3/R7): the mandate + write policy reach every
     // session the TUI builds (fresh and resumed alike).
     ...(config.docs !== undefined ? { docs: config.docs } : {}),
+    // C8 cost tracking: pricing (config `pricing:`) is the ONLY source of the
+    // /cost dollar estimates — reaches every session the TUI builds; print
+    // mode and the task runner pass none (tokens only, R5).
+    ...(config.pricing !== undefined ? { pricing: config.pricing } : {}),
     // Background jobs (C4): one registry per chat process.
     jobs,
     // C7: interactive rewind checkpoints — only the chat TUI enables them

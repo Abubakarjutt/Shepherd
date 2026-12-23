@@ -16,6 +16,7 @@ import type {
   DocsConfig,
   HookEntry,
   McpServerConfig,
+  ModelPricing,
   PermissionRule,
   ProviderEntryConfig,
   RuntimeProbe,
@@ -59,6 +60,7 @@ const TOP_LEVEL_KEYS = new Set([
   "providers",
   "defaultProvider",
   "defaultModel",
+  "pricing",
   "mcpServers",
 ]);
 const GATE_KEYS = new Set(["tests", "lint", "typecheck", "build", "advanced", "security", "coverage", "aiReview", "runtime"]);
@@ -84,6 +86,8 @@ const DOCS_KEYS = new Set(["enabled", "dir", "require"]);
 const FANOUT_KEYS = new Set(["perTurn"]);
 const PERMISSION_KEYS = new Set(["action", "resource", "effect"]);
 const PROVIDER_KEYS = new Set(["apiKeyEnv", "baseUrl", "kind", "model", "contextWindow"]);
+/** C8: closed pricing record per model id — USD per million tokens. */
+const PRICING_KEYS = new Set(["inputPerMTok", "outputPerMTok", "cacheReadPerMTok", "cacheWritePerMTok"]);
 const MCP_SERVER_KEYS = new Set(["command", "args", "env", "timeoutMs", "enabled"]);
 const COMMAND_GATES = ["tests", "lint", "typecheck", "build", "advanced"] as const;
 
@@ -119,6 +123,26 @@ function optNumber(obj: Record<string, unknown>, key: string, path: string): num
   if (v === undefined) return undefined;
   if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) {
     throw new ConfigError(`${path}.${key}: expected a positive number`);
+  }
+  return v;
+}
+
+/**
+ * C8: pricing values — finite numbers ≥ 0 (USD per million tokens; 0 = free,
+ * e.g. local models). optNumber rejects ≤ 0, so the pricing section carries
+ * its own validation; `required` distinguishes the mandatory input/output
+ * fields from the optional cache fields.
+ */
+function pricingNumber(obj: Record<string, unknown>, key: string, path: string, required: boolean): number | undefined {
+  const v = obj[key];
+  if (v === undefined) {
+    if (required) {
+      throw new ConfigError(`${path}.${key}: required (USD per million tokens)`);
+    }
+    return undefined;
+  }
+  if (typeof v !== "number" || !Number.isFinite(v) || v < 0) {
+    throw new ConfigError(`${path}.${key}: expected a finite number ≥ 0 (got ${String(v)})`);
   }
   return v;
 }
@@ -804,6 +828,28 @@ export function validateConfig(raw: Record<string, unknown>, path = "<config>"):
     config.defaultModel = reqString(raw, "defaultModel", path);
   }
 
+  // pricing (C8) — per-model USD-per-million-token prices: the ONLY source of
+  // the dollar estimates /cost renders. Fail-closed like every other section:
+  // closed record (PRICING_KEYS), finite numbers ≥ 0, unknown keys rejected.
+  if (raw.pricing !== undefined) {
+    const pricing = asMapping(raw.pricing, `${path}:pricing`);
+    const out: Record<string, ModelPricing> = {};
+    for (const [model, spec] of Object.entries(pricing)) {
+      const p = `${path}:pricing.${model}`;
+      const rec = asMapping(spec, p);
+      assertKeys(rec, PRICING_KEYS, p);
+      const inputPerMTok = pricingNumber(rec, "inputPerMTok", p, true);
+      const outputPerMTok = pricingNumber(rec, "outputPerMTok", p, true);
+      const cacheReadPerMTok = pricingNumber(rec, "cacheReadPerMTok", p, false);
+      const cacheWritePerMTok = pricingNumber(rec, "cacheWritePerMTok", p, false);
+      const entry: ModelPricing = { inputPerMTok: inputPerMTok as number, outputPerMTok: outputPerMTok as number };
+      if (cacheReadPerMTok !== undefined) entry.cacheReadPerMTok = cacheReadPerMTok;
+      if (cacheWritePerMTok !== undefined) entry.cacheWritePerMTok = cacheWritePerMTok;
+      out[model] = entry;
+    }
+    config.pricing = out;
+  }
+
   // defaultProvider must reference a configured provider — a dangling name is
   // a loud misconfiguration, not a silent fallback.
   if (config.defaultProvider !== undefined && config.providers[config.defaultProvider] === undefined) {
@@ -943,6 +989,19 @@ providers:
   #   # apiKeyEnv: OMLX_API_KEY   # optional Bearer auth — enforced only when set
 defaultProvider: anthropic
 defaultModel: claude-opus-5-5    # Shepherd's default fix model — for kind: openai, the model id your server lists
+
+# pricing:               # C8 — per-model USD per million tokens; the ONLY
+#                        # source of the dollar estimates \`/cost\` renders.
+#                        # No built-in price table ships — prices change, so
+#                        # verify against your provider's current pricing.
+#                        # Values ≥ 0 (0 = free/local); unpriced models show
+#                        # tokens only ("not priced").
+#   claude-opus-5-5:
+#     inputPerMTok: 15        # required — USD per million input tokens
+#     outputPerMTok: 75       # required — USD per million output tokens
+#     cacheReadPerMTok: 1.5   # optional — without a cache price, cache tokens
+#     cacheWritePerMTok: 18.75 # optional   are reported but excluded from the
+#                             # estimate, and /cost states the exclusion
 
 # mcpServers:               # MCP servers (stdio JSON-RPC) — their tools join \`shepherd chat\`
 #   filesystem:

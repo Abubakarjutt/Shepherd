@@ -98,6 +98,22 @@
     selection + system marker item, idle-only dispatch, help text + hints) →
     src/index.ts (loadResume carries checkpoints, cmdChat → launchChat
     `checkpoints: true` — print mode and the task runner never enable).
+13. **C8 cost tracking** — src/chat/cost.ts (`UsageLedger` — keyed by the
+    provider's CURRENT model string so a /model hot-swap starts a separate
+    entry, `note` clamps missing/negative/non-finite counts to 0 (never
+    throws), `entries()` copies in first-seen order; `estimateModelCost` —
+    priced components only, cache tokens excluded + flagged when no cache
+    price is configured, unpriced model → `estimate: null`; `formatTokenCount`
+    / `formatCost` / `costReportLines` pure never-throws formatters) →
+    src/types.ts + src/config/index.ts (`ModelPricing`, closed `pricing:`
+    record — `inputPerMTok`/`outputPerMTok` required, cache fields optional,
+    finite ≥ 0 with 0 = free/local legal, unknown fields → ConfigError,
+    commented template example) → src/chat/session.ts (`pricing` option,
+    `recordUsage` feeds the ledger every step, `costUsage()` pairs tokens with
+    estimates, `reset()` PRESERVES the ledger — billing is fact) →
+    src/chat/tui.tsx (`/cost` system item, hint + help entries) → src/index.ts
+    (cmdChat → launchChat wires `pricing` — print mode and the task runner
+    never wire it, so their sessions report tokens only).
 
 ## Test Plan
 
@@ -216,6 +232,25 @@
   compaction-interaction rewind), resume rehydration respects the cap with
   tamper isolation, and non-enabled sessions never capture (their logs carry
   no checkpoint/rewind events). MockProvider only; isolated homeDir.
+- tests/cost.test.ts — ledger accumulation (multiple steps per model,
+  per-model keying across a /model hot-swap via setProvider, first-seen
+  order, malformed-usage clamping — missing/negative/NaN/Infinity fields → 0,
+  entries() copy isolation), estimate math (priced components exact, cache
+  tokens excluded + flagged without a cache price and counted with one, zero
+  cache never flags, free 0 pricing legal), formatting helpers (999 / 1.2k /
+  3.4M token counts with the 999999→1000k boundary; ≥$1 2-decimals vs <$1
+  up-to-4-decimals with trailing-zero stripping; invalid → "0"/"$0.00"),
+  costReportLines shapes (empty ledger message, priced row + totals, unpriced
+  "not priced" + pricing-status note, explicit cache-exclusion note, mixed
+  rows summing priced estimates only), config pricing validation (valid parse
+  — required + optional cache fields + zero = free, fail-closed ConfigError —
+  unknown field, non-number, negative, non-finite, missing required, section
+  or entry not a mapping; template comment; YAML round-trip through loadConfig),
+  and session wiring (MockProvider usage grows the ledger across sends,
+  costUsage() structure + estimate + cacheExcluded flag, reset() PRESERVES the
+  ledger, pricing option reaches the session, tokens-only shape when pricing
+  is unset). MockProvider only; zero live API calls; no loadSkills surface,
+  so no isolated homeDir needed.
 
 ## Completion Criteria
 
@@ -243,3 +278,7 @@
 - The C7 PR passes the shepherd-gate check with verdict pass against spec
   checkpoints loaded from the base ref (acceptance checks A1–A6: full
   `bun run test` + typecheck green, mock providers only, zero live API calls).
+- The C8 PR passes the shepherd-gate check with verdict pass against spec
+  cost-tracking loaded from the base ref (acceptance checks A1–A6: full
+  `bun run test` + typecheck green, mock providers only, zero live API calls,
+  docs carry the C8 blocks).

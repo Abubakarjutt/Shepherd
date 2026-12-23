@@ -71,7 +71,7 @@ import type { Instance } from "ink";
 import stringWidth from "string-width";
 import wrapAnsi from "wrap-ansi";
 import type Anthropic from "@anthropic-ai/sdk";
-import type { ApprovalRequest, DocsConfig, HookEntry, PermissionMode, PermissionRule, QuestionRequest, SessionEvent } from "../types";
+import type { ApprovalRequest, DocsConfig, HookEntry, ModelPricing, PermissionMode, PermissionRule, QuestionRequest, SessionEvent } from "../types";
 import type { Provider } from "../providers";
 import type { ToolExecutor } from "../tools";
 import { ChatSession } from "./session";
@@ -83,6 +83,7 @@ import { loadMemory, rememberFact, memoryFilePath, MEMORY_MAX_CHARS } from "./me
 import { listSessions, loadSession } from "./persistence";
 import type { SessionSummary } from "./persistence";
 import type { CheckpointEntry } from "./checkpoints";
+import { costReportLines } from "./cost";
 import { appendPermissionRule, loadPermissionRules, permissionsFilePath, ruleForApproval } from "../permissions/store";
 import { cyclePermissionMode } from "../permissions/policy";
 import { CLEAR_START_FRACTION, SUMMARIZE_THRESHOLD_FRACTION } from "./compaction";
@@ -155,6 +156,13 @@ export interface ChatLaunchOptions {
    * after waitUntilExit(). When absent, background jobs fail closed.
    */
   jobs?: BackgroundJobRegistry;
+  /**
+   * C8: per-model pricing (config `pricing:` — USD per million tokens), the
+   * ONLY source of the dollar estimates /cost renders. Shared by every
+   * session the TUI builds (fresh AND resumed alike); print mode and the task
+   * runner pass none — their sessions report tokens only ("not priced").
+   */
+  pricing?: Record<string, ModelPricing>;
 }
 
 type ViewItem = {
@@ -179,6 +187,7 @@ const BUILTIN_HINTS: ReadonlyArray<[string, string]> = [
   ["/resume", "list saved sessions"],
   ["/checkpoints", "list rewind checkpoints"],
   ["/rewind", "restore an earlier state"],
+  ["/cost", "token usage + cost estimate"],
   ["/skills", "list available skills"],
   ["/remember", "remember a workspace fact"],
   ["/permissions", "show mode + rules"],
@@ -198,6 +207,7 @@ const HELP_TEXT =
   "  /resume <n|id>   resume a saved session (number from /resume, or session id)\n" +
   "  /checkpoints     list rewind checkpoints (captured before every turn)\n" +
   "  /rewind <n>      restore checkpoint n — history returns to that point\n" +
+  "  /cost            token usage per model + dollar estimate (from the pricing: config — no built-in price table)\n" +
   "  /skills          list skills (builtin, workspace, Claude Code ~/.claude/skills)\n" +
   "  /remember        show workspace memory (.shepherd/memory.md)\n" +
   "  /remember <fact> append a dated fact — injected into every session\n" +
@@ -899,6 +909,18 @@ export function ChatApp({
       return;
     }
 
+    // /cost — C8: per-model token usage + dollar estimates (ONLY from the
+    // config pricing: table — the harness never invents prices). Read-only
+    // display; the handler runs only when idle (submit() is busy/pending-gated).
+    if (text === "/cost") {
+      const lines = costReportLines(session.costUsage());
+      setItems((prev) => [
+        ...prev,
+        nextItem("system", `cost (this session — process-local, survives /clear):\n${lines.join("\n")}`),
+      ]);
+      return;
+    }
+
     // /skills — list skills from every source (builtin, workspace, Claude Code)
     if (text === "/skills") {
       if (skills.length === 0) {
@@ -1582,6 +1604,9 @@ export function launchChat(options: ChatLaunchOptions): Instance {
       ...(options.stopHooks !== undefined ? { stopHooks: options.stopHooks } : {}),
       ...(options.docs !== undefined ? { docs: options.docs } : {}),
       ...(options.jobs !== undefined ? { jobs: options.jobs } : {}),
+      // C8: pricing reaches every session the TUI builds (fresh AND resumed
+      // alike) — print mode and the task runner never pass it.
+      ...(options.pricing !== undefined ? { pricing: options.pricing } : {}),
       // C7: the interactive chat enables checkpoints for every session it
       // builds — fresh AND resumed alike (the resumed store rehydrates).
       ...(options.checkpoints === true ? { checkpoints: true } : {}),
