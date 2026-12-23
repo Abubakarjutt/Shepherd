@@ -501,4 +501,11 @@ export interface ShepherdConfig {
   pricing?: Record<string, ModelPricing>;
   /** MCP servers (M6) exposed to the interactive chat surface as tools. */
   mcpServers?: Record<string, McpServerConfig>;
+  /**
+   * C11: notifications — optional terminal bell (`\x07`) and/or an external
+   * command invoked with hooks-shaped JSON on stdin when approval is needed, a
+   * turn completes, or a background job finishes. Interactive chat only;
+   * unconfigured = inactive by absence. Inform-only: exit codes never decide.
+   */
+  notifications?: { bell?: boolean; command?: string };
 }

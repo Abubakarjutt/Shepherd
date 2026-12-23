@@ -252,6 +252,14 @@ present a plan before touching anything:
 4. **Per-surface error routing** (src/index.ts, src/chat/taskRunner.ts) — the TUI surfaces `MentionError` through the existing runTurn catch as an error item (the typed text stays echoed). Print catches it around `session.send`, logs `mention error: <message>`, and exits with the config-error code. The task runner returns a needs-human result naming the failing token — the session stays resumable for inspection.
 5. **Hints + Tab completion** (src/chat/tui.tsx) — while idle, when the input's last token starts with `@`, the hint slot shows up to 6 prefix-matched workspace files from `listMentionCandidates`: `git ls-files --cached --others --exclude-standard` inside a repo (ignored files never hint), falling back to a bounded sorted walk (noise dirs skipped, 500 cap) outside one. The list is cached per mention episode and cleared at turn start; lone Tab replaces the trailing token with the first candidate (keeping the `@`, so the result stays a mention); the slash and mention hint sets are mutually exclusive by construction.
 
+**Notifications (C11)** signal the user when the interactive chat needs them: approval prompts, completed turns, and finished background jobs each fire one event through an optional notifier built from the `notifications:` config section (terminal bell + external command). Inform-only — exit codes are never interpreted, and no failure may kill a turn, a job, or the chat:
+
+1. **Closed config record** (src/config/index.ts, src/types.ts) — `notifications: { bell?: boolean; command?: string }` validates fail-closed like every other section: unknown keys → ConfigError (`NOTIFICATION_KEYS`), `bell` must be a boolean, `command` must be a string non-empty after trim (the value is preserved verbatim — trim is validation, not mutation). A missing section → undefined; an empty section is valid but inactive. The config template is unchanged — notifications is optional UX.
+2. **Inform-only notifier** (src/chat/notify.ts) — `createNotifier(section, host)` returns `undefined` when the section is absent or carries neither effect (inactive by absence — sessions hold no notifier at all). The bell writes `\x07` through an injectable `write` seam (default `process.stdout.write`); the command spawns detached (`sh -c`, own process group) with hooks-shaped JSON `{...event, cwd}` on stdin — the `event` key at top level, the same shape family the hooks engine uses — stdout/stderr ignored, exit codes never interpreted and never awaited. Spawn/write failures surface through an injectable `log` seam; the notifier never throws.
+3. **Session seams** (src/chat/session.ts) — `ChatSessionOptions.notify` wraps the approval seam so `{event:"approval-needed", tool, resource}` fires BEFORE the prompt is presented; the wrapped seam is forwarded to subagent task tools as-is, so delegate and plan approvals notify too. `send()` fires `{event:"turn-complete", status}` right before the return, for every terminal status except `"interrupted"` (a user-steered interrupt means the user is right there). Every session-side notify call is wrapped defensively — a throwing notifier can never kill a turn or an approval.
+4. **Job completion** (src/chat/jobs.ts) — `BackgroundJobRegistryOptions.onJobFinished` fires ONCE after the status transition, the `finishedAt` stamp, and pruning: natural completion (`"completed"` + exit code) and kill (`"killed"`, exitCode null) both converge in the single exit-watcher resolution (dispose's kills too). A throwing callback never skips pruning and never escapes the watcher.
+5. **Wiring — interactive chat only** (src/index.ts, src/chat/tui.tsx) — cmdChat builds the notifier from `config.notifications` (cwd + log) and forwards it through `ChatLaunchOptions.notify` to every session the TUI builds, fresh AND resumed alike; the registry's `onJobFinished` adapts the finished-job snapshot into the `job-complete` event. cmdChatPrint and the task runner never wire notify (absent by construction — the C4 precedent); no new TUI surface, no SessionEvent/persistence changes, no new tool schemas, plan-mode allowlist unchanged.
+
 ## Decisions
 
 - **Block at the tool-policy seam, after hooks and before the permission gate** —
@@ -451,6 +459,25 @@ present a plan before touching anything:
   vendored files never hint; a non-git workspace falls back to a bounded walk
   with noise dirs skipped. Hint staleness mid-session is accepted as a
   convenience cost — resolution is authoritative and never stale.
+- **C11: inform-only, never decides** — notifications announce; they never gate.
+  A command's exit code is never interpreted, a failing notifier never kills a
+  turn or an approval, and the bell is one `\x07`. This is the opposite of
+  hooks: the same stdin shape family, the inverse authority.
+- **C11: hooks-shaped stdin** — the command receives `JSON.stringify({...event, cwd})`
+  with the `event` key at top level, mirroring the hooks engine's contract: one
+  shape, two consumers, no second protocol to document or parse.
+- **C11: interrupted does not notify** — a user-steered interrupt means the user
+  is right there; `turn-complete` fires for every other terminal status,
+  including the final result after plan-approved consumption. The signal stays
+  honest: it announces turns the user did not personally end.
+- **C11: interactive-chat-only wiring** — print and task runs are unattended by
+  design; a bell or desktop command there would fire with nobody to receive it.
+  cmdChat is the only surface that builds a notifier (the C4 jobs precedent),
+  and the seams stay injectable so tests exercise them without a TTY.
+- **C11: exactly-once job completion** — `onJobFinished` fires inside the single
+  exit-watcher resolution after the status transition, the `finishedAt` stamp,
+  and pruning: completed and killed converge, dispose's kills converge, and the
+  callback can neither fire twice nor skip pruning.
 
 ## Risks
 
@@ -590,3 +617,15 @@ present a plan before touching anything:
   from hints until the next episode clears the cached list. Accepted: hints
   are capped at 6 and convenience-only — resolution is authoritative and
   never stale, so a missing hint costs discovery, not correctness.
+- **C11: bell during ink rendering** — `\x07` writes interleave with TUI frames.
+  Mitigated: terminals render the bell independent of the frame buffer, and the
+  write seam keeps it testable.
+- **C11: command spawns during dispose** — killed-job notifications fire while
+  the chat is shutting down. Accepted: detached fire-and-forget; the exit path
+  never awaits them.
+- **C11: notification spam on busy sessions** — every approval and every
+  completed turn notifies. Accepted: inform-only and user-configured; rate
+  limiting is out of scope.
+- **C11: JSON payload drift** — the hooks-shaped stdin contract is inform-only;
+  user commands parse it at their own risk. Mitigated: the shape is documented
+  in the README and pinned by tests.

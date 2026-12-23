@@ -151,6 +151,11 @@ shepherd gate                   # runs the gates, prints the verdict
   files git would show (ignored files never hint), falling back to a bounded walk outside a
   git repo. Mentions expand on every surface that sends through the session — typed turns,
   steering, skills, MCP prompts, `--print`, and task goals.
+- **Notifications:** configure `notifications:` (bell + command) and the interactive chat
+  signals you when approval is needed, a turn completes, or a background job finishes —
+  `\x07` through the terminal and/or a detached command fed hooks-shaped JSON on stdin.
+  Inform-only: exit codes never decide anything, a failing notifier never kills a turn,
+  and interrupted turns never notify. `--print` and `shepherd task` never wire one.
 - **Guards:** every message gets one bounded agent turn — repeated-tool-call detection, a
   400k-token budget, and a 15-minute wall clock — the same guard machinery the gate fix loop
   uses.
@@ -326,6 +331,24 @@ pricing:
     cacheReadPerMTok: 1.5
     cacheWritePerMTok: 18.75
 ```
+
+**Notifications (`notifications:`).** Optional signals for the interactive chat — when
+approval is needed, a turn completes, or a background job finishes:
+
+```yaml
+notifications:
+  bell: true
+  command: "notify-send shepherd \"turn finished\""
+```
+
+`bell` writes `\x07` to the terminal; `command` runs detached (`sh -c`, own process
+group) with hooks-shaped JSON on stdin — `{"event": …, "cwd": …}` with the event key
+at top level (`approval-needed` carries `tool` + `resource`; `turn-complete` carries
+`status`; `job-complete` carries `id`, `command`, `status`, `exitCode`). Exit codes are
+never interpreted — notifications inform, they never decide — and a failing command is
+logged, never fatal. Both fields are optional and unknown fields are rejected; an empty
+section is valid but inactive. Interrupted turns never notify, and `--print` /
+`shepherd task` never wire a notifier (unattended runs have nobody to notify).
 
 For chat that works from **any directory**, put the provider block in `~/.shepherd.yaml`
 (`shepherd init --global`) — it is the fallback whenever the current directory has no

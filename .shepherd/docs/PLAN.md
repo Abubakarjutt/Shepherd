@@ -154,6 +154,33 @@
     .shepherd/docs/DESIGN.md + .shepherd/docs/PLAN.md (C10 blocks). No new
     config keys, no SessionEvent/persistence changes, plan-mode allowlist
     unchanged.
+16. **C11 notifications** — src/chat/notify.ts (`NotifyEvent` union —
+    approval-needed {tool, resource} / turn-complete {status} / job-complete
+    {id, command, status, exitCode}; `createNotifier(section, host)` returns
+    undefined when the section is absent or carries neither effect — inactive
+    by absence; bell writes `\x07` through an injectable write seam, command
+    spawns detached `sh -c` (own process group) with hooks-shaped JSON
+    `{...event, cwd}` on stdin — event key at top level, stdout/stderr ignored,
+    exit codes never interpreted or awaited; injectable log seam; never throws)
+    → src/config/index.ts + src/types.ts (`notifications: { bell?: boolean;
+    command?: string }` closed record NOTIFICATION_KEYS — bell boolean, command
+    non-empty after trim, unknown → ConfigError, missing → undefined, empty
+    section valid-but-inactive; config template unchanged) →
+    src/chat/session.ts (`ChatSessionOptions.notify`; approval wrap fires
+    approval-needed BEFORE the prompt — the wrapped seam is forwarded to
+    subagent task tools as-is; `send()` fires turn-complete for every status
+    except "interrupted"; defensive notifySafe wraps) → src/chat/jobs.ts
+    (`onJobFinished` fires ONCE after the finishedAt stamp + prune — completed
+    and killed converge; defensive) → src/index.ts + src/chat/tui.tsx (cmdChat
+    builds the notifier from config, `ChatLaunchOptions.notify` forwards to
+    every session fresh AND resumed, registry onJobFinished adapts the
+    snapshot; print/task never wire — inactive by absence; no new TUI surface)
+    → tests/notifications.test.ts (config validation, notifier units with real
+    `cat >` spawns, session seams, job callbacks, task-runner smoke —
+    MockProvider + tmpdir fixtures only, zero live API calls) → README.md +
+    .shepherd/docs/DESIGN.md + .shepherd/docs/PLAN.md (C11 blocks). No
+    SessionEvent/persistence changes, plan-mode allowlist unchanged, no new
+    tool schemas.
 
 ## Test Plan
 
@@ -348,3 +375,7 @@
   at-mentions loaded from the base ref (acceptance checks A1–A6: full
   `bun run test` + typecheck green, local git/tmpdir fixtures only — zero
   live API calls, docs carry the C10 blocks).
+- The C11 PR passes the shepherd-gate check with verdict pass against spec
+  notifications loaded from the base ref (acceptance checks A1–A6: full
+  `bun run test` + typecheck green, MockProvider + tmpdir fixtures only —
+  zero live API calls, docs carry the C11 blocks).

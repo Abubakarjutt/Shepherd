@@ -20,6 +20,7 @@ import type { CheckpointEntry } from "./chat/checkpoints";
 import { loadSkills } from "./chat/skills";
 import { countIssues, lintSkills } from "./chat/skillLint";
 import { BackgroundJobRegistry } from "./chat/jobs";
+import { createNotifier } from "./chat/notify";
 import { ABLATION_BAR, ablateFile } from "./chat/proseAblate";
 import { MentionError } from "./chat/mentions";
 import {
@@ -1446,7 +1447,22 @@ async function cmdChat(opts: CliOptions): Promise<void> {
   // fresh and resumed sessions share it; disposed when the TUI exits. session.ts
   // stays a dynamic import (gate-path speed), so CHAT_SANDBOX comes through it.
   const { CHAT_SANDBOX } = await import("./chat/session");
-  const jobs = new BackgroundJobRegistry({ cwd, sandbox: CHAT_SANDBOX });
+  // C11 notifications: bell + command from config `notifications:` — the
+  // interactive chat is the ONLY surface that builds a notifier (print/task
+  // never wire it: inactive by absence). The registry's onJobFinished adapts
+  // the finished-job snapshot into the job-complete event; the notifier is
+  // inform-only and never throws, so neither seam can kill the chat.
+  const notifier = createNotifier(config.notifications, { cwd, log });
+  const jobs = new BackgroundJobRegistry({
+    cwd,
+    sandbox: CHAT_SANDBOX,
+    ...(notifier !== undefined
+      ? {
+          onJobFinished: (job) =>
+            notifier({ event: "job-complete", id: job.id, command: job.command, status: job.status, exitCode: job.exitCode }),
+        }
+      : {}),
+  });
   const { launchChat } = await import("./chat/tui");
   const toolHooks = chatToolHooks(config);
   const stopHooks = chatStopHooks(config);
@@ -1476,6 +1492,10 @@ async function cmdChat(opts: CliOptions): Promise<void> {
     // /cost dollar estimates — reaches every session the TUI builds; print
     // mode and the task runner pass none (tokens only, R5).
     ...(config.pricing !== undefined ? { pricing: config.pricing } : {}),
+    // C11 notifications: every session the TUI builds (fresh AND resumed) carries
+    // the notifier — approval-needed fires before the prompt, turn-complete at
+    // settle. Print mode and the task runner pass none (inactive by absence).
+    ...(notifier !== undefined ? { notify: notifier } : {}),
     // Background jobs (C4): one registry per chat process.
     jobs,
     // C7: interactive rewind checkpoints — only the chat TUI enables them
