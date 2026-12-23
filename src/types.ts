@@ -381,6 +381,19 @@ export interface LspServerConfig {
   enabled?: boolean;
 }
 
+/** One `plugins` entry (D4): an in-process plugin module whose default export
+ *  contributes agent tools. Configured plugins are user-trusted — the same model
+ *  as mcpServers/lspServers: the user installs and configures them, Shepherd
+ *  only loads what is named — and they run in-process with the harness's full
+ *  privileges (no in-process sandbox; docker remains the isolation for truly
+ *  untrusted code). */
+export interface PluginSpec {
+  /** Plugin module file — workspace-relative or absolute. */
+  path: string;
+  /** Default true — false keeps the entry configured but disabled. */
+  enabled?: boolean;
+}
+
 // ── Config (.shepherd.yaml) ──────────────────────────────────────────────
 
 /** Readiness probe — how the runtime gate knows the launched app is up.
@@ -535,6 +548,14 @@ export interface ShepherdConfig {
    * (or all-disabled) = the tool is absent by construction (fail-closed).
    */
   lspServers?: Record<string, LspServerConfig>;
+  /**
+   * D4: config-declared in-process plugin modules contributing agent tools —
+   * their tools ride the same extraTools channel as MCP/LSP (precedence
+   * workspace > MCP > LSP > plugins). Unconfigured (or all-disabled) = the tools
+   * are absent by construction (fail-closed). User-trusted: plugins run
+   * in-process with the harness's full privileges (no in-process sandbox).
+   */
+  plugins?: Record<string, PluginSpec>;
   /**
    * C11: notifications — optional terminal bell (`\x07`) and/or an external
    * command invoked with hooks-shaped JSON on stdin when approval is needed, a

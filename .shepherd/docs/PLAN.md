@@ -260,6 +260,31 @@
     accepted) → README.md + .shepherd/docs/DESIGN.md + .shepherd/docs/PLAN.md
     (D3 blocks). Defaults unchanged — gate stays docker, task-runner stays
     local, chat jobs stay local; seatbelt is always explicit opt-in.
+20. **D4 plugin system** — src/types.ts (`PluginSpec = { path: string; enabled?:
+    boolean }` + doc comment — user-trusted, in-process full privileges;
+    `ShepherdConfig.plugins?: Record<string, PluginSpec>`) → src/plugins/index.ts
+    (NEW — `PluginTool` + `PluginDescriptor` types; `loadPlugins(config, cwd)`
+    fail-soft loader: iterate config.plugins in order, `enabled: false` → note +
+    skip, resolve path + dynamic import + strict descriptor/tool validation
+    (closed keys, `[a-zA-Z0-9_-]{1,64}` name) + wrap tools + loaded note, ANY
+    failure → failed-to-load note naming the plugin, never throws;
+    `wrapPluginTool` → ToolExecutor with eager validateToolInput (is_error
+    WITHOUT calling execute) + try/catch attributed execute, input_schema defaults
+    `{ type: "object" }`) → src/config/index.ts (`"plugins"` joins TOP_LEVEL_KEYS,
+    PLUGIN_SPEC_KEYS closed, name pattern + required non-empty path + optional
+    enabled boolean, template comment) → src/index.ts (all three surfaces call
+    loadPlugins beside startLspRegistry; extraTools append AFTER MCP + LSP for
+    workspace > MCP > LSP > plugins precedence; chat joins plugin notes into
+    mcpNotes, print/task never display notes) → tests/plugins.test.ts (fresh tmpdir
+    fixtures per writing test — valid load + wrapped execute returns the plugin's
+    content, disabled note, missing module, invalid descriptor, invalid tool name
+    failing the whole plugin, eager validation short-circuit, thrown execute
+    attributed, async execute, inputSchema default, multiple-plugin order,
+    no-plugins absent; zero live API calls) → tests/config.test.ts (plugins parse
+    + fail-closed rejects) → README.md + .shepherd/docs/DESIGN.md +
+    .shepherd/docs/PLAN.md (D4 blocks). Defaults unchanged — no `plugins:` key =
+    zero behavior change; the fix loop, eval loops, and the internal task tool never
+    wire plugins (absent by construction, the D2 precedent).
 
 ## Test Plan
 
@@ -472,3 +497,7 @@
   `bun run test` + typecheck green, pure profile tests platform-independent +
   macOS-gated execution tests with fresh tmpdir fixtures per writing test —
   zero live API calls, defaults unchanged, docs carry the D3 blocks).
+- The D4 PR passes the shepherd-gate check with verdict pass against spec
+  plugin-system loaded from the base ref (acceptance checks A1–A6: full
+  `bun run test` + typecheck green, fresh tmpdir plugin fixtures per writing
+  test — zero live API calls, defaults unchanged, docs carry the D4 blocks).

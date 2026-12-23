@@ -19,6 +19,7 @@ import type {
   McpServerConfig,
   ModelPricing,
   PermissionRule,
+  PluginSpec,
   ProviderEntryConfig,
   RuntimeProbe,
   RuntimeReadyProbe,
@@ -64,6 +65,7 @@ const TOP_LEVEL_KEYS = new Set([
   "pricing",
   "mcpServers",
   "lspServers",
+  "plugins",
   "notifications",
 ]);
 const GATE_KEYS = new Set(["tests", "lint", "typecheck", "build", "advanced", "security", "coverage", "aiReview", "runtime"]);
@@ -95,6 +97,9 @@ const MCP_SERVER_KEYS = new Set(["command", "args", "env", "timeoutMs", "enabled
 /** D2: closed lspServers record — `extensions` is REQUIRED (a server that
  *  claims no extension is never routed; routing it silently would be a lie). */
 const LSP_SERVER_KEYS = new Set(["command", "args", "env", "extensions", "languageId", "timeoutMs", "enabled"]);
+/** D4: closed plugins record — `path` REQUIRED (the module file), `enabled`
+ *  optional (default true). A plugin with no path is never loadable. */
+const PLUGIN_SPEC_KEYS = new Set(["path", "enabled"]);
 /** C11: closed notifications record — bell + command, both optional. */
 const NOTIFICATION_KEYS = new Set(["bell", "command"]);
 const COMMAND_GATES = ["tests", "lint", "typecheck", "build", "advanced"] as const;
@@ -888,6 +893,35 @@ export function validateConfig(raw: Record<string, unknown>, path = "<config>"):
     config.lspServers = out;
   }
 
+  // plugins (D4) — config-declared in-process plugin modules contributing agent
+  // tools. Fail-closed like every other section: closed record (PLUGIN_SPEC_KEYS),
+  // name pattern, path required non-empty string, enabled optional boolean,
+  // unknown keys rejected. Absent (or all-disabled) = no plugin tools by
+  // construction (fail-closed). User-trusted: plugins run in-process with the
+  // harness's full privileges (no in-process sandbox).
+  if (raw.plugins !== undefined) {
+    const plugins = asMapping(raw.plugins, `${path}:plugins`);
+    const out: Record<string, PluginSpec> = {};
+    for (const [name, spec] of Object.entries(plugins)) {
+      const p = `${path}:plugins.${name}`;
+      if (!/^[a-zA-Z0-9_-]+$/.test(name)) {
+        throw new ConfigError(`${p}: plugin name must match [a-zA-Z0-9_-]+ (got "${name}")`);
+      }
+      const rec = asMapping(spec, p);
+      assertKeys(rec, PLUGIN_SPEC_KEYS, p);
+      const pluginPath = reqString(rec, "path", p);
+      let enabled: boolean | undefined;
+      if (rec["enabled"] !== undefined) {
+        if (typeof rec["enabled"] !== "boolean") throw new ConfigError(`${p}:enabled: expected a boolean`);
+        enabled = rec["enabled"] as boolean;
+      }
+      const entry: PluginSpec = { path: pluginPath };
+      if (enabled !== undefined) entry.enabled = enabled;
+      out[name] = entry;
+    }
+    config.plugins = out;
+  }
+
   if (raw.defaultProvider !== undefined) {
     config.defaultProvider = reqString(raw, "defaultProvider", path);
   }
@@ -1105,6 +1139,11 @@ defaultModel: claude-opus-5-5    # Shepherd's default fix model — for kind: op
 #     # languageId: "typescript"  # optional override (default: extension minus the dot)
 #     # timeoutMs: 60000       # per-request timeout (default 60s)
 #     # enabled: true          # false = configured but disabled
+
+# plugins:                  # in-process plugin modules — their tools join \`shepherd chat\` (D4)
+#   greet:
+#     path: "./plugins/greet.ts"   # REQUIRED — module file; default export { tools: [...] }
+#     # enabled: true             # false = configured but disabled
 
 approvers: []          # override approvers — who may run \`shepherd override <sha> <reason>\` (M4)
 `;

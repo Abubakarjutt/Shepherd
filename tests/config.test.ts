@@ -697,6 +697,35 @@ test("lspServers validation rejects bad shapes loudly", () => {
   expect(() => validateConfig({ lspServers: "nope" })).toThrow(ConfigError);
 });
 
+test("plugins validation parses a valid record", () => {
+  const v = validateConfig({ plugins: { greet: { path: "./plugins/greet.ts" } } });
+  expect(v.plugins?.greet).toEqual({ path: "./plugins/greet.ts" });
+  // enabled false is preserved; an absent enabled is not set on the entry
+  const v2 = validateConfig({
+    plugins: { a: { path: "a.ts", enabled: false }, b: { path: "b.ts" } },
+  });
+  expect(v2.plugins?.a).toEqual({ path: "a.ts", enabled: false });
+  const b = v2.plugins?.b;
+  expect(b).toEqual({ path: "b.ts" });
+  if (b !== undefined) expect("enabled" in b).toBe(false);
+});
+
+test("plugins validation rejects bad shapes loudly", () => {
+  // plugin name must match [a-zA-Z0-9_-]+
+  expect(() => validateConfig({ plugins: { "bad name": { path: "x" } } })).toThrow(/plugin name/);
+  expect(() => validateConfig({ plugins: { "bad.name": { path: "x" } } })).toThrow(/plugin name/);
+  // path required — non-empty string
+  expect(() => validateConfig({ plugins: { g: {} } })).toThrow(ConfigError);
+  expect(() => validateConfig({ plugins: { g: { path: "" } } })).toThrow(/non-empty string/);
+  expect(() => validateConfig({ plugins: { g: { path: 42 } } })).toThrow(/non-empty string/);
+  // enabled — boolean
+  expect(() => validateConfig({ plugins: { g: { path: "x", enabled: "yes" } } })).toThrow(/expected a boolean/);
+  // unknown key inside the entry (closed record)
+  expect(() => validateConfig({ plugins: { g: { path: "x", unknownKey: 1 } } })).toThrow(ConfigError);
+  // plugins itself must be a mapping
+  expect(() => validateConfig({ plugins: "nope" })).toThrow(ConfigError);
+});
+
 // ── Config fallback chain: explicit --config → project .shepherd.yaml → ~/.shepherd.yaml ──
 
 /** Redirect $HOME for one test — os.homedir() honors it on POSIX, so the
