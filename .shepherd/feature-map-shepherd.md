@@ -16,7 +16,6 @@ Entry-point map for Shepherd: what exists, how a user reaches it, and the concre
 - retro — session retrospective; `--meditate` audits recorded principles, `--prune` acts on the findings, `--apply-proposals` writes skill edits to `.shepherd/skills/`.
 - ablate — prose-ablation audit of agent-facing docs; `--apply` deletes candidate sections in place.
 - eval — pressure / routing / ablation suites; structural validation free, `--live` user-gated with a fail-closed pre-registration.
-- auth — OAuth provider flows (`login|status|logout`); tokens in the macOS keychain or a workspace-bound encrypted file.
 
 ## How to get to it (user POV)
 

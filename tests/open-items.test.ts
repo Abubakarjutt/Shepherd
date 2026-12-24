@@ -6,9 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expandMentions } from "../src/chat/mentions";
 import { evaluatePermission, isSafeCommand } from "../src/permissions/policy";
-import { assertForeignJudge } from "../src/evals/judge";
+import { loadConfig } from "../src/config";
 import { EXIT_CODES } from "../src/gates/verdict";
-import type { ResolvedProvider } from "../src/providers";
 
 const dirs: string[] = [];
 afterAll(() => {
@@ -45,12 +44,6 @@ test("exit_plan_mode is not asked about twice, and a deny still holds", () => {
   expect(evaluatePermission(deny, "exit_plan_mode", "", { interactive: true }).effect).toBe("deny");
 });
 
-test("the OAuth adapter is not a foreign judge for the Anthropic one", () => {
-  const provider = (name: string, adapter: string, model: string) =>
-    ({ name, provider: { name: adapter, model } }) as unknown as ResolvedProvider;
-  expect(() => assertForeignJudge(provider("j", "oauth", "a"), [provider("t", "anthropic", "b")])).toThrow();
-});
-
 test("a change to a sensitive path needs a person, and only then", async () => {
   const run = async (file: string): Promise<{ exitCode: number; stdout: string }> => {
     const dir = tempDir();
@@ -81,4 +74,17 @@ test("a change to a sensitive path needs a person, and only then", async () => {
   expect(hit.exitCode).toBe(EXIT_CODES["needs-human"]);
   expect(hit.stdout).toContain("sensitive paths changed: auth.ts");
   expect((await run("other.ts")).exitCode).toBe(EXIT_CODES.pass);
+});
+
+test("kind: oauth is rejected as an unknown kind", () => {
+  const dir = tempDir();
+  writeFileSync(join(dir, ".shepherd.yaml"), "providers:\n  c:\n    kind: oauth\n");
+  expect(() => loadConfig(undefined, dir)).toThrow(/kind must be/);
+});
+
+test("harness-authored text with no typed source attaches nothing", () => {
+  const dir = tempDir();
+  writeFileSync(join(dir, "secret.txt"), "secret-content");
+  const text = "- [pending] read @secret.txt and @missing";
+  expect(expandMentions(text, dir, "")).toBe(text);
 });

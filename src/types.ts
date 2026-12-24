@@ -319,16 +319,13 @@ export interface SandboxConfig {
 
 export type EnforcementMode = "report-only" | "enforce";
 
-/** One `providers` entry: BYOK Anthropic (default kind), an OpenAI-compatible
- *  server, or OAuth-authenticated Anthropic (D6). `model` overrides `defaultModel`
- *  for this entry; `contextWindow` tunes the interactive harness's compaction
- *  threshold (tokens). For `kind: "oauth"`, `apiKeyEnv` is ignored (the OAuth flow
- *  obtains tokens automatically); `baseUrl` remains optional (overrides the default
- *  Anthropic API base URL — useful for proxy/testing). */
+/** One `providers` entry: BYOK Anthropic (default kind) or an OpenAI-compatible
+ *  server. `model` overrides `defaultModel` for this entry; `contextWindow` tunes
+ *  the interactive harness's compaction threshold (tokens). */
 export interface ProviderEntryConfig {
   apiKeyEnv?: string;
   baseUrl?: string;
-  kind?: "anthropic" | "openai" | "oauth";
+  kind?: "anthropic" | "openai";
   model?: string;
   contextWindow?: number;
 }

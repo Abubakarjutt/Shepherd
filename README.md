@@ -60,7 +60,6 @@ shepherd init                   # writes .shepherd.yaml  (from source: bun run s
 shepherd init --global          # writes ~/.shepherd.yaml — global fallback, so chat works from any directory
 shepherd chat                   # interactive TUI — needs a configured provider (see below)
 shepherd gate                   # runs the gates, prints the verdict
-shepherd auth login             # OAuth login for kind: "oauth" providers (see provider notes below)
 ```
 
 ## Interactive chat (M5/M6)
@@ -179,7 +178,9 @@ shepherd auth login             # OAuth login for kind: "oauth" providers (see p
   starting with `@` is a mention; a bare `@` or `user@host` is not. Hints enumerate the
   files git would show (ignored files never hint), falling back to a bounded walk outside a
   git repo. Mentions expand on every surface that sends through the session — typed turns,
-  steering, skills, MCP prompts, `--print`, and task goals.
+  steering, skills, `--print`, and task goals. Text you did not type stays literal: custom
+  command templates, MCP prompt replies, and checklist continuation prompts (mentions in the
+  command line you typed still attach).
 - **Notifications:** configure `notifications:` (bell + command) and the interactive chat
   signals you when approval is needed, a turn completes, or a background job finishes —
   `\x07` through the terminal and/or a detached command fed hooks-shaped JSON on stdin.
@@ -448,30 +449,6 @@ providers:
     baseUrl: "http://localhost:8000/v1"
 defaultProvider: omlx
 defaultModel: "Qwen4-35B-A3B-oQ3e-mtp"
-```
-
-**OAuth-authenticated Anthropic (`kind: "oauth"`).** A provider entry marked `kind: "oauth"`
-authenticates via Anthropic's OAuth flow instead of an API key — no `apiKeyEnv` (it is ignored
-for this kind). `shepherd auth login` runs the interactive flow for every `kind: "oauth"`
-provider: a local callback server on a random port, browser approval at Anthropic's OAuth
-endpoint (PKCE S256), and a token exchange. Tokens are stored in the platform keychain — macOS
-uses the `security` CLI keychain; other platforms use an AES-256-GCM file at
-`.shepherd/oauth-tokens.json` whose key derives from the workspace path (obfuscation, not
-protection: anyone holding the file and path can decrypt it) — and are refreshed automatically 5
-minutes before expiry. `shepherd auth status` prints stored tokens' expiry and scopes (never
-the token itself); `shepherd auth logout` removes stored tokens. The wire protocol is the
-existing Anthropic Messages path (the same streaming call), so streaming, thinking, and
-server-side fallback behave identically; `model` and `contextWindow` behave exactly as for
-`kind: "anthropic"`. OAuth is interactive-only: print mode (`--print`), `shepherd task`, and
-subagents fail loudly with a typed `ProviderError` (kind `"authentication"`) pointing at
-`shepherd auth login`. Anthropic-specific — OpenAI-compatible servers keep Bearer auth via
-`apiKeyEnv`. No other config keys — the OAuth flow is built-in.
-
-```yaml
-providers:
-  claude:
-    kind: oauth
-defaultProvider: claude
 ```
 
 **Cost estimates (`pricing:`).** `/cost` renders dollar estimates only from a `pricing:`

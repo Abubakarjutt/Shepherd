@@ -297,12 +297,7 @@ present a plan before touching anything:
 3. **Hints, help, completion** (src/chat/tui.tsx) — `BUILTIN_HINTS` + `HELP_TEXT` gain `/fork` beside `/resume`; Tab completion derives from `BUILTIN_HINTS` automatically (no new completion code).
 4. **Composition + scope** — `/resume <id>` makes a saved session live, then `/fork` branches it (the natural two-step path). Interactive-chat only: print mode, the task runner, and subagents never fork (absent by construction, the C4/C7 precedent); no config keys — `/fork` is a command, not configuration.
 
-**Provider OAuth (D6)** adds `kind: "oauth"` — an OAuth-authenticated Anthropic provider that rides the existing `AnthropicProvider` wire protocol: tokens come from Claude Code's OAuth flow instead of an API key env var, stored in the platform keychain and refreshed before expiry:
-
-1. **Token storage — platform keychain** (src/providers/oauth.ts) — `OAuthTokenStore { get, set, remove }` over `OAuthToken { accessToken, refreshToken, expiresAt, scopes }`. darwin → `KeychainTokenStore` via the `security` CLI (execFileSync arg-array form — no shell interpolation of provider names or token JSON; service `shepherd-oauth-<provider>`, account `shepherd`); other platforms → `EncryptedFileTokenStore` (AES-256-GCM, key = SHA-256 of the workspace path, random per-write IV, `.shepherd/oauth-tokens.json`). Both fail loudly — typed `ProviderError` kind `"authentication"` — when the keychain or file is inaccessible or corrupt; a missing entry is `null`, never an error.
-2. **OAuth flow — PKCE + local callback** (src/providers/oauth.ts) — `startOAuthFlow`: random state + PKCE S256 against Anthropic's standard OAuth app (built-in client id, never user-configured), local `Bun.serve` callback server on a random port, browser open, the callback validates pathname + state (mismatch → loud 400 reject), code → token exchange (POST to Anthropic's token endpoint), store + resolve. Interactive-only, with a loud timeout (5-minute default) — print mode and the task runner never start a flow.
-3. **Provider wrapper — transparent refresh** (src/providers/oauth.ts) — `OAuthProvider` implements `Provider` and wraps `AnthropicProvider`: `step()` obtains a fresh token (refresh within 5 minutes of `expiresAt`; a failed refresh fails loudly pointing at re-login), then delegates to `new AnthropicProvider({ apiKey: token.accessToken })`. Absent token → typed `ProviderError` kind `"authentication"`: "OAuth requires interactive login — run `shepherd auth login` first".
-4. **Resolution + CLI** (src/providers/index.ts, src/auth/login.ts, src/index.ts) — `resolveProviderEntry` gains the `kind: "oauth"` branch (baseUrl validated as a URL; `apiKeyEnv` ignored); resolution stays synchronous — the token is consulted when the provider steps, not when it resolves. `shepherd auth login|status|logout` (src/auth/login.ts): login runs the flow for every `kind: "oauth"` provider; status prints expiry + scopes, never the token; logout removes stored tokens. src/index.ts carries only the COMMANDS/RUNNERS/HELP registration; src/providers/openai.ts and src/chat/session.ts are UNCHANGED — OAuth rides the existing wire protocol, and no config keys are added beyond `kind: "oauth"`.
+**Provider OAuth (D6)** was removed on 2026-12-25: providers authenticate with API keys only.
 
 **Color themes (D7)** adds `theme: default | colorblind` — TUI color themes over a closed set of semantic roles, display-only by construction:
 
@@ -828,23 +823,6 @@ present a plan before touching anything:
   checkpoints), so zero new session.ts code. `makeSession` inherits every seam
   identically (permissions, approval, events, persist, checkpoints, pricing,
   notify, jobs, skills).
-- **D6: keychain unavailability** — a locked macOS keychain or missing `security`
-  CLI fails loudly (typed `ProviderError` kind `"authentication"`); the user
-  unlocks the keychain or switches auth method — no silent fallback to an API
-  key, and no token is ever written to a plaintext path as a workaround.
-- **D6: encrypted-file corruption (linux)** — the deterministic key derives from
-  the workspace path, so a moved workspace cannot decrypt its own stored tokens;
-  corrupt or foreign-key files fail loudly and the user re-logins
-  (`shepherd auth login`). Documented, fail-closed.
-- **D6: refresh failure mid-session** — a token within the 5-minute refresh
-  window is renewed before each `step()`; a failed refresh fails loudly pointing
-  at `shepherd auth login` rather than silently retrying — re-authentication is
-  the user's explicit act, and the error names the provider.
-- **D6: interactive-only surface** — print mode, the task runner, and subagents
-  cannot perform the browser callback; when OAuth is required they fail loudly
-  with the typed authentication error (absent by construction — no flow is ever
-  started on those paths, and resolution stays synchronous so nothing blocks a
-  non-OAuth run).
 - **D7: ANSI-16 approximation** — `colorblind` maps roles to ANSI-16 color
   NAMES, not a per-user CVD simulation; terminals vary in how they render
   bright variants. Accepted: the pair that matters (success/error) becomes

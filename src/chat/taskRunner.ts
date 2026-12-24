@@ -157,6 +157,8 @@ export async function runAutonomousTask(options: TaskRunnerOptions): Promise<Tas
   // both sides agree without coordinating.
   const specId = specIdForGoal(options.goal);
   let prompt = buildGoalPrompt(options.goal, options.config.docs, specId);
+  // Only the human's goal is scanned for @-mentions; continuations stay literal.
+  let typed = options.goal;
 
   for (;;) {
     // Turn cap — only reached when the checklist is still incomplete
@@ -169,7 +171,7 @@ export async function runAutonomousTask(options: TaskRunnerOptions): Promise<Tas
     options.log(`▶ turn ${turns}/${cfg.maxTurns} · tokens ${tokensUsed}/${cfg.tokenBudget}`);
     let result;
     try {
-      result = await session.send(prompt);
+      result = await session.send(prompt, undefined, undefined, undefined, typed);
     } catch (err) {
       // C10 fail-closed: an unresolvable @token in the goal/continuation prompt
       // throws MentionError before any mutation — needs-human naming the token,
@@ -227,6 +229,7 @@ export async function runAutonomousTask(options: TaskRunnerOptions): Promise<Tas
         `incomplete checklist unchanged for ${stalls} consecutive turns — needs-human`);
     }
     prompt = buildContinuePrompt(incomplete, stalls, result.status);
+    typed = "";
   }
 }
 
