@@ -313,34 +313,7 @@
     task runner, and subagents never fork (absent by construction, the C4/C7
     precedent); src/chat/session.ts, src/index.ts, and src/config/index.ts
     UNCHANGED (the fork rides the existing resumeFrom + makeSession seams).
-22. **D6 provider OAuth** — src/types.ts (`ProviderEntryConfig.kind` gains
-    `"oauth"`; `apiKeyEnv` ignored for it; `model`/`contextWindow` identical to
-    `kind: "anthropic"`; header doc comment) → src/providers/oauth.ts (NEW —
-    `OAuthTokenStore { get, set, remove }` over `OAuthToken { accessToken,
-    refreshToken, expiresAt, scopes }`; `KeychainTokenStore` via the `security`
-    CLI execFileSync arg-array seam; `EncryptedFileTokenStore` — AES-256-GCM,
-    workspace-path-derived key, `.shepherd/oauth-tokens.json`; `createTokenStore`
-    platform switch; `startOAuthFlow` — random-port callback server + PKCE S256
-    + state validation + token exchange + loud timeout; `OAuthProvider` wrapping
-    `AnthropicProvider` with transparent refresh 5 minutes before expiry; typed
-    `ProviderError` kind `"authentication"` on every unavailable path) →
-    src/providers/index.ts (`kind: "oauth"` branch in `resolveProviderEntry` —
-    baseUrl validated as a URL, `apiKeyEnv` ignored, synchronous construction;
-    unknown-kind message names all three kinds) → src/auth/login.ts (NEW —
-    `cmdAuthLogin` runs the flow for every `kind: "oauth"` provider;
-    `cmdAuthStatus` prints expiry + scopes, never the token; `cmdAuthLogout`
-    removes stored tokens; all failures throw — the CLI wrapper exits 3) →
-    src/index.ts (COMMANDS/RUNNERS/HELP registration for `shepherd auth` only —
-    the wire-protocol paths stay unchanged) → src/config/index.ts (kind
-    validation accepts `"oauth"`) → tests/oauth.test.ts +
-    tests/auth-login.test.ts (NEW — mock token stores, mock callback server +
-    exchange seam, fresh tmpdir per scenario; zero live API calls) → README.md +
-    .shepherd/docs/DESIGN.md + .shepherd/docs/PLAN.md (D6 blocks). No new config
-    keys beyond `kind: "oauth"`; OAuth is Anthropic-specific — OpenAI-compatible
-    servers keep Bearer auth via `apiKeyEnv`; print mode, the task runner, and
-    subagents fail loudly when OAuth is required (absent by construction);
-    src/providers/openai.ts and src/chat/session.ts UNCHANGED (OAuth rides the
-    existing AnthropicProvider wire protocol).
+22. **D6 provider OAuth** — removed on 2026-12-25 (spec remove-oauth).
 23. **D7 TUI color themes** — src/types.ts (`theme?: "default" | "colorblind"`
     on `ShepherdConfig` — closed set, doc comment; display-only) →
     src/chat/theme.ts (NEW — `ThemeRole`/`ThemePalette`/`ThemeName` (derived from
@@ -590,11 +563,6 @@
   `bun run test` + typecheck green, MockProvider + fresh tmpdir fixtures per
   persist scenario — zero live API calls, no new config keys, docs carry the
   D5 blocks).
-- The D6 PR passes the shepherd-gate check with verdict pass against spec
-  provider-oauth loaded from the base ref (acceptance checks A1–A6: full
-  `bun run test` + typecheck green, mock token stores + mock callback server
-  with fresh tmpdir fixtures — zero live API calls, no new config keys beyond
-  `kind: "oauth"`, docs carry the D6 blocks).
 - The D7 PR passes the shepherd-gate check with verdict pass against spec
   theme loaded from the base ref (acceptance checks A1–A6: full
   `bun run test` + typecheck green, tests/theme.test.ts pure helpers only —

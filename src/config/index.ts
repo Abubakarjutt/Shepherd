@@ -896,8 +896,8 @@ export function validateConfig(raw: Record<string, unknown>, path = "<config>"):
       const kind = optString(rec, "kind", p);
       const model = optString(rec, "model", p);
       const contextWindow = optNumber(rec, "contextWindow", p);
-      if (kind !== undefined && kind !== "anthropic" && kind !== "openai" && kind !== "oauth") {
-        throw new ConfigError(`${p}: kind must be "anthropic" or "openai" or "oauth" (got "${kind}")`);
+      if (kind !== undefined && kind !== "anthropic" && kind !== "openai") {
+        throw new ConfigError(`${p}: kind must be "anthropic" or "openai" (got "${kind}")`);
       }
       if (contextWindow !== undefined && !Number.isInteger(contextWindow)) {
         throw new ConfigError(`${p}: contextWindow must be an integer token count (got ${contextWindow})`);
@@ -905,7 +905,7 @@ export function validateConfig(raw: Record<string, unknown>, path = "<config>"):
       out[name] = {};
       if (apiKeyEnv !== undefined) out[name].apiKeyEnv = apiKeyEnv;
       if (baseUrl !== undefined) out[name].baseUrl = baseUrl;
-      if (kind !== undefined) out[name].kind = kind as "anthropic" | "openai" | "oauth";
+      if (kind !== undefined) out[name].kind = kind as "anthropic" | "openai";
       if (model !== undefined) out[name].model = model;
       if (contextWindow !== undefined) out[name].contextWindow = contextWindow;
     }

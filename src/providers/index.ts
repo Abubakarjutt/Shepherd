@@ -7,10 +7,7 @@
  *   configured entry wins.
  * - `kind` selects the wire protocol: "anthropic" (default, BYOK via apiKeyEnv),
  *   "openai" (OpenAI-compatible servers — oMLX, vLLM, Ollama, LM Studio;
- *   baseUrl + defaultModel required, Bearer auth opt-in via apiKeyEnv), or
- *   "oauth" (D6: OAuth-authenticated Anthropic — tokens stored in the platform
- *   keychain / workspace-bound encrypted file, auto-refreshed; baseUrl
- *   optional, apiKeyEnv ignored).
+ *   baseUrl + defaultModel required, Bearer auth opt-in via apiKeyEnv).
  * - A missing API-key env var raises ProviderResolutionError — loud, never
  *   silent (strict-config philosophy: a misconfiguration must not masquerade
  *   as "no fix attempted").
@@ -19,7 +16,6 @@
 import type { ShepherdConfig } from "../types";
 import { AnthropicProvider, DEFAULT_MODEL } from "./anthropic";
 import { OpenAICompatProvider } from "./openai";
-import { createTokenStore, OAuthProvider } from "./oauth";
 import type { Provider } from "./types";
 
 export class ProviderResolutionError extends Error {
@@ -41,10 +37,7 @@ export interface ResolvedProvider {
 /** Resolve one `providers` entry by config key. `entry.model` beats
  *  `defaultModel`; either may be unset for kind anthropic (the provider's
  *  built-in default wins), but kind openai requires one — there is no
- *  universal default model id. Resolution stays synchronous for every kind:
- *  kind oauth constructs its provider without consulting the token store —
- *  the token is fetched when the provider steps (spec A5: the wire-protocol
- *  paths are unchanged). */
+ *  universal default model id. Resolution stays synchronous for every kind: */
 export function resolveProviderEntry(config: ShepherdConfig, name: string): ResolvedProvider {
   const entry = config.providers[name];
   if (entry === undefined) {
@@ -87,34 +80,9 @@ export function resolveProviderEntry(config: ShepherdConfig, name: string): Reso
     return { name, provider, ...withWindow };
   }
 
-  if (kind === "oauth") {
-    // OAuth-authenticated Anthropic (D6): the built-in flow obtains tokens
-    // automatically (no apiKeyEnv check — R1 ignores it). baseUrl remains
-    // optional (overrides the default Anthropic API base URL — useful for
-    // proxy/testing); when set it must be a valid URL. Construction is
-    // synchronous — the token store is only consulted when the provider steps
-    // (R4), so resolution never awaits.
-    if (entry.baseUrl !== undefined && entry.baseUrl !== "") {
-      try {
-        new URL(entry.baseUrl);
-      } catch {
-        throw new ProviderResolutionError(
-          `provider '${name}': kind "oauth" baseUrl must be a valid URL (got "${entry.baseUrl}")`,
-        );
-      }
-    }
-    const provider = new OAuthProvider({
-      ...(model !== undefined ? { model } : {}),
-      ...(entry.baseUrl !== undefined && entry.baseUrl !== "" ? { baseUrl: entry.baseUrl } : {}),
-      tokenStore: createTokenStore(process.cwd()),
-      providerName: name,
-    });
-    return { name, provider, ...withWindow };
-  }
-
   if (kind !== "anthropic") {
     throw new ProviderResolutionError(
-      `provider '${name}': unknown kind '${kind}' — expected "anthropic", "openai", or "oauth"`,
+      `provider '${name}': unknown kind '${kind}' — expected "anthropic" or "openai"`,
     );
   }
 

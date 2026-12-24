@@ -912,7 +912,7 @@ export function ChatApp({
       sendText: string,
       echo = true,
       attachmentsToSend?: readonly Anthropic.Beta.BetaImageBlockParam[],
-      /** A custom command attaches only what the user typed, never its template. */
+      /** Where mentions are read from when the sent text is not what the user typed. */
       mentionSource?: string,
     ) => {
       setBusy(true);
@@ -1041,7 +1041,7 @@ export function ChatApp({
         ...prev,
         nextItem("system", `▶ continuing — ${decision.remaining ?? 0} checklist item(s) incomplete (Esc stops)`),
       ]);
-      void runTurn(prompt, prompt, false);
+      void runTurn(prompt, prompt, false, undefined, ""); // the checklist is model-written
     } else if (decision.action === "paused" && decision.announce === true) {
       setItems((prev) => [
         ...prev,
@@ -1486,7 +1486,7 @@ export function ChatApp({
       // images exactly once; the auto-continue effect carries none.
       const queued = attachments;
       setAttachments([]);
-      void runTurn(text, renderedText, true, queued);
+      void runTurn(text, renderedText, true, queued, text); // server text stays literal
       return;
     }
 
