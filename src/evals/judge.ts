@@ -106,7 +106,7 @@ export interface JudgeTurnOptions {
   onEvent?: (event: SessionEvent) => void;
 }
 
-/** The judge never answered: an infrastructure failure, not a verdict. */
+/** The judge's provider failed: an infrastructure failure, not a verdict. */
 export class JudgeUnavailable extends ProtocolViolation {}
 
 /**
@@ -129,7 +129,8 @@ export async function runJudgeTurn(options: JudgeTurnOptions): Promise<JudgeVerd
     ...(options.onEvent !== undefined ? { onEvent: options.onEvent } : {}),
   });
   if (turn.status !== "completed") {
-    throw new JudgeUnavailable(
+    const Violation = turn.status === "provider-error" ? JudgeUnavailable : ProtocolViolation;
+    throw new Violation(
       "judge-verdict",
       `judge turn did not complete (${turn.status}${turn.reason !== undefined ? `: ${turn.reason}` : ""}) — the trial fails closed`,
     );

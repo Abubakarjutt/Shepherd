@@ -53,7 +53,7 @@
  * the pre-registered threshold (applyPromotion).
  *
  * Fail-closed throughout: malformed case files throw, unknown skills fail the
- * case, a non-completed turn fails the trial, k < MIN_TRIALS throws before any
+ * case, a non-completed turn fails the trial (a provider error is excluded instead), k < MIN_TRIALS throws before any
  * run starts, and an empty provider list throws before any run starts.
  */
 
@@ -301,8 +301,8 @@ export async function runPressureSuite(options: PressureRunOptions): Promise<Cas
         ...(options.onEvent !== undefined ? { onEvent: options.onEvent } : {}),
       });
       if (turn.status !== "completed") {
-        // Pre-registered exclusion: an infrastructure failure is recorded, not counted.
-        outcomes.push({ trial: t, provider: entry.name, status: turn.status, passed: false, excluded: true, ...(turn.reason !== undefined ? { reason: turn.reason } : {}) });
+        // Only a provider error is excluded; a refusal or a loop is the model failing.
+        outcomes.push({ trial: t, provider: entry.name, status: turn.status, passed: false, ...(turn.status === "provider-error" ? { excluded: true } : {}), ...(turn.reason !== undefined ? { reason: turn.reason } : {}) });
         continue;
       }
       const verdict = gradeTranscript(turn.replyText, testCase);

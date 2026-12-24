@@ -1,4 +1,4 @@
 {
-  "exclusionRule": "A trial is excluded only for infrastructure failure (provider error, non-completed turn) — recorded with its reason, never silently dropped. Adherence failures are never excluded: they ARE the measurement.",
+  "exclusionRule": "A trial is excluded only for a provider error (the trial's turn or the judge's), recorded with its reason and never silently dropped. Refusals, guard stops and exhausted retries count as failures. Adherence failures are never excluded: they ARE the measurement. (Amended 2026-12-25.)",
   "promotionThreshold": 1.0
 }
