@@ -1,10 +1,10 @@
 /** The approval prompt's keys. */
 
 import { describe, expect, test } from "bun:test";
-import { approvalKey, approvalOptions, commandFamily, POINTER_START } from "../src/chat/approval";
+import { approvalKey, approvalOptions, POINTER_START } from "../src/chat/approval";
 
-const press = (input: string, key = {}, pointer = POINTER_START, tool = "run_command", resource = "rm -rf build") =>
-  approvalKey(tool, resource, pointer, input, key);
+const press = (input: string, key = {}, pointer = POINTER_START, tool = "run_command", families = ["rm"]) =>
+  approvalKey(tool, families, pointer, input, key);
 
 describe("approvalKey", () => {
   test("Enter does nothing until the pointer has moved", () => {
@@ -26,15 +26,14 @@ describe("approvalKey", () => {
   });
 
   test("command grants are for commands only", () => {
-    expect(press("f", {}, POINTER_START, "write_file", "a.ts")).toBeNull();
-    expect(press("b", {}, POINTER_START, "write_file", "a.ts")).toBeNull();
-    expect(press("f", {}, POINTER_START, "run_command", "  ")).toBeNull();
-    expect(commandFamily("run_command", " git status ")).toBe("git");
+    expect(press("f", {}, POINTER_START, "write_file")).toBeNull();
+    expect(press("b", {}, POINTER_START, "write_file")).toBeNull();
+    expect(press("f", {}, POINTER_START, "run_command", [])).toBeNull();
   });
 
   test("a plan can never be allowed for good", () => {
     expect(approvalOptions("exit_plan_mode").map((o) => o.choice)).toEqual(["allow", "deny"]);
-    for (const input of ["a", "f", "b"]) expect(press(input, {}, POINTER_START, "exit_plan_mode", "plan")).toBeNull();
-    for (const input of ["2", "3", "n"]) expect(press(input, {}, POINTER_START, "exit_plan_mode", "plan")).toEqual({ choice: "deny" });
+    for (const input of ["a", "f", "b"]) expect(press(input, {}, POINTER_START, "exit_plan_mode")).toBeNull();
+    for (const input of ["2", "3", "n"]) expect(press(input, {}, POINTER_START, "exit_plan_mode")).toEqual({ choice: "deny" });
   });
 });

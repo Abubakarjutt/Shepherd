@@ -149,7 +149,11 @@ shepherd gate                   # runs the gates, prints the verdict
   never carry (blanket grants require an interactive choice). The options are a numbered list: the arrows move
   the `❯` pointer and Enter confirms it. Enter does nothing until the pointer has moved, so an
   accidental return can't sign off an action; a declined action is fed back to the model so
-  it finds another way within policy. Shell wrappers (`sh -c`, `bash -c`, `node -e`, `eval`,
+  it finds another way within policy. In chat,
+  a chained line (`cd app && cargo test | tail`) runs without a prompt when every command in it
+  is allowed, and `f` saves a rule for each one that is not. Lines that redirect to a file, use
+  `$` or backticks, open a subshell or span several lines cannot be judged part by part: they
+  ask every time unless saved exactly (`2`). Unattended runs still refuse chains. Shell wrappers (`sh -c`, `bash -c`, `node -e`, `eval`,
   `sudo`) and config `deny` rules stay hard-denied in every mode — under every rule, marker
   or not — wherever they appear in a command line. A family or prefix grant covers one
   command, not a chain. Tool calls can never write `.shepherd/permissions.json`,

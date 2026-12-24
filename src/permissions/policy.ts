@@ -468,6 +468,79 @@ function commandRuleMatches(effect: PermissionRule["effect"], scope: string, com
   );
 }
 
+/** Redirects that put nothing on disk, wherever they sit in a line. */
+const DISCARDS = /(^|\s)(?:(?:\d*|&)>\s*\/dev\/null|2>&1|>&2)(?=$|[\s;|&])/g;
+
+/**
+ * The simple commands of a line, or null when it cannot be vouched for part by
+ * part: a redirect, substitution, variable, subshell, group, second line or
+ * unclosed quote can run or write something no part names.
+ */
+function plainSegments(command: string): string[] | null {
+  const line = command.trim().replace(DISCARDS, "$1").trim();
+  if (/[\n\r]/.test(line)) return null;
+  let quote: string | null = null;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i] ?? "";
+    if (quote === "'") {
+      if (c === "'") quote = null;
+    } else if (c === "\\") i++;
+    else if (c === "`" || c === "$") return null;
+    else if (quote === '"') {
+      if (c === '"') quote = null;
+    } else if (c === "'" || c === '"') quote = c;
+    else if ("<>(){}".includes(c)) return null;
+  }
+  return quote === null ? commandSegments(line) : null;
+}
+
+/** Whether one rule speaks about one simple command. */
+function ruleCoversSegment(rule: PermissionRule, segment: string): boolean {
+  if (rule.action !== "*" && rule.action !== COMMAND_ACTION) return false;
+  if (rule.effect !== "allow") return ruleMatches(rule, COMMAND_ACTION, segment);
+  if (rule.resource === undefined) return rule.action === COMMAND_ACTION && rule.local === true;
+  return matchesPrefix(segment, rule.resource);
+}
+
+/** The segments neither an allow rule nor the safe list lets through. */
+function uncoveredSegments(rules: readonly PermissionRule[], segments: readonly string[], root: string): string[] {
+  const out: string[] = [];
+  // Where a later part may be running: a `cd` adds to this, or makes it unknown.
+  let dirs = [root];
+  let lost = false;
+  for (const segment of segments) {
+    let last: PermissionRule | undefined;
+    for (const rule of rules) if (ruleCoversSegment(rule, segment)) last = rule;
+    const covered =
+      last !== undefined ? last.effect === "allow" : !lost && dirs.every((dir) => isSafeCommand(segment, dir));
+    if (!covered) out.push(segment);
+    const [head, ...args] = shellWords(normalizeSegment(segment));
+    if (head !== "cd" && head !== "pushd" && head !== "popd") continue;
+    const target = head === "cd" && args.length === 1 ? (args[0] ?? "") : "";
+    // Only a plain folder inside the workspace keeps the safe list meaningful.
+    if (/^[\w.][\w./-]*$/.test(target) && !target.split("/").includes("..") && !resolvesOutside(root, target)) {
+      dirs = [...dirs, ...dirs.map((dir) => resolve(dir, target))];
+    } else lost = true;
+  }
+  return out;
+}
+
+/** Words that run or wrap other commands: a rule for one would cover anything. */
+const NOT_A_PROGRAM = /^(?:for|while|until|if|then|else|elif|fi|do|done|case|esac|function|select|env|exec|command|builtin|nohup|time|xargs)$/;
+
+/**
+ * The words "don't ask again" would save for a command line: the first word of
+ * each part not yet allowed. Empty when saving words cannot stop the question.
+ */
+export function uncoveredFamilies(rules: readonly PermissionRule[], command: string, root: string = process.cwd()): string[] {
+  const segments = plainSegments(command);
+  if (segments === null || isBannedCommand(command)) return [];
+  const pending = segments.length > 1 ? uncoveredSegments(rules, segments, root) : segments;
+  const families = [...new Set(pending.map(firstWord))];
+  const savable = families.every((f) => /^[\w./-]+$/.test(f) && !NOT_A_PROGRAM.test(f) && !isBannedRuleResource(f));
+  return savable ? families : [];
+}
+
 /** Actions whose resource is a workspace path. */
 const PATH_ACTIONS: readonly string[] = ["read_file", "write_file", "edit_file"];
 
@@ -618,6 +691,20 @@ export function evaluatePermission(
   let decision: PermissionDecision | null = null;
   for (const rule of rules) {
     if (ruleMatches(rule, action, resource)) decision = applyRule(rule, ctx);
+  }
+  // A chain is allowed when every command in it is. Interactive only: unattended
+  // runs keep refusing chains. An ask written for the chain as a whole still asks.
+  if (action === COMMAND_ACTION && ctx?.interactive === true && (decision === null || decision.effect === "ask")) {
+    const segments = plainSegments(resource);
+    const asking = decision !== null && "rule" in decision ? decision.rule : undefined;
+    if (
+      segments !== null &&
+      segments.length > 1 &&
+      (asking === undefined || segments.some((segment) => ruleCoversSegment(asking, segment))) &&
+      uncoveredSegments(rules, segments, ctx.cwd ?? process.cwd()).length === 0
+    ) {
+      return { effect: "allow", rule: { action, resource: "<every part allowed>", effect: "allow" } };
+    }
   }
   // exit_plan_mode is itself the approval prompt; asking first would ask twice.
   if (decision !== null && decision.effect === "ask" && action === "exit_plan_mode") {

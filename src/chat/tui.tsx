@@ -112,7 +112,7 @@ import {
   ruleForApproval,
   ruleForFamilyApproval,
 } from "../permissions/store";
-import { cyclePermissionMode } from "../permissions/policy";
+import { cyclePermissionMode, uncoveredFamilies } from "../permissions/policy";
 import { CLEAR_START_FRACTION, SUMMARIZE_THRESHOLD_FRACTION } from "./compaction";
 import { loadImageAttachment, formatBytes } from "./images";
 import { lastAtToken, replaceTrailingToken, listMentionCandidates, MentionError, expandMentions } from "./mentions";
@@ -120,7 +120,7 @@ import { parsePromptArgs, renderPromptText } from "../mcp/prompts";
 import type { McpPromptCommand } from "../mcp/prompts";
 import { footer as fitFooter, isQuiet, MARK_GLYPHS, quietSummary, toolLine, toolMark, truncateEnd } from "./view";
 import { renderMarkdown } from "./markdown";
-import { approvalKey, approvalOptions, commandFamily, POINTER_START, type ApprovalChoice } from "./approval";
+import { approvalKey, approvalOptions, POINTER_START, type ApprovalChoice } from "./approval";
 import { formatTokenCount } from "./cost";
 import pkg from "../../package.json";
 import { logTail, serverLog, switchServer, type LocalModel } from "../providers/localModels";
@@ -319,7 +319,7 @@ const HELP_TEXT =
   "tab completes a command or @mention path while typing. anything else is sent to the model.\n" +
   "@path mentions: every @token is a workspace file path — its contents ride with your message verbatim (≤1 MB, text only); an unresolvable @token fails the send loudly.\n" +
   "approval prompts: 1/y = allow once · 2/a = always allow (rule saved to .shepherd/permissions.json) · 3/n/esc = deny ·\n" +
-  "  f = always allow the command's first word · b = allow every command. ↑↓ then enter also works; enter alone never allows.\n" +
+  "  f = always allow each command word in the line · b = allow every command. ↑↓ then enter also works; enter alone never allows.\n" +
   "plan approval: 1/y = approve (begin execution with full tools) · 2/3/n/esc = reject (revise the plan) — no always option.\n" +
   "question prompts: press a number to pick an option · type an answer + Enter · esc skips.\n" +
   "during a turn: esc requests an interrupt (applies at the next safe point) · typed text + Enter queues steering for the running turn.\n" +
@@ -775,9 +775,18 @@ const APPROVAL_TITLES: Readonly<Record<string, string>> = {
 };
 
 /** The approval prompt: what, why, then a numbered list with a pointer. */
-function ApprovalBox({ request, index, palette }: { request: ApprovalRequest; index: number; palette: ThemePalette }) {
+function ApprovalBox({
+  request,
+  index,
+  families,
+  palette,
+}: {
+  request: ApprovalRequest;
+  index: number;
+  families: readonly string[];
+  palette: ThemePalette;
+}) {
   const plan = request.tool === "exit_plan_mode";
-  const family = commandFamily(request.tool, request.resource);
   return (
     <Decision color={plan ? palette.highlight : palette.warn}>
       <Text bold>{APPROVAL_TITLES[request.tool] ?? request.tool}</Text>
@@ -795,7 +804,7 @@ function ApprovalBox({ request, index, palette }: { request: ApprovalRequest; in
       {request.tool === "run_command" && (
         <Box marginTop={1}>
           <Text dimColor>
-            {family !== "" ? `f  always allow "${family}" commands · ` : ""}b  allow every command
+            {families.length > 0 ? `f  always allow ${families.map((f) => `"${f}"`).join(", ")} commands · ` : ""}b  allow every command
           </Text>
         </Box>
       )}
@@ -1061,6 +1070,10 @@ export function ChatApp({
     };
   }, [bridge]);
 
+  // What "f" would save for the command being asked about.
+  const families =
+    pending?.tool === "run_command" ? uncoveredFamilies(permissions, pending.resource, cwd) : [];
+
   /**
    * Resolve the pending approval. "always" (Claude Code option 2) persists the
    * rule to .shepherd/permissions.json AND adds it to the live rule set before
@@ -1093,11 +1106,16 @@ export function ChatApp({
         pending.tool !== "exit_plan_mode" &&
         (choice === "always" || choice === "always-family" || choice === "always-all")
       ) {
-        let rule: PermissionRule | null;
-        if (choice === "always") rule = ruleForApproval(pending);
-        else if (choice === "always-family") rule = ruleForFamilyApproval(pending);
-        else rule = ruleForAllCommands();
-        if (rule === null) {
+        let rules: PermissionRule[];
+        if (choice === "always") rules = [ruleForApproval(pending)];
+        else if (choice === "always-all") rules = [ruleForAllCommands()];
+        else {
+          rules = uncoveredFamilies(permissions, pending.resource, cwd)
+            .map((family) => ruleForFamilyApproval({ ...pending, resource: family }))
+            .filter((rule) => rule !== null);
+        }
+        const rule = rules[0];
+        if (rule === undefined) {
           // Empty/whitespace resource — the key handler never offers f then;
           // defensively allow once without a rule and say so.
           setItems((prev) => [...prev, nextItem("system", "no command family to save — allowed once")]);
@@ -1105,12 +1123,15 @@ export function ChatApp({
           const label =
             choice === "always-all"
               ? `${rule.action} (all commands — machine-local)`
-              : `${rule.action}${rule.resource !== undefined ? ` ${rule.resource}` : ""}${
-                  choice === "always-family" ? " — command family" : ""
-                }`;
+              : choice === "always-family"
+                  ? `${rule.action} ${rules.map((r) => r.resource).join(", ")} — command family`
+                  : `${rule.action}${rule.resource !== undefined ? ` ${rule.resource}` : ""}`;
           try {
-            const saved = appendPermissionRule(cwd, rule);
-            session.addPermissionRule(rule);
+            let saved = false;
+            for (const each of rules) {
+              saved = appendPermissionRule(cwd, each) || saved;
+              session.addPermissionRule(each);
+            }
             setItems((prev) => [
               ...prev,
               nextItem(
@@ -1143,7 +1164,7 @@ export function ChatApp({
       pendingResolve.current = null;
       setPending(null);
     },
-    [pending, cwd, session],
+    [pending, cwd, session, permissions],
   );
 
   /** Resolve the pending question with the user's answer; the echo keeps the Q&A in the transcript. */
@@ -1968,7 +1989,7 @@ export function ChatApp({
   useInput((input, key) => {
     // Approval prompt swallows all input until decided (keys: ./approval).
     if (pending !== null) {
-      const result = approvalKey(pending.tool, pending.resource, pointer, input, key);
+      const result = approvalKey(pending.tool, families, pointer, input, key);
       if (result === null) return;
       if ("choice" in result) resolveApproval(result.choice);
       else setPointer(result.pointer);
@@ -2314,7 +2335,7 @@ export function ChatApp({
           <Text dimColor>{attachmentIndicator(attachments.length, cols)}</Text>
         </Box>
       )}
-      {pending !== null && <ApprovalBox request={pending} index={pointer.index} palette={palette} />}
+      {pending !== null && <ApprovalBox request={pending} index={pointer.index} families={families} palette={palette} />}
       {skillPick !== null && pending === null && (
         <SkillPicker query={skillPick.query} index={skillPick.index} skills={skills} color={palette.accent} />
       )}
