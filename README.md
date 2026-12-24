@@ -146,7 +146,8 @@ shepherd gate                   # runs the gates, prints the verdict
   immediately), `3`/`n` or `Esc` deny. Command prompts add two category options: `f` always
   allow the command's family (its first word — `cargo` covers every `cargo …` command), `b`
   always allow all bash commands — saved as a machine-local marker rule that config files can
-  never carry (blanket grants require an interactive choice). Enter never allows — an
+  never carry (blanket grants require an interactive choice). The options are a numbered list: the arrows move
+  the `❯` pointer and Enter confirms it. Enter does nothing until the pointer has moved, so an
   accidental return can't sign off an action; a declined action is fed back to the model so
   it finds another way within policy. Shell wrappers (`sh -c`, `bash -c`, `node -e`, `eval`,
   `sudo`) and config `deny` rules stay hard-denied in every mode — under every rule, marker
