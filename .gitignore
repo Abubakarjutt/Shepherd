@@ -19,3 +19,6 @@ research/repos/
 # Shepherd code index (.shepherd/index/index.json) — deterministic AST index,
 # regenerated per machine from source; never committed.
 .shepherd/index/
+
+# npm pack artifacts (built locally for verification/publish; never committed)
+*.tgz
