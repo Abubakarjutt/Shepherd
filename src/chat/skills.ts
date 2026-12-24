@@ -2,7 +2,10 @@
  * Skills — reusable workflow guides the agent (and the user) can invoke.
  *
  * Sources, in increasing precedence (a later source overrides an earlier one
- * with the same name):
+ * with the same name). Codex and plugin skills come first, so they only add
+ * names and never replace one of yours:
+ *   - codex        — ~/.codex/skills (and .system), plus enabled Codex plugins.
+ *   - claude-plugin — plugins enabled in ~/.claude/settings.json.
  *   1. builtin     — embedded defaults (src/chat/builtin-skills.ts), always present.
  *   2. claude-user — ~/.claude/skills/<name>/SKILL.md (Claude Code user skills).
  *   3. claude-project — <cwd>/.claude/skills/<name>/SKILL.md (Claude Code project skills).
@@ -24,7 +27,7 @@ import * as path from "node:path";
 import type { ToolExecutor, ToolResult } from "../tools";
 import { BUILTIN_SKILLS } from "./builtin-skills";
 
-export type SkillSource = "builtin" | "claude-user" | "claude-project" | "workspace";
+export type SkillSource = "codex" | "claude-plugin" | "builtin" | "claude-user" | "claude-project" | "workspace";
 
 export interface Skill {
   /** Sanitized invocation name: [a-z0-9-]. */
@@ -140,6 +143,61 @@ function loadClaudeSkillsDir(dir: string, source: SkillSource): Skill[] {
   return skills;
 }
 
+const readText = (file: string): string => {
+  try {
+    return fs.readFileSync(file, "utf8");
+  } catch {
+    return ""; // absent or unreadable — no skills from it
+  }
+};
+
+const readJson = (file: string): unknown => {
+  try {
+    return JSON.parse(readText(file));
+  } catch {
+    return undefined;
+  }
+};
+
+/** Skills of the Claude Code plugins the user has switched on. */
+function claudePluginSkills(homeDir: string): Skill[] {
+  const root = path.join(homeDir, ".claude");
+  const settings = readJson(path.join(root, "settings.json")) as { enabledPlugins?: Record<string, unknown> } | undefined;
+  const installed = readJson(path.join(root, "plugins", "installed_plugins.json")) as
+    | { plugins?: Record<string, Array<{ installPath?: unknown; scope?: unknown }>> }
+    | undefined;
+  return Object.entries(settings?.enabledPlugins ?? {}).flatMap(([id, on]) => {
+    if (on !== true) return [];
+    const installs = installed?.plugins?.[id];
+    const install = Array.isArray(installs) ? (installs.find((i) => i.scope === "user") ?? installs[0]) : undefined;
+    return typeof install?.installPath === "string"
+      ? loadClaudeSkillsDir(path.join(install.installPath, "skills"), "claude-plugin")
+      : [];
+  });
+}
+
+/** Codex's own skills and those of its enabled plugins (newest cached version). */
+function codexSkills(homeDir: string): Skill[] {
+  const root = path.join(homeDir, ".codex");
+  const dirs = [path.join(root, "skills", ".system"), path.join(root, "skills")];
+  // `[plugins."name@marketplace"]` followed by its keys, up to the next table.
+  for (const table of readText(path.join(root, "config.toml")).split(/^(?=\[)/m)) {
+    const id = /^\[plugins\."([\w.-]+)@([\w.-]+)"\]/.exec(table);
+    if (id === null || !/^enabled\s*=\s*true\b/m.test(table)) continue;
+    const [, name = "", marketplace = ""] = id;
+    const versions = path.join(root, "plugins", "cache", marketplace, name);
+    let found: string[] = [];
+    try {
+      found = fs.readdirSync(versions).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+    } catch {
+      continue; // enabled but not downloaded
+    }
+    const latest = found.at(-1);
+    if (latest !== undefined) dirs.push(path.join(versions, latest, "skills"));
+  }
+  return dirs.flatMap((dir) => loadClaudeSkillsDir(dir, "codex"));
+}
+
 /** Shepherd-native workspace skills: flat `<cwd>/.shepherd/skills/*.md|.markdown`. */
 function loadWorkspaceSkills(cwd: string): Skill[] {
   const dir = skillsDir(cwd);
@@ -184,6 +242,8 @@ function loadWorkspaceSkills(cwd: string): Skill[] {
 export function loadSkills(cwd: string, homeDir: string = os.homedir()): Skill[] {
   const byName = new Map<string, Skill>();
   const ordered: Skill[][] = [
+    codexSkills(homeDir),
+    claudePluginSkills(homeDir),
     loadBuiltinSkills(),
     loadClaudeSkillsDir(path.join(homeDir, ".claude", "skills"), "claude-user"),
     loadClaudeSkillsDir(path.join(cwd, ".claude", "skills"), "claude-project"),

@@ -262,8 +262,10 @@ same on demand (preview, then confirm), and stale tool output is cleared from 60
 working directory and injected into the system prompt, so repo conventions apply to every
 session.
 
-**Skills:** reusable workflow guides, discovered from four sources — six built-in defaults
-(`review`, `test`, `refactor`, `debug`, `document`, `plan`, always present), your Claude Code
+**Skills:** reusable workflow guides — built-in defaults
+(`review`, `test`, `refactor`, `debug`, `document`, `plan` and more, always present), the skills of
+Codex (`~/.codex/skills` and its enabled plugins) and of the Claude Code plugins you have switched
+on (these two never replace a skill of the same name), your Claude Code
 skills (`~/.claude/skills/<name>/SKILL.md` and `<cwd>/.claude/skills/<name>/SKILL.md`, loaded
 as-is — no conversion needed), and Shepherd-native markdown under `.shepherd/skills/<name>.md`
 (YAML frontmatter with `description`). Same name across sources? The more specific source wins
