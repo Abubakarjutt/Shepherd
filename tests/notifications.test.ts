@@ -47,6 +47,28 @@ async function waitFor(pred: () => boolean, deadlineMs: number): Promise<boolean
   return pred();
 }
 
+/**
+ * Poll until the file exists AND parses as JSON — the shell redirect (`cat >
+ * file`) creates/truncates the file at spawn, before the notifier's stdin JSON
+ * lands, so an existence-only check can catch the empty window and parse ""
+ * instantly (a real race on loaded runners). Keeps polling through empty and
+ * partial writes; throws a clear error on deadline.
+ */
+async function waitForJson(file: string, deadlineMs: number): Promise<Record<string, unknown>> {
+  const deadline = Date.now() + deadlineMs;
+  while (Date.now() < deadline) {
+    if (existsSync(file)) {
+      try {
+        return JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+      } catch {
+        // empty or partial — the spawn is still landing the payload; keep polling
+      }
+    }
+    await Bun.sleep(20);
+  }
+  throw new Error(`waitForJson: ${file} never landed parseable JSON within ${deadlineMs}ms`);
+}
+
 /** The tool_result blocks of the last user message carrying tool results. */
 function toolResults(session: ChatSession): Array<{ is_error?: boolean; content: unknown }> {
   for (let i = session.messages.length - 1; i >= 0; i--) {
@@ -117,8 +139,7 @@ test("command spawn lands hooks-shaped JSON on stdin — the event key at top le
   const file = join(root, "notify-approval.json");
   const notify = createNotifier({ command: `cat > ${file}` }, { cwd: root, log: () => {} });
   notify?.({ event: "approval-needed", tool: "run_command", resource: "true" });
-  expect(await waitFor(() => existsSync(file), 5_000)).toBe(true);
-  const parsed = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+  const parsed = await waitForJson(file, 5_000);
   expect(parsed["event"]).toBe("approval-needed");
   expect(parsed["tool"]).toBe("run_command");
   expect(parsed["resource"]).toBe("true");
@@ -129,8 +150,7 @@ test("the job-complete payload rides the same stdin contract", async () => {
   const file = join(root, "notify-job.json");
   const notify = createNotifier({ command: `cat > ${file}` }, { cwd: root, log: () => {} });
   notify?.({ event: "job-complete", id: 7, command: "sleep 1", status: "completed", exitCode: 0 });
-  expect(await waitFor(() => existsSync(file), 5_000)).toBe(true);
-  const parsed = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+  const parsed = await waitForJson(file, 5_000);
   expect(parsed["event"]).toBe("job-complete");
   expect(parsed["id"]).toBe(7);
   expect(parsed["command"]).toBe("sleep 1");
@@ -148,8 +168,7 @@ test("bell + command combined: both effects fire on one notify", async () => {
   );
   notify?.({ event: "turn-complete", status: "completed" });
   expect(written).toEqual(["\x07"]);
-  expect(await waitFor(() => existsSync(file), 5_000)).toBe(true);
-  const parsed = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+  const parsed = await waitForJson(file, 5_000);
   expect(parsed["event"]).toBe("turn-complete");
   expect(parsed["status"]).toBe("completed");
 });
