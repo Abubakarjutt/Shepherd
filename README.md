@@ -195,8 +195,10 @@ shepherd gate                   # runs the gates, prints the verdict
   verifies before claiming done (runs tests/typecheck and reports actual results), never
   weakens or deletes tests, and cites file paths.
 
-Slash commands: `/help`, `/model` (list configured providers, `(current)` marked;
-`/model <name>` hot-swaps mid-session), `/resume` (list saved sessions; `/resume <n|id>`
+Slash commands: `/help`, `/model` (lists the models each provider serves right now, numbered —
+OpenAI-compatible servers such as Ollama, Splash and oMLX are asked via `GET {baseUrl}/models`;
+`/model <number|model|provider>` hot-swaps mid-session, and chat warns at startup when the
+configured model is not served), `/resume` (list saved sessions; `/resume <n|id>`
 continues one), `/fork` (branch the conversation into a new session — history copied,
 parent untouched), `/checkpoints` (list rewind checkpoints), `/rewind <n>` (restore
 checkpoint n), `/cost` (this session's token usage + estimate), `/skills`,

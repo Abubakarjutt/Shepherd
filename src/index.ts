@@ -65,7 +65,8 @@ import { CodeIndex } from "./index/store";
 import { routeFixVerdict, runFixLoop } from "./loop/fixLoop";
 import { runRetro, meditateRetros, pruneMeditateDebt, applySkillProposals } from "./loop/retro";
 import { loadPermissionRules } from "./permissions/store";
-import { ProviderResolutionError, resolveProvider, resolveProviderEntry } from "./providers";
+import { ProviderResolutionError, providerModels, resolveProvider, resolveProviderEntry } from "./providers";
+import type { ProviderCatalogEntry } from "./chat/tui";
 import type { Provider, ResolvedProvider } from "./providers";
 import type { McpServerClient } from "./mcp/client";
 import type { McpPromptCommand } from "./mcp/prompts";
@@ -1362,19 +1363,16 @@ function chatStopHooks(config: ShepherdConfig): HookEntry[] | undefined {
 }
 
 /** M6 /model catalog: every configured provider, resolution failures carried as notes. */
-function buildProviderCatalog(
-  config: ShepherdConfig,
-): { name: string; provider?: Provider; note?: string; contextWindow?: number }[] {
-  const catalog: { name: string; provider?: Provider; note?: string; contextWindow?: number }[] = [];
-  for (const name of Object.keys(config.providers)) {
+function buildProviderCatalog(config: ShepherdConfig): ProviderCatalogEntry[] {
+  return Object.keys(config.providers).map((name) => {
+    const live = providerModels(config, name);
     try {
       const { provider, contextWindow } = resolveProviderEntry(config, name);
-      catalog.push({ name, provider, ...(contextWindow !== undefined ? { contextWindow } : {}) });
+      return { name, provider, ...(contextWindow !== undefined ? { contextWindow } : {}), ...live };
     } catch (err) {
-      catalog.push({ name, note: err instanceof Error ? err.message : String(err) });
+      return { name, note: err instanceof Error ? err.message : String(err), ...live };
     }
-  }
-  return catalog;
+  });
 }
 
 /** --resume: load the saved session or exit 3 (after stopping any MCP servers we started). */

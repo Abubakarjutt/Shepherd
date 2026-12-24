@@ -26,5 +26,9 @@ providers:
   splash:
     kind: openai
     baseUrl: "http://localhost:8001/v1"
+  ollama:
+    kind: openai
+    baseUrl: "http://localhost:11434/v1"
+    model: "gemma4:e4b"
 defaultProvider: splash
-defaultModel: "local/qwen4"
+defaultModel: "local/glimmer" # /model lists what each server has now

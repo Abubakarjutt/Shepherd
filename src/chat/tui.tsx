@@ -125,6 +125,8 @@ import { parsePromptArgs, renderPromptText } from "../mcp/prompts";
 import type { McpPromptCommand } from "../mcp/prompts";
 import { MARK_GLYPHS, statusLine as fitStatusLine, toolLine, toolMark, truncateEnd } from "./view";
 import pkg from "../../package.json";
+import { modelListing, pickModel, type ProviderModels } from "./models";
+import type { ServedModel } from "../providers/discovery";
 import { handleThemeCommand, resolveTheme, DEFAULT_THEME } from "./theme";
 import type { ThemeName, ThemePalette } from "./theme";
 
@@ -144,6 +146,12 @@ export interface ProviderCatalogEntry {
   provider?: Provider;
   note?: string;
   contextWindow?: number;
+  /** The configured model, when there is one. */
+  model?: string;
+  /** Asks the server what it serves (OpenAI-compatible providers only). */
+  listModels?: () => Promise<ServedModel[]>;
+  /** A provider for any served model (OpenAI-compatible providers only). */
+  withModel?: (model: string) => Provider;
 }
 
 export interface ChatLaunchOptions {
@@ -252,7 +260,7 @@ const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", 
 const BUILTIN_HINTS: ReadonlyArray<[string, string]> = [
   ["/help", "show commands"],
   ["/attach", "queue an image for the next message"],
-  ["/model", "list or switch providers"],
+  ["/model", "list or switch models"],
   ["/resume", "list saved sessions"],
   ["/fork", "branch this conversation"],
   ["/checkpoints", "list rewind checkpoints"],
@@ -272,8 +280,8 @@ const HELP_TEXT =
   "slash commands:\n" +
   "  /help            show this help\n" +
   "  /attach <path>   queue an image (png/jpg/jpeg/gif/webp, ≤5 MiB) for the next message\n" +
-  "  /model           list configured providers\n" +
-  "  /model <name>    switch provider mid-conversation\n" +
+  "  /model           list the models each provider serves right now\n" +
+  "  /model <n|name>  switch model or provider mid-conversation\n" +
   "  /resume          list saved sessions\n" +
   "  /resume <n|id>   resume a saved session (number from /resume, or session id)\n" +
   "  /fork            branch the conversation into a new session (history copied; the parent stays untouched)\n" +
@@ -696,6 +704,24 @@ function Choice({ keys, children }: { keys: string; children: ReactNode }) {
   );
 }
 
+/** Each configured provider's live models, asked in parallel; a silent server is reported, not fatal. */
+function askProviders(catalog: readonly ProviderCatalogEntry[]): Promise<ProviderModels[]> {
+  return Promise.all(
+    catalog.map(async (entry): Promise<ProviderModels> => {
+      const configured = entry.model ?? entry.provider?.model;
+      const base = { provider: entry.name, ...(configured !== undefined ? { configured } : {}) };
+      if (entry.listModels === undefined) {
+        return entry.note !== undefined ? { provider: entry.name, problem: entry.note } : base;
+      }
+      try {
+        return { ...base, served: await entry.listModels() };
+      } catch (err) {
+        return { provider: entry.name, problem: err instanceof Error ? err.message : String(err) };
+      }
+    }),
+  );
+}
+
 export function ChatApp({
   initialSession,
   makeSession,
@@ -813,6 +839,26 @@ export function ChatApp({
       if (mentionEpisodeRef.current === episode) setMentionCandidates(candidates);
     });
   }, [value, busy, pendingQuestion, cwd]);
+
+  // A configured model the server no longer serves would only fail at the first
+  // message, as a bare 404: say so up front.
+  useEffect(() => {
+    const entry = catalog.find((e) => e.name === providerName);
+    const model = initialSession.model;
+    void entry?.listModels?.().then(
+      (served) => {
+        if (served.length === 0 || served.some((m) => m.id === model)) return;
+        setItems((prev) => [
+          ...prev,
+          nextItem("error", `${providerName} does not serve ${model} (it has ${served.map((m) => m.id).join(", ")}) — /model to choose`),
+        ]);
+      },
+      () => {
+        setItems((prev) => [...prev, nextItem("error", `${providerName} is not reachable — /model lists what is`)]);
+      },
+    );
+    // Once, at launch.
+  }, []);
 
   // Install the session's approval/event seams; remove them on unmount.
   useEffect(() => {
@@ -1146,33 +1192,33 @@ export function ChatApp({
       return;
     }
 
-    // /model — list or hot-swap
+    // /model — list what every server serves, or hot-swap
     if (text === "/model" || text.startsWith("/model ")) {
       const arg = text.slice("/model".length).trim();
-      if (arg === "") {
-        const lines = catalog.map((e) => {
-          const current = e.name === currentKey ? "(current)" : "";
-          const tail = e.note !== undefined ? e.note : e.provider !== undefined ? e.provider.model : "";
-          return `  ${e.name.padEnd(14)}${current}${current !== "" && tail !== "" ? " " : ""}${tail}`;
-        });
-        setItems((prev) => [
-          ...prev,
-          nextItem("system", `configured providers:\n${lines.join("\n")}\nswitch with: /model <name>`),
-        ]);
-        return;
-      }
-      const entry = catalog.find((e) => e.name === arg);
-      if (entry === undefined) {
-        setItems((prev) => [...prev, nextItem("system", `unknown provider "${arg}" — /model to list`)]);
-      } else if (entry.provider === undefined) {
-        setItems((prev) => [...prev, nextItem("system", `provider "${arg}" unavailable: ${entry.note ?? "resolution failed"}`)]);
-      } else {
-        const prov = entry.provider;
-        session.setProvider(prov, entry.contextWindow);
+      const note = (message: string): void => setItems((prev) => [...prev, nextItem("system", message)]);
+      void askProviders(catalog).then((groups) => {
+        if (arg === "") {
+          note(modelListing(groups, { provider: currentKey, model: session.model }));
+          return;
+        }
+        const picked = pickModel(arg, groups);
+        if ("error" in picked) {
+          note(picked.error);
+          return;
+        }
+        const { choice } = picked;
+        const entry = catalog.find((e) => e.name === choice.provider);
+        const provider = entry?.withModel?.(choice.model) ?? entry?.provider;
+        if (entry === undefined || provider === undefined) {
+          note(`provider "${choice.provider}" unavailable: ${entry?.note ?? "resolution failed"}`);
+          return;
+        }
+        const contextWindow = choice.contextWindow ?? entry.contextWindow;
+        session.setProvider(provider, contextWindow);
         setCurrentKey(entry.name);
-        onProviderSwitch?.(entry);
-        setItems((prev) => [...prev, nextItem("system", `switched to ${entry.name} (${prov.model})`)]);
-      }
+        onProviderSwitch?.({ ...entry, provider, ...(contextWindow !== undefined ? { contextWindow } : {}) });
+        note(`switched to ${entry.name} (${provider.model})`);
+      });
       return;
     }
 
