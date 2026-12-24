@@ -538,6 +538,15 @@ export interface ShepherdConfig {
   defaultProvider?: string;
   defaultModel?: string;
   /**
+   * D7: TUI color theme — display-only, affects the interactive chat surface
+   * alone. "default" is today's palette (cyan/green/red/yellow/magenta);
+   * "colorblind" swaps the CVD-confused green/red pair (success -> blue,
+   * error -> redBright). `/theme` in the TUI switches for the session only;
+   * set this key to persist. NO_COLOR in the environment overrides both and
+   * forces monochrome. Omitted = "default".
+   */
+  theme?: "default" | "colorblind";
+  /**
    * C8: per-model pricing (USD per million tokens) — the ONLY source of the
    * dollar estimates `/cost` renders. Keyed by model id; unpriced models show
    * tokens only. No built-in table ships — the user maintains this.

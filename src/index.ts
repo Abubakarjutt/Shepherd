@@ -1537,6 +1537,10 @@ async function cmdChat(opts: CliOptions): Promise<void> {
     // /cost dollar estimates — reaches every session the TUI builds; print
     // mode and the task runner pass none (tokens only, R5).
     ...(config.pricing !== undefined ? { pricing: config.pricing } : {}),
+    // D7 themes: the config `theme:` key seeds the TUI palette (display-only;
+    // /theme switches session-locally, NO_COLOR overrides). Print mode and the
+    // task runner never pass it — "default" applies by absence.
+    ...(config.theme !== undefined ? { theme: config.theme } : {}),
     // C11 notifications: every session the TUI builds (fresh AND resumed) carries
     // the notifier — approval-needed fires before the prompt, turn-complete at
     // settle. Print mode and the task runner pass none (inactive by absence).

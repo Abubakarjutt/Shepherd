@@ -304,6 +304,13 @@ present a plan before touching anything:
 3. **Provider wrapper — transparent refresh** (src/providers/oauth.ts) — `OAuthProvider` implements `Provider` and wraps `AnthropicProvider`: `step()` obtains a fresh token (refresh within 5 minutes of `expiresAt`; a failed refresh fails loudly pointing at re-login), then delegates to `new AnthropicProvider({ apiKey: token.accessToken })`. Absent token → typed `ProviderError` kind `"authentication"`: "OAuth requires interactive login — run `shepherd auth login` first".
 4. **Resolution + CLI** (src/providers/index.ts, src/auth/login.ts, src/index.ts) — `resolveProviderEntry` gains the `kind: "oauth"` branch (baseUrl validated as a URL; `apiKeyEnv` ignored); resolution stays synchronous — the token is consulted when the provider steps, not when it resolves. `shepherd auth login|status|logout` (src/auth/login.ts): login runs the flow for every `kind: "oauth"` provider; status prints expiry + scopes, never the token; logout removes stored tokens. src/index.ts carries only the COMMANDS/RUNNERS/HELP registration; src/providers/openai.ts and src/chat/session.ts are UNCHANGED — OAuth rides the existing wire protocol, and no config keys are added beyond `kind: "oauth"`.
 
+**Color themes (D7)** adds `theme: default | colorblind` — TUI color themes over a closed set of semantic roles, display-only by construction:
+
+1. **Theme model** (src/chat/theme.ts) — five semantic roles (`accent`, `success`, `error`, `warn`, `highlight`) map to semantic ANSI color names via `ThemePalette`; `ThemeName` derives from `ShepherdConfig["theme"]` so config validation and the TUI can never drift from the closed set. `default` is EXACTLY the pre-D7 hardcoded palette (cyan/green/red/yellow/magenta — zero visual change for unset configs); `colorblind` swaps the one CVD-confused pair (success → blue, error → redBright) as an ANSI-16 best effort. `resolveTheme(name, env)` applies NO_COLOR precedence (any non-empty value → all-undefined monochrome palette, per no-color.org) and throws on unknown names (fail-closed defense in depth — validation and the /theme dispatch guard upstream).
+2. **Config key** (src/types.ts, src/config/index.ts) — `theme` joins `TOP_LEVEL_KEYS`; validation accepts only `"default" | "colorblind"` (anything else, including non-strings, is a `ConfigError`); omission materializes no value — the TUI resolves the default by absence.
+3. **TUI wiring** (src/chat/tui.tsx) — every semantic color site reads the resolved palette (`resolveTheme(themeName, process.env)` per render, so NO_COLOR is read live); `meterColor` returns semantic roles (`success | warn | error`) instead of raw colors so the context meter follows the theme. `/theme` sits beside `/mode`: no arg → status naming the active theme, valid name → session-local switch, anything else → an honest rejection naming the closed set. The branch logic is the pure `handleThemeCommand(arg, current)` — testable without rendering. Switching is session-local by design; the `theme:` config key is the persistence mechanism (the status/switch notes say so).
+4. **Launch wiring** (src/index.ts) — cmdChat passes `theme: config.theme` into `launchChat` (one conditional line); print mode, the task runner, sessions, and the Provider seam never see a color choice — the standing "semantic ANSI colors only, never a forced background" contract is unchanged, and the palette only ever supplies color NAMES.
+
 ## Decisions
 
 - **Block at the tool-policy seam, after hooks and before the permission gate** —
@@ -828,3 +835,25 @@ present a plan before touching anything:
   with the typed authentication error (absent by construction — no flow is ever
   started on those paths, and resolution stays synchronous so nothing blocks a
   non-OAuth run).
+- **D7: ANSI-16 approximation** — `colorblind` maps roles to ANSI-16 color
+  NAMES, not a per-user CVD simulation; terminals vary in how they render
+  bright variants. Accepted: the pair that matters (success/error) becomes
+  blue/redBright — maximally separated on every ANSI-16 terminal — and the
+  limitation is documented rather than silently approximated further.
+- **D7: closed-set duplication** — theme names live in two places: the type in
+  src/types.ts (the single source of truth) and THEME_NAMES in src/chat/theme.ts,
+  derived from `ShepherdConfig["theme"]` so they cannot drift; a third copy in
+  config validation is asserted by tests (every THEME_NAMES entry passes
+  validation).
+- **D7: session-local confusion** — users may expect `/theme` to persist; the
+  switch note and README both state that `theme:` in .shepherd.yaml is the
+  persistence mechanism. Deliberate: a slash command must not write config files.
+- **D7: NO_COLOR precedence** — NO_COLOR (any non-empty value) wins over any
+  theme, including `theme: colorblind`; the env check is read per render, so
+  exporting it mid-session takes effect immediately. `NO_COLOR=""` is NOT
+  monochrome (the no-color.org convention checks emptiness).
+- **D7: palette drift** — a future color site added outside the palette would
+  silently break the theme contract; the standing review rule (every semantic
+  color site reads the palette, never a literal) is the mitigation, and the
+  default palette equals the pre-D7 literals exactly so today's renders are
+  provably unchanged.

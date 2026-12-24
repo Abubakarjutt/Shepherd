@@ -62,6 +62,7 @@ const TOP_LEVEL_KEYS = new Set([
   "providers",
   "defaultProvider",
   "defaultModel",
+  "theme",
   "pricing",
   "mcpServers",
   "lspServers",
@@ -927,6 +928,16 @@ export function validateConfig(raw: Record<string, unknown>, path = "<config>"):
   }
   if (raw.defaultModel !== undefined) {
     config.defaultModel = reqString(raw, "defaultModel", path);
+  }
+
+  // theme (D7) — TUI color theme, display-only. Closed set: anything outside
+  // "default" | "colorblind" (or a non-string) is a ConfigError, fail-closed
+  // like every other key. Omitted = "default" (no value materialized).
+  if (raw.theme !== undefined) {
+    if (raw.theme !== "default" && raw.theme !== "colorblind") {
+      throw new ConfigError(`${path}:theme must be "default" or "colorblind" (got ${JSON.stringify(raw.theme)})`);
+    }
+    config.theme = raw.theme;
   }
 
   // pricing (C8) — per-model USD-per-million-token prices: the ONLY source of

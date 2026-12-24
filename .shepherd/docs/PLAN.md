@@ -341,6 +341,29 @@
     subagents fail loudly when OAuth is required (absent by construction);
     src/providers/openai.ts and src/chat/session.ts UNCHANGED (OAuth rides the
     existing AnthropicProvider wire protocol).
+23. **D7 TUI color themes** — src/types.ts (`theme?: "default" | "colorblind"`
+    on `ShepherdConfig` — closed set, doc comment; display-only) →
+    src/chat/theme.ts (NEW — `ThemeRole`/`ThemePalette`/`ThemeName` (derived from
+    `ShepherdConfig["theme"]` — one source of truth); `THEME_NAMES`/`DEFAULT_THEME`;
+    `PALETTES` — `default` = exactly the pre-D7 hardcoded colors, `colorblind`
+    swaps success→blue + error→redBright; `MONOCHROME`; `resolveTheme(name, env)`
+    with NO_COLOR precedence (any non-empty value wins, `NO_COLOR=""` does not)
+    and a loud throw on unknown names; pure `handleThemeCommand(arg, current)` →
+    `ThemeCommandResult` status/switch/invalid) → src/config/index.ts (`theme` in
+    `TOP_LEVEL_KEYS`; validation accepts only the two names, else `ConfigError`;
+    omission materializes no value) → src/chat/tui.tsx (`ChatLaunchOptions.theme?`
+    + `ChatAppProps.theme?`; session-local `themeName` state seeded from config;
+    `resolveTheme(themeName, process.env)` per render; EVERY semantic color site
+    becomes a palette lookup; `meterColor` returns semantic roles; `/theme`
+    dispatch beside `/mode` + BUILTIN_HINTS + HELP_TEXT) → src/index.ts (cmdChat
+    passes `theme: config.theme` into `launchChat` — the only edit there) →
+    tests/theme.test.ts (NEW — pure helpers only: palette equality, NO_COLOR
+    precedence, all three /theme branches, config validation incl. unknown-key
+    rejection; no rendering, no live API calls) → README.md +
+    .shepherd/docs/DESIGN.md + .shepherd/docs/PLAN.md (D7 blocks). Display-only —
+    sessions, the Provider seam, print mode, and the task runner never see a color
+    choice; `/theme` switching is session-local (the `theme:` key persists);
+    NO_COLOR overrides every theme.
 
 ## Test Plan
 
@@ -567,3 +590,8 @@
   `bun run test` + typecheck green, mock token stores + mock callback server
   with fresh tmpdir fixtures — zero live API calls, no new config keys beyond
   `kind: "oauth"`, docs carry the D6 blocks).
+- The D7 PR passes the shepherd-gate check with verdict pass against spec
+  theme loaded from the base ref (acceptance checks A1–A6: full
+  `bun run test` + typecheck green, tests/theme.test.ts pure helpers only —
+  no rendering, no live API calls; display-only with sessions/Provider/print/
+  task unchanged, docs carry the D7 blocks).
