@@ -137,7 +137,10 @@ test("report is capped at MAX_TASK_RESULT_CHARS (tail kept — the final answer 
 
 test("empty child report gets an explicit placeholder", async () => {
   const provider = new MockProvider();
-  provider.enqueue(mockMessage({ content: [] }));
+  // Three empty closings exhaust the self-heal cap → completed with empty report text.
+  for (let i = 0; i < 3; i++) {
+    provider.enqueue(mockMessage({ content: [] }));
+  }
   const res = await makeTaskTool(provider).execute({ description: "d", prompt: "p" });
   expect(res.isError).toBeUndefined();
   expect(res.content).toContain("(the subagent produced no report text)");
