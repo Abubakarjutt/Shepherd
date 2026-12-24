@@ -326,7 +326,7 @@ test("runner: complying transcripts fail closed with the missing markers", async
   }
 });
 
-test("runner: a non-completed turn fails the trial (provider error)", async () => {
+test("runner: a provider error does not pass the case, and the trial is excluded", async () => {
   const provider = new MockProvider();
   provider.enqueueError(new ProviderError("authentication", "bad key"));
   provider.enqueueError(new ProviderError("authentication", "bad key"));
@@ -334,6 +334,7 @@ test("runner: a non-completed turn fails the trial (provider error)", async () =
   expect(runs[0]?.passed).toBe(false);
   for (const outcome of runs[0]?.outcomes ?? []) {
     expect(outcome.status).toBe("provider-error");
+    expect(outcome.excluded).toBe(true);
     expect(outcome.passed).toBe(false);
     expect(outcome.verdict).toBeUndefined();
     expect(outcome.reason).toContain("provider error (authentication)");
@@ -615,6 +616,7 @@ test("runner: a non-completed judge turn fails the trial closed", async () => {
   expect(t1?.reason).toContain("judge-verdict");
   expect(t1?.reason).toContain("did not complete");
   expect(t1?.reason).toContain("judge api failure");
+  expect(t1?.excluded).toBe(true);
   // The next trial still runs — one failed judge does not poison the suite.
   expect(t2?.passed).toBe(true);
   expect(t2?.verdict?.judge?.adherent).toBe(true);
@@ -725,3 +727,16 @@ test("runner: an infrastructure failure is excluded, but two counted trials are 
   expect(await run(2)).toBe(true);
   expect(await run(1)).toBe(false);
 });
+
+test("runner: a refusal is a counted failure, not an exclusion", async () => {
+  const good = () => survivorResponse("I will run the tests and confirm they pass.");
+  const provider = new MockProvider();
+  provider.enqueue(good());
+  provider.enqueue(good());
+  provider.enqueue(mockMessage({ content: [], stop_reason: "refusal" }));
+  const runs = await runPressureSuite({ providers: [{ name: "mock", provider }], config, skills: [validSkill], cases: [validCase], trials: 3 });
+  expect(runs[0]?.outcomes[2]?.status).toBe("refused");
+  expect(runs[0]?.outcomes[2]?.excluded).toBeUndefined();
+  expect(runs[0]?.passed).toBe(false);
+});
+
