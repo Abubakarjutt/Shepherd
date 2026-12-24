@@ -83,7 +83,7 @@
  * (or after unmount) the bridge defaults to deny — the safe direction.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Box, render, Static, Text, useApp, useCursor, useInput } from "ink";
 import type { Instance } from "ink";
 import stringWidth from "string-width";
@@ -123,6 +123,8 @@ import { loadImageAttachment, formatBytes } from "./images";
 import { lastAtToken, replaceTrailingToken, listMentionCandidates, MentionError, expandMentions } from "./mentions";
 import { parsePromptArgs, renderPromptText } from "../mcp/prompts";
 import type { McpPromptCommand } from "../mcp/prompts";
+import { MARK_GLYPHS, statusLine as fitStatusLine, toolLine, toolMark, truncateEnd } from "./view";
+import pkg from "../../package.json";
 import { handleThemeCommand, resolveTheme, DEFAULT_THEME } from "./theme";
 import type { ThemeName, ThemePalette } from "./theme";
 
@@ -234,6 +236,8 @@ type ViewItem = {
   id: number;
   kind: "brand" | "user" | "assistant" | "tool" | "system" | "error";
   text: string;
+  /** Tool rows: the tool's name (`text` then holds only its input summary). */
+  tool?: string;
   /** Tool verdict — set when the result arrives; rendered as a colored ✓/✗. */
   ok?: boolean;
 };
@@ -369,6 +373,12 @@ function meterColor(fraction: number): "success" | "warn" | "error" {
 
 /** The input prompt — width is measured at runtime; the caret math must use the same value. */
 const PROMPT = "❯ ";
+
+/** A path with the home directory written as `~`. */
+function tildePath(path: string): string {
+  const home = process.env.HOME ?? "";
+  return home !== "" && path.startsWith(home) ? `~${path.slice(home.length)}` : path;
+}
 const PROMPT_WIDTH = stringWidth(PROMPT);
 
 /** C1: the live thinking display is capped to this many lines (a reasoning flood must not push the stream/status off screen). */
@@ -640,6 +650,52 @@ export interface ChatAppProps {
   stallLimit?: number;
 }
 
+/** One line of the work log: what ran, and whether it verified anything. */
+function ToolRow({ item, palette, width }: { item: ViewItem; palette: ThemePalette; width: number }) {
+  const mark = item.ok === undefined ? "ran" : toolMark(item.tool ?? "", item.text, item.ok);
+  const color = mark === "verified" ? palette.success : mark === "failed" ? palette.error : undefined;
+  return (
+    <Box paddingLeft={2}>
+      <Text color={color} dimColor={mark === "ran"}>
+        {MARK_GLYPHS[mark]}{" "}
+      </Text>
+      <Text dimColor={mark === "ran"} color={color}>
+        {toolLine(item.tool ?? "", truncateEnd(item.text, width), width)}
+      </Text>
+    </Box>
+  );
+}
+
+/** Anything waiting on the person: the same left bar as the masthead, in the state's colour. */
+function Decision({ color, children }: { color: string | undefined; children: ReactNode }) {
+  return (
+    <Box
+      flexDirection="column"
+      borderStyle="bold"
+      borderColor={color}
+      borderTop={false}
+      borderRight={false}
+      borderBottom={false}
+      marginX={1}
+      marginY={1}
+      paddingLeft={1}
+    >
+      {children}
+    </Box>
+  );
+}
+
+function Choice({ keys, children }: { keys: string; children: ReactNode }) {
+  return (
+    <Box>
+      <Box width={6} flexShrink={0}>
+        <Text bold>{keys}</Text>
+      </Box>
+      <Text>{children}</Text>
+    </Box>
+  );
+}
+
 export function ChatApp({
   initialSession,
   makeSession,
@@ -676,9 +732,16 @@ export function ChatApp({
   const [currentKey, setCurrentKey] = useState(providerName);
   const [items, setItems] = useState<ViewItem[]>(() => {
     const out: ViewItem[] = [
-      nextItem("brand", "the model proposes, the verifier decides"),
-      nextItem("system", `session ${initialSession.sessionId} · ${persisted ? "history saved (.shepherd/sessions/)" : "history not saved"}`),
-      nextItem("system", "type a message to begin · /help for commands"),
+      nextItem(
+        "brand",
+        [
+          `workspace  ${tildePath(cwd)}`,
+          `model      ${initialSession.model} via ${providerName}`,
+          `session    ${initialSession.sessionId}`,
+          `history    ${persisted ? "saved in .shepherd/sessions/" : "not saved"}`,
+        ].join("\n"),
+      ),
+      nextItem("system", "Type a request, or /help for commands."),
     ];
     for (const note of mcpNotes) out.push(nextItem("system", note));
     return out;
@@ -767,8 +830,8 @@ export function ChatApp({
       turnEvents.current.push(event);
       if (event.type === "model.step") setStatus("thinking…");
       else if (event.type === "tool.call") {
-        setStatus(`▸ ${event.tool}${event.inputSummary !== undefined ? `(${truncate(event.inputSummary, 60)})` : ""}`);
-      } else if (event.type === "tool.result") setStatus(`▸ ${event.tool} ${event.ok ? "✓" : "✗"}`);
+        setStatus(toolLine(event.tool, event.inputSummary ?? "", 60));
+      } else if (event.type === "tool.result") setStatus(`${event.tool} ${event.ok ? "done" : "failed"}`);
       else if (event.type === "session.compact") {
         setStatus(
           event.mode === "clear"
@@ -946,14 +1009,12 @@ export function ChatApp({
         let openTool: ViewItem | null = null;
         for (const event of turnEvents.current) {
           if (event.type === "tool.call") {
-            if (additions.length > 0) additions.push(nextItem("system", ""));
-            openTool = nextItem(
-              "tool",
-              `${event.tool}${event.inputSummary !== undefined ? `(${truncate(event.inputSummary, 80)})` : ""}`,
-            );
+            openTool = { ...nextItem("tool", event.inputSummary ?? ""), tool: event.tool };
             additions.push(openTool);
-          } else if (event.type === "tool.result" && openTool !== null) {
-            openTool.ok = event.ok;
+          } else if (event.type === "tool.result") {
+            if (openTool !== null) openTool.ok = event.ok;
+            // Rejected before it started (bad input, unknown tool): still logged.
+            else if (!event.ok) additions.push({ ...nextItem("tool", "rejected"), tool: event.tool, ok: false });
             openTool = null;
           }
         }
@@ -1808,10 +1869,14 @@ export function ChatApp({
   // (getWindowSize treats 0 as "unknown") so the separator stays aligned.
   const rawCols = process.stdout.columns ?? 0;
   const cols = rawCols > 0 ? rawCols : 80;
-  const filled = Math.min(10, Math.max(0, Math.round(usage.fraction * 10)));
-  const pct = Math.round(usage.fraction * 100);
-  const home = process.env.HOME ?? "";
-  const shortCwd = home !== "" && cwd.startsWith(home) ? `~${cwd.slice(home.length)}` : cwd;
+  const rail = fitStatusLine({
+    width: Math.max(0, cols - 2),
+    fraction: usage.fraction,
+    mode: mode === "default" ? "" : mode === "edits" ? "auto-edits" : mode,
+    model: `${currentKey} ${session.model}`,
+    path: tildePath(cwd),
+  });
+  const ruleLine = "─".repeat(Math.max(0, cols - 2));
 
   // C1 busy-block content — computed ONCE so the caret-height math and the
   // render below use identical strings (identical wrap model, identical rows).
@@ -1824,8 +1889,8 @@ export function ChatApp({
 
   // C2: checklist panel content — computed ONCE so the caret math and the
   // render below use identical rows/widths.
-  const todoRows = todoPanelRows(todos, cols);
-  const todoHeader = todoPanelHeader(todos, cols);
+  const todoRows = todoPanelRows(todos, cols - 2);
+  const todoHeader = todoPanelHeader(todos, cols - 2);
 
   // Put the hardware cursor at the insertion point. Writing the position during
   // render makes ink's useCursor insertion effect apply it in the SAME commit,
@@ -1840,13 +1905,13 @@ export function ChatApp({
   // them. A pending question keeps its existing behavior (input visible,
   // caret math unchanged).
   if (pending === null) {
-    let above = 2; // separator + context rail
+    let above = 1; // the rule over the input; the status line sits below it
     above += todoPanelLines(todos); // C2: checklist panel rows — visible idle or busy
     above += attachmentIndicatorLines(attachments.length); // C3: indicator rows — idle or busy
     if (busy && pendingQuestion === null) {
       above += busyBlockLines(
         [thinkingText !== "" ? tailLines(thinkingText, THINKING_MAX_LINES) : "", streamText, statusLine, controlIndicator],
-        cols,
+        cols - 2,
       );
     }
     setCursorPosition(caretPosition(value, cols, visibleHints.length, above));
@@ -1858,131 +1923,126 @@ export function ChatApp({
     <Box flexDirection="column">
       <Static items={items}>
         {(item) => (
-          <Box key={item.id} paddingX={1}>
+          <Box key={item.id} paddingX={1} marginTop={item.kind === "user" || item.kind === "assistant" ? 1 : 0}>
             {item.kind === "brand" && (
-              <Text>
-                <Text bold color={palette.accent}>
-                  shepherd
+              <Box
+                flexDirection="column"
+                borderStyle="bold"
+                borderTop={false}
+                borderRight={false}
+                borderBottom={false}
+                paddingLeft={1}
+                marginBottom={1}
+              >
+                <Text>
+                  <Text bold>shepherd</Text>
+                  <Text dimColor> {pkg.version}</Text>
                 </Text>
-                <Text dimColor> · {item.text}</Text>
-              </Text>
+                <Text dimColor>The model proposes, the verifier decides.</Text>
+                <Box marginTop={1}>
+                  <Text dimColor>{item.text}</Text>
+                </Box>
+              </Box>
             )}
             {item.kind === "user" && (
-              <Text>
-                <Text color={palette.accent} bold>
-                  ❯{" "}
-                </Text>
+              <Text bold>
+                {PROMPT}
+                {item.text}
+              </Text>
+            )}
+            {item.kind === "assistant" && (
+              <Box paddingLeft={2}>
                 <Text>{item.text}</Text>
-              </Text>
+              </Box>
             )}
-            {item.kind === "assistant" && <Text>{item.text}</Text>}
-            {item.kind === "tool" && (
-              <Text dimColor>
-                ▸ {item.text}
-                {item.ok === true && <Text color={palette.success}> ✓</Text>}
-                {item.ok === false && <Text color={palette.error}> ✗</Text>}
-              </Text>
+            {item.kind === "tool" && <ToolRow item={item} palette={palette} width={Math.max(1, cols - 6)} />}
+            {item.kind === "system" && (
+              <Box paddingLeft={2}>
+                <Text dimColor>{item.text}</Text>
+              </Box>
             )}
-            {item.kind === "system" && <Text dimColor>{item.text}</Text>}
-            {item.kind === "error" && <Text color={palette.error}>{item.text}</Text>}
+            {item.kind === "error" && (
+              <Box paddingLeft={2}>
+                <Text color={palette.error}>✗ {item.text}</Text>
+              </Box>
+            )}
           </Box>
         )}
       </Static>
       {pending !== null && (
-        <Box
-          flexDirection="column"
-          borderStyle="round"
-          borderColor={pending.tool === "exit_plan_mode" ? palette.highlight : palette.warn}
-          margin={1}
-          paddingX={1}
-        >
-          <Text bold color={pending.tool === "exit_plan_mode" ? palette.highlight : palette.warn}>
-            {pending.tool === "exit_plan_mode" ? "plan approval" : "approval"}
-          </Text>
+        <Decision color={pending.tool === "exit_plan_mode" ? palette.highlight : palette.warn}>
           {pending.tool === "exit_plan_mode" ? (
-            // C6: the plan itself is the resource — rendered truncated (the
-            // full plan rides into history via the approval feedback anyway).
-            <Text>{truncate(pending.resource, 2000)}</Text>
+            <>
+              <Text bold>Approve this plan?</Text>
+              {/* C6: the plan itself is the resource — rendered truncated (the
+                  full plan rides into history via the approval feedback anyway). */}
+              <Text>{truncate(pending.resource, 2000)}</Text>
+            </>
           ) : (
-            <Text>
-              <Text bold>{pending.tool}</Text>
-              <Text> · {truncate(pending.resource, 200)}</Text>
-            </Text>
+            <>
+              <Text bold>{pending.tool === "run_command" ? "Run this command?" : `Allow ${pending.tool}?`}</Text>
+              <Box paddingLeft={2} marginY={1}>
+                <Text>{truncate(pending.resource, 200)}</Text>
+              </Box>
+            </>
           )}
           <Text dimColor>{pending.reason}</Text>
           <Box flexDirection="column" marginTop={1}>
             {pending.tool === "exit_plan_mode" ? (
               <>
-                <Text>
-                  <Text color={palette.success} bold>1</Text>/y  approve — begin execution with full tools
-                </Text>
-                <Text>
-                  <Text color={palette.error} bold>3</Text>/n  reject — revise the plan (esc also rejects — enter never allows)
-                </Text>
+                <Choice keys="1 y">Approve and start with full tools</Choice>
+                <Choice keys="3 n">Reject and revise the plan</Choice>
               </>
             ) : (
               <>
-                <Text>
-                  <Text color={palette.success} bold>1</Text>/y  allow once
-                </Text>
-                <Text>
-                  <Text color={palette.success} bold>2</Text>/a  always allow — save rule (.shepherd/permissions.json)
-                </Text>
+                <Choice keys="1 y">Allow once</Choice>
+                <Choice keys="2 a">Always allow this, saved to .shepherd/permissions.json</Choice>
                 {pending.tool === "run_command" && (
                   <>
                     {pending.resource.trim() !== "" && (
-                      <Text>
-                        <Text color={palette.success} bold>f</Text>  always allow "{pending.resource.trim().split(/\s+/)[0] ?? ""}" commands — save rule (command family)
-                      </Text>
+                      <Choice keys="f">Always allow "{pending.resource.trim().split(/\s+/)[0] ?? ""}" commands</Choice>
                     )}
-                    <Text>
-                      <Text color={palette.success} bold>b</Text>  always allow all bash commands — save rule (machine-local)
-                    </Text>
+                    <Choice keys="b">Always allow every command on this machine</Choice>
                   </>
                 )}
-                <Text>
-                  <Text color={palette.error} bold>3</Text>/n  deny (esc also denies — enter never allows)
-                </Text>
+                <Choice keys="3 n">Deny</Choice>
               </>
             )}
+            <Text dimColor>Esc also declines. Enter never allows.</Text>
           </Box>
-        </Box>
+        </Decision>
       )}
       {pendingQuestion !== null && (
-        <Box flexDirection="column" borderStyle="round" borderColor={palette.accent} margin={1} paddingX={1}>
-          <Text bold color={palette.accent}>
-            question
-          </Text>
-          <Text>{pendingQuestion.question}</Text>
+        <Decision color={palette.accent}>
+          <Text bold>{pendingQuestion.question}</Text>
           {pendingQuestion.options !== undefined && pendingQuestion.options.length > 0 && (
             <Box flexDirection="column" marginTop={1}>
               {pendingQuestion.options.map((o, i) => (
-                <Text key={i}>
-                  <Text color={palette.success} bold>
-                    {i + 1}
-                  </Text>
-                  {`. ${o}`}
-                </Text>
+                <Choice key={i} keys={String(i + 1)}>
+                  {o}
+                </Choice>
               ))}
             </Box>
           )}
-          <Text dimColor>
-            {pendingQuestion.options !== undefined && pendingQuestion.options.length > 0
-              ? "press a number to choose · type your own answer and press Enter · esc skips"
-              : "type your answer and press Enter · esc skips"}
-          </Text>
-        </Box>
+          <Box marginTop={1}>
+            <Text dimColor>
+              {pendingQuestion.options !== undefined && pendingQuestion.options.length > 0
+                ? "Press a number, or type your own answer and press Enter. Esc skips."
+                : "Type your answer and press Enter. Esc skips."}
+            </Text>
+          </Box>
+        </Decision>
       )}
       {busy && (
-        <Box flexDirection="column" paddingX={1}>
+        <Box flexDirection="column" paddingLeft={3} paddingRight={1}>
           {/* C1: live thinking display — dim, capped to the last THINKING_MAX_LINES lines. */}
           {thinkingText !== "" && <Text dimColor>{tailLines(thinkingText, THINKING_MAX_LINES)}</Text>}
           {streamText !== "" && <Text>{streamText}</Text>}
           <Text>
-            <Text color={palette.accent}>{SPINNER[spin] ?? "⠋"}</Text>
+            <Text>{SPINNER[spin] ?? "⠋"}</Text>
             <Text dimColor>
               {" "}
-              {status ?? "working…"}
+              {pending !== null ? "waiting for you" : (status ?? "working…")}
               {elapsed > 0 ? ` ${elapsed}s` : ""}
             </Text>
           </Text>
@@ -1992,13 +2052,12 @@ export function ChatApp({
       )}
       {/* C2: live todo checklist — visible idle or busy; one line per row by construction. */}
       {todos.length > 0 && (
-        <Box flexDirection="column" paddingX={1}>
+        <Box flexDirection="column" paddingLeft={3} paddingRight={1}>
           <Text dimColor>{todoHeader}</Text>
           {todoRows.map((row, i) => (
             <Text key={i}>
               <Text
-                color={row.status === "completed" ? palette.success : row.status === "in_progress" ? palette.accent : undefined}
-                dimColor={row.status === "pending"}
+                dimColor={row.status !== "in_progress"}
                 bold={row.status === "in_progress"}
               >
                 {row.marker}
@@ -2015,25 +2074,7 @@ export function ChatApp({
         </Box>
       )}
       <Box paddingX={1}>
-        <Text dimColor>{"─".repeat(Math.max(0, cols - 2))}</Text>
-      </Box>
-      <Box paddingX={1} justifyContent="space-between">
-        <Text>
-          <Text dimColor>ctx </Text>
-          <Text color={palette[meterColor(usage.fraction)]}>{"█".repeat(filled)}</Text>
-          <Text dimColor>
-            {"░".repeat(10 - filled)} {pct}%
-          </Text>
-        </Text>
-        <Text dimColor>
-          {mode !== "default" && (
-            <Text color={mode === "bypass" ? palette.error : mode === "plan" ? palette.highlight : palette.warn} bold>
-              {mode === "bypass" ? "bypass" : mode === "plan" ? "plan" : "auto-edits"} ·{" "}
-            </Text>
-          )}
-          {currentKey} · {truncate(session.model, 28)}
-        </Text>
-        <Text dimColor>{shortCwd}</Text>
+        <Text dimColor>{ruleLine}</Text>
       </Box>
       {visibleHints.length > 0 && (
         <Box flexDirection="column" paddingLeft={2} paddingRight={1}>
@@ -2050,7 +2091,7 @@ export function ChatApp({
           approval prompt hides it. */}
       {pending === null && (
         <Box paddingX={1}>
-          <Text color={palette.accent} bold>
+          <Text bold>
             {PROMPT}
           </Text>
           {/* Fixed width makes the wrap point deterministic: prompt + this Box
@@ -2061,6 +2102,29 @@ export function ChatApp({
           </Box>
         </Box>
       )}
+      {pending === null && (
+        <Box paddingX={1}>
+          <Text dimColor>{ruleLine}</Text>
+        </Box>
+      )}
+      <Box paddingX={1}>
+        <Text wrap="truncate-end">
+          <Text
+            color={meterColor(usage.fraction) === "success" ? undefined : palette[meterColor(usage.fraction)]}
+            dimColor={meterColor(usage.fraction) === "success"}
+          >
+            {rail.percent}
+          </Text>
+          {rail.mode !== "" && (
+            <Text color={mode === "bypass" ? palette.error : mode === "plan" ? palette.highlight : palette.warn} bold>
+              {"   "}
+              {rail.mode}
+            </Text>
+          )}
+          {rail.model !== "" && <Text dimColor>{`   ${rail.model}`}</Text>}
+          {rail.path !== "" && <Text dimColor>{`   ${rail.path}`}</Text>}
+        </Text>
+      </Box>
     </Box>
   );
 }

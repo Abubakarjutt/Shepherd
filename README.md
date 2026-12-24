@@ -162,10 +162,12 @@ shepherd gate                   # runs the gates, prints the verdict
   on the bottom rail (`auto-edits ·` / `plan ·` in magenta / `bypass ·`). Hard rails never
   bend: banned wrappers and deny rules stay denied, and unattended runs (CI, `--print`)
   ignore modes entirely — an `ask` there still degrades to deny.
-- **Interface:** a persistent bottom rail carries the live context meter (`ctx ███░░░░░░░ 30%`
-  — green, then yellow, then red as compaction nears), the provider · model, and your working
-  directory. Turns animate a braille spinner with elapsed seconds; tool calls show as `▸`
-  lines with ✓/✗ verdicts. Typing a slash command surfaces matching hints, and Tab completes
+- **Interface:** colour reports state and nothing else: green means a test or typecheck command
+  passed, amber means you are needed, red means something failed. Tool calls are logged one per
+  row (`·` ran, `✓` verified, `✗` failed or rejected), and approvals and questions sit behind a
+  left bar. The input sits between two rules with one status line under it: context use (amber,
+  then red as compaction nears), permission mode, provider and model, working directory. Turns
+  animate a braille spinner with elapsed seconds. Typing a slash command surfaces matching hints, and Tab completes
   the first one; typing `@` surfaces file-path hints, and Tab completes the path. The typing
   caret is drawn at the insertion point — like a real terminal — so
   you always see where the next character lands, even as a long line wraps or hints stack up.
@@ -223,8 +225,8 @@ only. Branching a saved conversation: `/resume <id>` then `/fork`.
 
 **Color themes (`theme:`):** `.shepherd.yaml` accepts `theme: default | colorblind` — a
 closed set, display-only (the interactive TUI; print mode, the task runner, sessions, and
-the Provider seam never see a color choice). `default` is the historical palette — cyan
-accent, green success, red error, yellow warn, magenta highlight; `colorblind` swaps the
+the Provider seam never see a color choice). `default` maps state to colour — green
+verified, red failed, yellow needs you, magenta plan approval, cyan question; `colorblind` swaps the
 one color-vision-confused pair (success → blue, error → bright red) and is an ANSI-16
 best effort, not a full simulation. `/theme` (no argument) shows the active theme;
 `/theme default|colorblind` switches it — **for the session only**; the `theme:` config
