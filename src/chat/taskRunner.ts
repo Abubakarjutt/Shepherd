@@ -302,8 +302,9 @@ function makeResult(
 
 /** Stable fingerprint of the incomplete checklist: every unfinished item's
  *  content + status. Completing an item shrinks the list (key changes);
- *  re-planning changes it; nothing changing for stallLimit turns = circling. */
-function checklistKey(incomplete: TodoItem[]): string {
+ *  re-planning changes it; nothing changing for stallLimit turns = circling.
+ *  Exported so the chat TUI's auto-continue mirrors the same fingerprint. */
+export function checklistKey(incomplete: TodoItem[]): string {
   return JSON.stringify(incomplete.map((t) => [t.content, t.status]));
 }
 
@@ -332,8 +333,9 @@ The host continues this task automatically while checklist items remain incomple
   return `${base}\n\n${mandate}\n\n${specLine}`;
 }
 
-/** Continuation prompt: the remaining checklist, verbatim, plus a stall nudge. */
-function buildContinuePrompt(incomplete: TodoItem[], stalls: number, lastStatus: TurnStatus): string {
+/** Continuation prompt: the remaining checklist, verbatim, plus a stall nudge.
+ *  Exported so the chat TUI's auto-continue mirrors the same prompt. */
+export function buildContinuePrompt(incomplete: TodoItem[], stalls: number, lastStatus: TurnStatus): string {
   if (incomplete.length === 0) {
     // Everything completed but the turn ended unsettled (e.g. guard-stop after
     // the final todo update) — one confirmation turn, then completion is judged.

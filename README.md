@@ -89,6 +89,14 @@ shepherd auth login             # OAuth login for kind: "oauth" providers (see p
   counted in the busy area. Interrupt wins over steering: a queue surviving an
   interrupt automatically starts the next turn — typed intent is never
   discarded.
+- **Auto-continue:** when a chat turn settles with checklist items still
+  incomplete, the TUI issues the next turn automatically, carrying the
+  remaining checklist verbatim — the harness keeps working toward the goal
+  instead of halting for a typed "continue". `Esc` stops the loop at any
+  point, approvals still surface during continuation turns, and a checklist
+  unchanged for `task.stallLimit` turns pauses with a note ("type to continue
+  or re-scope"). `--print` mode never auto-continues; `shepherd task` keeps
+  its own continuation bounds.
 - **Todo visibility:** when the agent keeps a working checklist with the `todo`
   tool, a live panel renders between the activity area and the bottom rail —
   one row per item (pending ○, in progress ▶, completed ✓) with a done

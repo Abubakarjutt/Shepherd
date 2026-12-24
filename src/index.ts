@@ -1567,6 +1567,10 @@ async function cmdChat(opts: CliOptions): Promise<void> {
     // C7: interactive rewind checkpoints — only the chat TUI enables them
     // (print mode and the task runner never capture, R8).
     checkpoints: true,
+    // chat-auto-continue: the stall ceiling for the interactive continuation
+    // loop — config.task.stallLimit (config.task is always defined; default 3).
+    // Print mode and the task runner never auto-continue (their own bounds).
+    stallLimit: config.task.stallLimit,
   });
   await instance.waitUntilExit();
   // Kill any running background jobs BEFORE tearing down MCP servers (spec R4).
