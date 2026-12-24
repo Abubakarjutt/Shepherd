@@ -101,6 +101,9 @@ import type { Skill } from "./skills";
 import { loadCustomCommands, renderCustomCommand, resolveSlashInvocation } from "./commands";
 import type { CustomCommand } from "./commands";
 import type { TodoItem } from "./todo";
+// chat-auto-continue: the continuation helpers the task runner owns — the TUI
+// mirrors the same checklist fingerprint and the same continuation prompt.
+import { checklistKey, buildContinuePrompt } from "./taskRunner";
 import { loadMemory, rememberFact, memoryFilePath, MEMORY_MAX_CHARS } from "./memory";
 import { appendSessionEvent, listSessions, loadSession } from "./persistence";
 import type { SessionSummary } from "./persistence";
@@ -217,6 +220,13 @@ export interface ChatLaunchOptions {
    * task runner pass none (inactive by absence — the C4/C7/C8 precedent).
    */
   notify?: NotifyFn;
+  /**
+   * chat-auto-continue: an incomplete checklist unchanged for this many
+   * consecutive continuation turns pauses the auto-continue loop (config
+   * `task.stallLimit`; ChatApp defaults to 3 when absent). cmdChat passes it;
+   * print mode and the task runner never auto-continue (they have their own).
+   */
+  stallLimit?: number;
 }
 
 type ViewItem = {
@@ -477,6 +487,59 @@ export function todoPanelLines(todos: readonly TodoItem[]): number {
 }
 
 /**
+ * chat-auto-continue: the settle decision — what the merged steering/continue
+ * effect does once a turn's `busy` flips back to false. Pure (exported for
+ * tests): no session, no provider, no state of its own.
+ *
+ * - `idle` when the last turn could not continue (status other than
+ *   `completed`/`guard-stop`, including a never-run `null`) or when no checklist
+ *   item remains — the stall/key refs are preserved untouched.
+ * - Otherwise the incomplete checklist gets a fingerprint (`checklistKey`); an
+ *   unchanged fingerprint increments the stall count, a changed one resets it
+ *   to 0. `stalls >= stallLimit` → `paused` (announce exactly at the limit —
+ *   once per stall episode, so the note never repeats while circling);
+ *   else → `continue` with the task runner's continuation prompt and the
+ *   remaining count for the `▶ continuing` note.
+ */
+export interface ContinuationDecision {
+  action: "continue" | "paused" | "idle";
+  /** Stall count after this evaluation (prevStalls + 1 when the key is unchanged). */
+  stalls: number;
+  /** Checklist fingerprint after this evaluation — write it back to the ref. */
+  key: string | null;
+  /** Set only when a pause first trips the stall limit (announce-once). */
+  announce?: boolean;
+  /** Continuation prompt for the next turn (`continue` action only). */
+  prompt?: string;
+  /** Incomplete checklist length (`continue` action only). */
+  remaining?: number;
+}
+
+export function decideContinuation(
+  todos: readonly TodoItem[],
+  lastStatus: TurnStatus | null,
+  prevStalls: number,
+  prevKey: string | null,
+  stallLimit: number,
+): ContinuationDecision {
+  if (lastStatus !== "completed" && lastStatus !== "guard-stop") {
+    return { action: "idle", stalls: prevStalls, key: prevKey };
+  }
+  const incomplete = todos.filter((t) => t.status !== "completed");
+  if (incomplete.length === 0) {
+    return { action: "idle", stalls: prevStalls, key: prevKey };
+  }
+  const key = checklistKey(incomplete);
+  const stalls = key === prevKey ? prevStalls + 1 : 0;
+  if (stalls >= stallLimit) {
+    // announce is SET only at the exact limit — once per stall episode;
+    // circling past the limit stays paused without re-announcing.
+    return { action: "paused", stalls, key, ...(stalls === stallLimit ? { announce: true } : {}) };
+  }
+  return { action: "continue", stalls, key, prompt: buildContinuePrompt(incomplete, stalls, lastStatus), remaining: incomplete.length };
+}
+
+/**
  * C3: the /attach outcome — pure (exported for tests): validates the path
  * through the image loader and returns either the queued block plus feedback
  * ("attached <name> (<size>) — rides with your next message") or null plus an
@@ -572,6 +635,8 @@ export interface ChatAppProps {
   onProviderSwitch?: (entry: ProviderCatalogEntry) => void;
   /** D7: initial color theme (config `theme:`); /theme switches it for the session. */
   theme?: ThemeName;
+  /** chat-auto-continue: stall ceiling for the continuation loop (config `task.stallLimit`; 3 when absent). */
+  stallLimit?: number;
 }
 
 export function ChatApp({
@@ -589,6 +654,7 @@ export function ChatApp({
   customCommands = [],
   onProviderSwitch,
   theme,
+  stallLimit = 3,
 }: ChatAppProps) {
   const { exit } = useApp();
   const { setCursorPosition } = useCursor();
@@ -640,6 +706,13 @@ export function ChatApp({
   const turnEvents = useRef<SessionEvent[]>([]);
   const resumeList = useRef<SessionSummary[]>([]);
   const busyStart = useRef(0);
+  // chat-auto-continue: the settled status of the most recent turn — null until
+  // a turn has run (or when one threw) — plus the cross-turn stall detection
+  // for the incomplete checklist. All three reset on a session swap (/resume,
+  // /fork) so a stale status never continues a DIFFERENT conversation.
+  const lastTurnStatus = useRef<TurnStatus | null>(null);
+  const continueStalls = useRef(0);
+  const lastContinueKey = useRef<string | null>(null);
 
   // Spinner + elapsed clock — runs only while a turn is in flight.
   useEffect(() => {
@@ -855,6 +928,10 @@ export function ChatApp({
           // C3: queued image attachments ride ahead of the send text (undefined → plain string).
           attachmentsToSend,
         );
+        // chat-auto-continue: record the settled status the moment it resolves —
+        // before any rendering work — so the settle effect (which fires when
+        // busy flips false in the finally below) always sees the fresh status.
+        lastTurnStatus.current = result.status;
         const additions: ViewItem[] = [];
         // Tool attempts made during the turn (call + result pairs), separated by blank lines.
         let openTool: ViewItem | null = null;
@@ -887,6 +964,9 @@ export function ChatApp({
         }
         if (additions.length > 0) setItems((prev) => [...prev, ...additions]);
       } catch (err) {
+        // chat-auto-continue: a thrown turn never auto-continues — null status
+        // is idle for decideContinuation (the error item already surfaced).
+        lastTurnStatus.current = null;
         setItems((prev) => [
           ...prev,
           nextItem("error", `error: ${err instanceof Error ? err.message : String(err)}`),
@@ -902,21 +982,63 @@ export function ChatApp({
     [session],
   );
 
-  // C1 auto-continue: when a turn settles with steering still queued — typed
-  // during the final model call, or surviving an interrupt (the loop checks
-  // interrupt BEFORE steering, so the queue is never consumed by a turn that
-  // ends) — the queue starts the next turn automatically. Typed intent is
-  // never silently discarded. The texts were echoed when queued, so the next
-  // turn runs with echo=false; runTurn re-sets busy synchronously, so the
-  // screen never shows an idle gap between the two turns.
+  // chat-auto-continue: a session swap (/resume, /fork) must never continue
+  // spuriously — this clears the status/stall memory BEFORE the settle effect
+  // below evaluates. Declared FIRST so on the same commit (session identity
+  // change) it runs before the settle effect: the settle effect then sees the
+  // cleared refs (null status → idle).
+  useEffect(() => {
+    lastTurnStatus.current = null;
+    continueStalls.current = 0;
+    lastContinueKey.current = null;
+  }, [session]);
+
+  // C1 auto-continue + chat-auto-continue settle effect — ONE effect: two
+  // separate effects would race on busy → false.
+  // 1. Steering takes precedence — a turn settled with typed text still queued
+  //    (typed during the final model call, or surviving an interrupt: the loop
+  //    checks interrupt BEFORE steering, so the queue is never consumed by a
+  //    turn that ends) drains and runs as today; typed intent is never
+  //    silently discarded.
+  // 2. Otherwise the checklist decides: a completed/guard-stop turn with
+  //    incomplete items continues automatically, carrying the remaining
+  //    checklist verbatim; circling on an unchanged checklist pauses with one
+  //    note at the stall limit.
+  // Both continuations run with echo=false (the texts were echoed when queued /
+  // the prompt is harness-authored); runTurn re-sets busy synchronously, so the
+  // screen never shows an idle gap between turns and this effect cannot
+  // double-fire a continuation.
   useEffect(() => {
     if (busy) return;
     const remaining = session.drainSteering();
     if (remaining.length > 0) {
       const joined = remaining.join("\n\n");
       void runTurn(joined, joined, false);
+      return;
     }
-  }, [busy, session, runTurn]);
+    const decision = decideContinuation(
+      todos,
+      lastTurnStatus.current,
+      continueStalls.current,
+      lastContinueKey.current,
+      stallLimit,
+    );
+    continueStalls.current = decision.stalls;
+    lastContinueKey.current = decision.key;
+    if (decision.action === "continue" && decision.prompt !== undefined) {
+      const prompt = decision.prompt;
+      setItems((prev) => [
+        ...prev,
+        nextItem("system", `▶ continuing — ${decision.remaining ?? 0} checklist item(s) incomplete (Esc stops)`),
+      ]);
+      void runTurn(prompt, prompt, false);
+    } else if (decision.action === "paused" && decision.announce === true) {
+      setItems((prev) => [
+        ...prev,
+        nextItem("system", `paused — checklist unchanged for ${decision.stalls} turns — type to continue or re-scope`),
+      ]);
+    }
+  }, [busy, session, todos, runTurn, stallLimit]);
 
   const submit = useCallback(async (typed?: string) => {
     const text = (typed ?? value).trim();
@@ -1988,6 +2110,7 @@ export function launchChat(options: ChatLaunchOptions): Instance {
       mcpPrompts={options.mcpPrompts ?? []}
       customCommands={commands}
       theme={options.theme}
+      stallLimit={options.stallLimit}
       onProviderSwitch={(entry) => {
         if (entry.provider !== undefined) currentProvider = entry.provider;
       }}
