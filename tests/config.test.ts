@@ -438,11 +438,11 @@ test(".shepherd.example.yaml loads as a valid enforce-ready config", () => {
   expect(c.fixLoop.maxIterations).toBe(3);
 });
 
-test("dogfood .shepherd.yaml loads with the local oMLX provider (chat surface; fix loop stays inactive via report-only)", () => {
+test("dogfood .shepherd.yaml loads with the local Splash provider (chat surface; fix loop stays inactive via report-only)", () => {
   const c = loadConfig(join(import.meta.dir, "..", ".shepherd.yaml"));
-  expect(c.defaultProvider).toBe("omlx");
-  expect(c.defaultModel).toBe("Qwen4-35B-A3B-oQ3e-mtp");
-  expect(c.providers.omlx).toEqual({ kind: "openai", baseUrl: "http://localhost:8000/v1" });
+  expect(c.defaultProvider).toBe("splash");
+  expect(c.defaultModel).toBe("local/qwen4");
+  expect(c.providers.splash).toEqual({ kind: "openai", baseUrl: "http://localhost:8001/v1" });
   expect(c.enforcement).toBe("report-only");
 });
 
