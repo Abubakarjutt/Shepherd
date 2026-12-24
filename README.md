@@ -165,7 +165,7 @@ shepherd gate                   # runs the gates, prints the verdict
 - **Interface:** colour reports state and nothing else: green means a test or typecheck command
   passed, amber means you are needed, red means something failed. Tool calls are logged one per
   row (`·` ran, `✓` verified, `✗` failed or rejected), and approvals and questions sit behind a
-  left bar. The input sits between two rules with one status line under it: context use (amber,
+  left bar just above the input, ring the terminal bell and stop the spinner while they wait. The input sits between two rules with one status line under it: context use (amber,
   then red as compaction nears), tokens sent (↑) and received (↓) this session, permission mode, provider and model, working directory. Turns
   animate a braille spinner with elapsed seconds. Typing a slash command surfaces matching hints, and Tab completes
   the first one; typing `@` surfaces file-path hints, and Tab completes the path. The typing

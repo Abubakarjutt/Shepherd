@@ -433,6 +433,25 @@ export function busyBlockLines(parts: readonly string[], cols: number): number {
   return total;
 }
 
+export function questionHint(question: { options?: readonly string[] | undefined }): string {
+  return question.options !== undefined && question.options.length > 0
+    ? "Press a number, or type your own answer and press Enter. Esc skips."
+    : "Type your answer and press Enter. Esc skips.";
+}
+
+/** Rows the question panel takes above the input, for the caret math. */
+export function questionPanelRows(
+  question: { question: string; options?: readonly string[] | undefined },
+  cols: number,
+): number {
+  const text = (part: string): number => busyBlockLines([part], cols - 2);
+  let rows = 1 + text(question.question); // top margin + the question
+  const options = question.options ?? [];
+  // Options sit in a column beside their 6-wide key.
+  if (options.length > 0) rows += 1 + options.reduce((sum, o) => sum + busyBlockLines([o], cols - 8), 0);
+  return rows + 1 + text(questionHint(question)); // gap + the hint
+}
+
 /**
  * C2: todo checklist panel status markers. Pure (exported for tests):
  * completed ✓ (green), in_progress ▶ (cyan, bold), pending ○ (dim).
@@ -685,7 +704,7 @@ function Decision({ color, children }: { color: string | undefined; children: Re
       borderRight={false}
       borderBottom={false}
       marginX={1}
-      marginY={1}
+      marginTop={1}
       paddingLeft={1}
     >
       {children}
@@ -805,17 +824,30 @@ export function ChatApp({
   const lastContinueKey = useRef<string | null>(null);
 
   // Spinner + elapsed clock — runs only while a turn is in flight.
+  // An approval or a question is up: the turn is waiting on the person.
+  const waiting = pending !== null || pendingQuestion !== null;
+
+  // Ring once for each new request, so it is noticed from another window.
+  useEffect(() => {
+    if (pending !== null || pendingQuestion !== null) process.stdout.write("\x07");
+  }, [pending, pendingQuestion]);
+
   useEffect(() => {
     if (!busy) return;
     busyStart.current = Date.now();
     setSpin(0);
     setElapsed(0);
+  }, [busy]);
+
+  // Nothing is animated while waiting: a moving spinner reads as work in progress.
+  useEffect(() => {
+    if (!busy || waiting) return;
     const id = setInterval(() => {
       setSpin((s) => (s + 1) % SPINNER.length);
       setElapsed(Math.max(0, Math.floor((Date.now() - busyStart.current) / 1000)));
     }, 100);
     return () => clearInterval(id);
-  }, [busy]);
+  }, [busy, waiting]);
 
   // C10: @mention hint enumeration — runs once per mention episode: the first
   // keystroke that puts an @token at the tail spawns `git ls-files` (falling
@@ -1933,7 +1965,7 @@ export function ChatApp({
 
   // C1 busy-block content — computed ONCE so the caret-height math and the
   // render below use identical strings (identical wrap model, identical rows).
-  const statusLine = `${SPINNER[spin] ?? "⠋"} ${status ?? "working…"}${elapsed > 0 ? ` ${elapsed}s` : ""}`;
+  const statusLine = waiting ? "" : `${SPINNER[spin] ?? "⠋"} ${status ?? "working…"}${elapsed > 0 ? ` ${elapsed}s` : ""}`;
   const queuedCount = session.queuedSteering;
   const controlIndicator =
     interruptPending || queuedCount > 0
@@ -1950,18 +1982,15 @@ export function ChatApp({
   // so the caret tracks every keystroke — a passive effect would lag one render
   // behind and the caret would trail the text by a character. While an approval
   // waits, the input is hidden: nothing to type into, hide the cursor (ink
-  // restores the shell cursor automatically on unmount). C1: while a turn runs
-  // the input STAYS visible (the user can interrupt or steer), so the caret
-  // must account for the busy block's rows — thinking display, stream, status
-  // line, control indicator — plus the C2 checklist panel's rows, the C3
-  // pending-attachment indicator's rows, and the separator and rail below
-  // them. A pending question keeps its existing behavior (input visible,
-  // caret math unchanged).
+  // restores the shell cursor automatically on unmount). Otherwise the caret
+  // accounts for everything drawn above the input: the busy block, the C2
+  // checklist, the C3 attachment indicator, a pending question and the rule.
   if (pending === null) {
     let above = 1; // the rule over the input; the status line sits below it
     above += todoPanelLines(todos); // C2: checklist panel rows — visible idle or busy
     above += attachmentIndicatorLines(attachments.length); // C3: indicator rows — idle or busy
-    if (busy && pendingQuestion === null) {
+    if (pendingQuestion !== null) above += questionPanelRows(pendingQuestion, cols);
+    if (busy) {
       above += busyBlockLines(
         [thinkingText !== "" ? tailLines(thinkingText, THINKING_MAX_LINES) : "", streamText, statusLine, controlIndicator],
         cols - 2,
@@ -2022,6 +2051,48 @@ export function ChatApp({
           </Box>
         )}
       </Static>
+      {busy && (
+        <Box flexDirection="column" paddingLeft={3} paddingRight={1}>
+          {/* C1: live thinking display — dim, capped to the last THINKING_MAX_LINES lines. */}
+          {thinkingText !== "" && <Text dimColor>{tailLines(thinkingText, THINKING_MAX_LINES)}</Text>}
+          {streamText !== "" && <Text>{streamText}</Text>}
+          {!waiting && (
+            <Text>
+              <Text>{SPINNER[spin] ?? "⠋"}</Text>
+              <Text dimColor>
+                {" "}
+                {status ?? "working…"}
+                {elapsed > 0 ? ` ${elapsed}s` : ""}
+              </Text>
+            </Text>
+          )}
+          {/* C1: interrupt-requested / queued-steering indicator. */}
+          {controlIndicator !== "" && <Text dimColor>{controlIndicator}</Text>}
+        </Box>
+      )}
+      {/* C2: live todo checklist — visible idle or busy; one line per row by construction. */}
+      {todos.length > 0 && (
+        <Box flexDirection="column" paddingLeft={3} paddingRight={1}>
+          <Text dimColor>{todoHeader}</Text>
+          {todoRows.map((row, i) => (
+            <Text key={i}>
+              <Text
+                dimColor={row.status !== "in_progress"}
+                bold={row.status === "in_progress"}
+              >
+                {row.marker}
+              </Text>
+              {row.content !== "" && <Text dimColor={row.status === "completed"}> {row.content}</Text>}
+            </Text>
+          ))}
+        </Box>
+      )}
+      {/* C3: pending image attachments — one truncated line between the todo panel and the separator. */}
+      {attachments.length > 0 && (
+        <Box paddingX={1}>
+          <Text dimColor>{attachmentIndicator(attachments.length, cols)}</Text>
+        </Box>
+      )}
       {pending !== null && (
         <Decision color={pending.tool === "exit_plan_mode" ? palette.highlight : palette.warn}>
           {pending.tool === "exit_plan_mode" ? (
@@ -2078,53 +2149,9 @@ export function ChatApp({
             </Box>
           )}
           <Box marginTop={1}>
-            <Text dimColor>
-              {pendingQuestion.options !== undefined && pendingQuestion.options.length > 0
-                ? "Press a number, or type your own answer and press Enter. Esc skips."
-                : "Type your answer and press Enter. Esc skips."}
-            </Text>
+            <Text dimColor>{questionHint(pendingQuestion)}</Text>
           </Box>
         </Decision>
-      )}
-      {busy && (
-        <Box flexDirection="column" paddingLeft={3} paddingRight={1}>
-          {/* C1: live thinking display — dim, capped to the last THINKING_MAX_LINES lines. */}
-          {thinkingText !== "" && <Text dimColor>{tailLines(thinkingText, THINKING_MAX_LINES)}</Text>}
-          {streamText !== "" && <Text>{streamText}</Text>}
-          <Text>
-            <Text>{SPINNER[spin] ?? "⠋"}</Text>
-            <Text dimColor>
-              {" "}
-              {pending !== null ? "waiting for you" : (status ?? "working…")}
-              {elapsed > 0 ? ` ${elapsed}s` : ""}
-            </Text>
-          </Text>
-          {/* C1: interrupt-requested / queued-steering indicator. */}
-          {controlIndicator !== "" && <Text dimColor>{controlIndicator}</Text>}
-        </Box>
-      )}
-      {/* C2: live todo checklist — visible idle or busy; one line per row by construction. */}
-      {todos.length > 0 && (
-        <Box flexDirection="column" paddingLeft={3} paddingRight={1}>
-          <Text dimColor>{todoHeader}</Text>
-          {todoRows.map((row, i) => (
-            <Text key={i}>
-              <Text
-                dimColor={row.status !== "in_progress"}
-                bold={row.status === "in_progress"}
-              >
-                {row.marker}
-              </Text>
-              {row.content !== "" && <Text dimColor={row.status === "completed"}> {row.content}</Text>}
-            </Text>
-          ))}
-        </Box>
-      )}
-      {/* C3: pending image attachments — one truncated line between the todo panel and the separator. */}
-      {attachments.length > 0 && (
-        <Box paddingX={1}>
-          <Text dimColor>{attachmentIndicator(attachments.length, cols)}</Text>
-        </Box>
       )}
       <Box paddingX={1}>
         <Text dimColor>{ruleLine}</Text>
