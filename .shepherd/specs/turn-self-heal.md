@@ -14,6 +14,7 @@ Bounded self-heal retries inside `runAgentTurn` (src/loop/step.ts) for the two t
 - R4: **Counter semantics unchanged** (src/loop/step.ts). Self-heal shares the existing `consecutiveRetries` counter and `maxConsecutiveRetries` cap with the connection / max_tokens / pause_turn retries; a tool-executing turn still resets the counter to 0.
 - R5: **Mock-only tests** (tests/step.test.ts). Healed empty: enqueue an empty `end_turn` message (no content blocks) then a good message → completed with reply text, 2 steps, history carries the nudge feedback. Exhausted empty: three empty messages → completed with `replyText` `""`, reason "model returned an empty response 3 times in a row", 3 steps. Healed rate-limit: `enqueueError(new ProviderError("rate-limit", …))` then a good message → completed, 2 steps. Exhausted rate-limit: three rate-limit errors → provider-error, 3 steps. The existing "typed provider errors are not retried" test is retitled to name authentication specifically (assertions unchanged — authentication is never retried); all existing retry-cap tests stay green untouched. Zero live API calls.
 - R6: **README** (README.md). One new bullet "**Self-heal retries:**" after the "Turn outcomes" bullet: empty responses nudge the model and re-issue, rate-limit errors wait and re-issue, both bounded by the same consecutive-retry cap, and an exhausted heal settles honestly with the reason recorded in the session log. The guards sentence naming the `max_tokens`/`pause_turn` retry caps is extended to name the two self-heal classes.
+- R7: **Existing empty-report tests adapt** (tests/taskTool.test.ts, tests/chat.test.ts). Three existing tests encode the pre-self-heal settle behavior for empty/thinking-only closing messages and are updated to the self-healed flow: the taskTool placeholder test ("empty child report gets an explicit placeholder") enqueues three empty messages — the exhausted heal settles completed with `replyText` `""`, so the placeholder path still fires; the turn-end-events test ("turn-end-events: an empty-reply completion records a completed marker") enqueues three empty messages — the completed marker with empty `replyText` is still recorded; the history-portability test ("thinking blocks are stripped from stored history") enqueues three thinking-only messages for the second send — the exhausted heal appends the thinking-only assistant message, stored as empty-string content at its new index. No other existing test changes.
 
 ## Out of scope
 
@@ -28,12 +29,14 @@ Bounded self-heal retries inside `runAgentTurn` (src/loop/step.ts) for the two t
 
 - src/loop/step.ts
 - tests/step.test.ts
+- tests/taskTool.test.ts
+- tests/chat.test.ts
 - README.md
 
 ## Acceptance checks
 
 - A1: `bun run typecheck` is clean.
-- A2: `bun run test` is fully green — the heal and exhaustion paths pass through mock providers; all existing tests pass unchanged. Zero live API calls.
+- A2: `bun run test` is fully green — the heal and exhaustion paths pass through mock providers; every existing test passes unchanged except the three named in R7, which are updated to the self-healed behavior. Zero live API calls.
 - A3: `bun run src/index.ts docs check` passes.
 - A4: A healed turn produces real reply text through the mock (empty → nudge → good message completes with text); an exhausted heal settles honestly with the reason recorded.
 - A5: The diff touches exactly the expected places.
