@@ -71,6 +71,26 @@ describe("gate guard", () => {
     const files = [".github/workflows/x.yml", "action.yml", "src/index.ts"];
     expect(undeclared(files, [])).toEqual([".github/workflows/x.yml", "action.yml"]);
     expect(undeclared(files, ["action.yml", ".github/**"])).toEqual([]);
+    expect(undeclared(files, ["action.yml"])).toEqual([".github/workflows/x.yml"]);
+  });
+
+  test("the command exits 1 unless the base spec declares the change", () => {
+    const dir = mkdtempSync(join(tmpdir(), "guard-"));
+    mkdirSync(join(dir, ".shepherd/specs"), { recursive: true });
+    writeFileSync(
+      join(dir, ".shepherd/specs/ci-change.md"),
+      "# change: ci\n\n## Goal\n\ng\n\n## Requirements\n\n- R1: Changes the gate: `action.yml`.\n\n## Out of scope\n\n- x\n\n## Expected places\n\n- action.yml\n\n## Acceptance checks\n\n- A1: ok\n\n## Risks\n\n- none",
+    );
+    const guard = (changed: string, body: string) =>
+      Bun.spawnSync(["bun", join(import.meta.dir, "../scripts/gate-guard.ts")], {
+        cwd: dir,
+        stdin: Buffer.from(changed),
+        env: { ...process.env, PR_BODY: body },
+      }).exitCode;
+    expect(guard("src/a.ts\n", "")).toBe(0);
+    expect(guard("action.yml\n", "")).toBe(1);
+    expect(guard("action.yml\n", "Spec: ci-change")).toBe(0);
+    expect(guard("action.yml\n.github/x.yml\n", "Spec: ci-change")).toBe(1);
   });
 });
 
