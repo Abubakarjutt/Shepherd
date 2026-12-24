@@ -4,9 +4,9 @@
  * a gate, so unknown keys are rejected at every level.
  */
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { COMMAND_ACTION, isBannedRuleResource } from "../permissions/policy";
 import { ADVANCED_TEST_KINDS, isTrivialCommand } from "../gates/commands";
 import { DEFAULT_DOCS_DIR, DOC_KINDS } from "../docs/docset";
@@ -379,6 +379,97 @@ export function loadConfig(path?: string, baseDir?: string): ShepherdConfig {
   );
 }
 
+/** Where the gate's config came from. */
+export type ConfigSource = "base" | "worktree" | "outside-repo";
+
+export interface GateConfig {
+  config: ShepherdConfig;
+  source: ConfigSource;
+  /** Set when a base ref is known but the config could not be read from it: the run may not pass. */
+  baseUnavailable?: string;
+  /** True when the checkout's config differs from the base one in use. */
+  checkoutDiffers: boolean;
+}
+
+function git(cwd: string, args: string[]): string | null {
+  try {
+    const proc = Bun.spawnSync(["git", ...args], { cwd, stdin: "ignore", stderr: "ignore" });
+    return proc.exitCode === 0 ? proc.stdout.toString() : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Resolve symlinks in the directories leading to `file`, which may not exist. */
+function realParent(file: string): string {
+  const suffix = [basename(file)];
+  let dir = dirname(file);
+  while (!existsSync(dir) && dirname(dir) !== dir) {
+    suffix.unshift(basename(dir));
+    dir = dirname(dir);
+  }
+  return join(existsSync(dir) ? realpathSync(dir) : dir, ...suffix);
+}
+
+/**
+ * The file's path from the repository root, or null when it lies outside. The
+ * path as written is judged first, so a directory symlink committed by a PR
+ * cannot move an in-repo config "outside".
+ */
+function repoRelative(cwd: string, file: string): string | null {
+  const prefix = git(cwd, ["rev-parse", "--show-prefix"]);
+  const root = git(cwd, ["rev-parse", "--show-toplevel"]);
+  if (prefix === null || root === null) return null;
+  const inside = (path: string): boolean => path !== ".." && !path.startsWith("../") && !isAbsolute(path);
+  const written = posix.join(prefix.trim(), relative(resolve(cwd), file).split(sep).join("/"));
+  if (inside(written)) return written;
+  const real = relative(root.trim(), realParent(file)).split(sep).join("/");
+  return inside(real) ? real : null;
+}
+
+/**
+ * The gate's config: read from the base ref whenever one is known and the file
+ * belongs to the repository, so a PR cannot choose the gate that judges it.
+ */
+export function loadGateConfig(
+  cwd: string,
+  path: string | undefined,
+  baseRef: string | undefined,
+  useWorktree: boolean,
+): GateConfig {
+  const file = resolve(cwd, path ?? DEFAULT_CONFIG_PATH);
+  const rel = repoRelative(cwd, file);
+  const fromCheckout = (source: ConfigSource, baseUnavailable?: string): GateConfig => ({
+    config: loadConfig(path, cwd),
+    source,
+    checkoutDiffers: false,
+    ...(baseUnavailable !== undefined ? { baseUnavailable } : {}),
+  });
+  if (rel === null) {
+    return fromCheckout(path !== undefined || existsSync(file) ? "worktree" : "outside-repo");
+  }
+  if (useWorktree || baseRef === undefined) return fromCheckout("worktree");
+
+  const refReadable = git(cwd, ["rev-parse", "--verify", "--quiet", `${baseRef}^{commit}`]) !== null;
+  const text = refReadable ? git(cwd, ["show", `${baseRef}:${rel}`]) : null;
+  if (text === null) {
+    // No project config on either side: the global fallback, which no PR controls.
+    if (path === undefined && !existsSync(file)) return fromCheckout("outside-repo");
+    return fromCheckout(
+      "worktree",
+      refReadable ? `${rel} does not exist at base ${baseRef}` : `base ref ${baseRef} cannot be read`,
+    );
+  }
+  let checkout: string | null = null;
+  try {
+    checkout = readFileSync(file, "utf8");
+  } catch {
+    /* deleted in the checkout */
+  }
+  const label = `${baseRef}:${rel}`;
+  return { config: parseConfigText(text, label, label), source: "base", checkoutDiffers: checkout !== text };
+}
+
 function loadConfigFile(p: string, displayPath: string): ShepherdConfig {
   let text: string;
   try {
@@ -386,7 +477,10 @@ function loadConfigFile(p: string, displayPath: string): ShepherdConfig {
   } catch {
     throw new ConfigError(`config not found: ${p}`);
   }
+  return parseConfigText(text, p, displayPath);
+}
 
+function parseConfigText(text: string, p: string, displayPath: string): ShepherdConfig {
   let raw: unknown;
   try {
     raw = Bun.YAML.parse(text);

@@ -334,6 +334,14 @@ export function routeFixVerdict(verdict: GateVerdict, result: FixLoopResult): Ga
       `fix loop ended (${result.status}): ${result.reason ?? "no reason recorded"}`,
     );
   }
+  if (result.status === "fixed" && result.attribution !== "unknown") {
+    // The gates passed on uncommitted edits; the commit the verdict names still fails.
+    verdict.verdict = "needs-human";
+    verdict.reason = appendReason(
+      verdict.reason,
+      "the fix loop got the gates passing on uncommitted edits — commit them and run the gate again",
+    );
+  }
   if (result.status === "fixed" && result.attribution === "unknown") {
     // Not a git workspace: attribution cannot run — the pass cannot be shown
     // to be caused by the fix. Fail closed (thesis P5): a pass we cannot

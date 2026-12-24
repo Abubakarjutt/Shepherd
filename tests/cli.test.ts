@@ -736,6 +736,9 @@ test("override records a valid downgrade: JSON on stdout, JSONL record on disk",
 test("fail verdict + recorded override → gate exits 0, override surfaced on the verdict", async () => {
   const { dir, configPath } = await makeGitRepo();
   writeFileSync(configPath, APPROVERS_CONFIG);
+  // The gate reads the config from the base ref, so the approvers must be committed.
+  await git(dir, "add", ".shepherd.yaml");
+  await git(dir, "commit", "-qm", "approvers");
   const failed = await runGate(dir, configPath);
   expect(failed.exitCode).toBe(EXIT_CODES.fail);
 

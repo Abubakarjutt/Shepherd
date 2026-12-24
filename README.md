@@ -366,6 +366,13 @@ chat works from any directory; a project config always wins and an explicit `--c
 beats both. Exits 3 with a pointer when no provider is found anywhere. The gate path
 never loads the TUI code (dynamic import).
 
+**The gate's config comes from the base branch.** When a base ref is known, `.shepherd.yaml`
+(discovered or named with `--config`) is read from that ref, so a PR cannot weaken the gate that
+judges it; a config change takes effect once it merges. If the file is missing at the base ref,
+or the ref cannot be read, the checkout's config is used and the run cannot `pass`. A config
+outside the repository is read as it is. `--worktree-config` tries local edits (refused in
+GitHub Actions). The PR still controls its tests, scripts and workflow file.
+
 `shepherd gate` prints a machine-readable `GateVerdict` JSON on **stdout** (human logs go to
 **stderr**), and exits with:
 
@@ -407,8 +414,8 @@ runs a **bounded agent fix loop** on the same runner:
    timeout, and the `max_tokens`/`pause_turn` retry caps — plus the self-heal caps for
    empty responses and rate-limit errors.
 
-**A re-run pass is never credited on the agent's word alone.** When the gates pass after an
-iteration, the harness checks the pass mechanically, in order: (1) **prove-the-test
+**A fix is never a `pass`.** The edits are uncommitted, so a loop that gets the gates green ends
+`needs-human`: commit the changes and run the gate again. To say what happened, the harness checks the pass mechanically, in order: (1) **prove-the-test
 attribution** — the workspace snapshot must have demonstrably changed, else the pass is
 `unproven` (a flaky gate going away is not a fix); (2) **anti-gaming tampering** — if the
 agent modified any verification-sensitive file (tests, gate config, CI workflows), the pass

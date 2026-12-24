@@ -51,7 +51,7 @@ import {
   variantSkillList,
   type AblationCondition,
 } from "./evals/ablation";
-import { CONFIG_TEMPLATE, ConfigError, DEFAULT_CONFIG_PATH, GLOBAL_CONFIG_TEMPLATE, globalConfigPath, loadConfig } from "./config";
+import { CONFIG_TEMPLATE, ConfigError, DEFAULT_CONFIG_PATH, GLOBAL_CONFIG_TEMPLATE, globalConfigPath, loadConfig, loadGateConfig } from "./config";
 import { checkDocSet } from "./docs/validate";
 import { docsetPath, requiredKinds, scaffoldDoc } from "./docs/docset";
 import { detectBaseRef } from "./gates/diff";
@@ -102,6 +102,8 @@ interface CliOptions {
   cwd?: string;
   jsonOut?: string;
   noFix?: boolean;
+  /** gate: --worktree-config — local only; use the checkout's config, not the base ref's. */
+  worktreeConfig?: boolean;
   /** override: --approver <name> — must be listed in config approvers. */
   approver?: string;
   /** audit: --run <runId>. */
@@ -304,6 +306,7 @@ gate flags:
   --image <image>     docker image for sandboxed runs — overrides config
   --json-out <path>   also write the verdict JSON to a file
   --no-fix            disable the bounded auto-fix loop (runs only when enforcement: enforce)
+  --worktree-config   local only: gate with the checkout's config instead of the base ref's
 
 override flags:
   --approver <name>   who approved — must be listed in config \`approvers\`
@@ -387,7 +390,7 @@ const VALUE_FLAGS = {
   "min-rank1": "minRank1",
   "judge-provider": "judgeProvider",
 } as const;
-const BOOL_FLAGS = { "no-fix": "noFix", global: "global", latest: "latest", apply: "apply", live: "live", judge: "judge", meditate: "meditate", prune: "prune", "apply-proposals": "applyProposals", "no-verify": "noVerify" } as const;
+const BOOL_FLAGS = { "no-fix": "noFix", "worktree-config": "worktreeConfig", global: "global", latest: "latest", apply: "apply", live: "live", judge: "judge", meditate: "meditate", prune: "prune", "apply-proposals": "applyProposals", "no-verify": "noVerify" } as const;
 
 function parseArgs(argv: string[]): CliOptions {
   const first = argv[0];
@@ -479,15 +482,32 @@ async function cmdGate(opts: CliOptions): Promise<void> {
     }
   };
 
-  let config;
+  // Base ref for the config and the PR-diff gates. CI sets SHEPHERD_BASE_SHA
+  // from github.event.pull_request.base.sha; locally we probe origin/main →
+  // origin/master → main → master.
+  const base = await detectBaseRef(cwd);
+  const baseRef = base?.ref;
+
+  if (opts.worktreeConfig === true && (process.env.GITHUB_ACTIONS ?? "") !== "") {
+    log("--worktree-config is for local runs only — CI gates with the base ref's config");
+    process.exit(EXIT_CONFIG_ERROR);
+  }
+  let gateConfig;
   try {
-    config = loadConfig(opts.config, cwd);
+    gateConfig = loadGateConfig(cwd, opts.config, baseRef, opts.worktreeConfig === true);
   } catch (err) {
     if (err instanceof ConfigError) {
       log(`config error: ${err.message}`);
       process.exit(EXIT_CONFIG_ERROR);
     }
     throw err;
+  }
+  const { config } = gateConfig;
+  if (gateConfig.checkoutDiffers) {
+    log(`⚠ the checkout's config differs from ${baseRef} — gating with the base ref's (--worktree-config tries local edits)`);
+  }
+  if (gateConfig.baseUnavailable !== undefined) {
+    log(`⚠ ${gateConfig.baseUnavailable} — using the checkout's config; this run cannot pass`);
   }
 
   const sandbox: SandboxConfig = {
@@ -508,11 +528,6 @@ async function cmdGate(opts: CliOptions): Promise<void> {
     at: now(),
   });
 
-  // Base ref for PR-diff gates (coverage minDiff, ai-review). CI sets
-  // SHEPHERD_BASE_SHA from github.event.pull_request.base.sha; locally we
-  // probe origin/main → origin/master → main → master.
-  const base = await detectBaseRef(cwd);
-  const baseRef = base?.ref;
   log(
     base === null || baseRef === undefined
       ? "base ref: none — coverage minDiff and ai-review will route to needs-human"
@@ -527,7 +542,12 @@ async function cmdGate(opts: CliOptions): Promise<void> {
   // branch can change the spec it is judged by. A missing/unparseable spec is
   // an ingest error → needs-human (the report says why).
   let spec: Spec | null = null;
-  const ingestDetails: Record<string, unknown> = { headSha, prNumber: prNumber ?? null, cwd };
+  const ingestDetails: Record<string, unknown> = {
+    headSha,
+    prNumber: prNumber ?? null,
+    cwd,
+    configSource: gateConfig.source,
+  };
   let specId = process.env.SHEPHERD_SPEC?.trim();
   if (specId === undefined || specId === "") {
     // A8: native extraction — GitHub Actions sets GITHUB_EVENT_PATH for every
@@ -722,6 +742,16 @@ async function cmdGate(opts: CliOptions): Promise<void> {
       verdict.reason = appendReason(verdict.reason, floor.reason);
       log(`⚠ ${verdict.reason}`);
     }
+  }
+
+  // A config the base ref does not vouch for never earns a pass, override or not.
+  if (verdict.verdict === "pass" && gateConfig.baseUnavailable !== undefined) {
+    verdict.verdict = "needs-human";
+    verdict.reason = appendReason(
+      verdict.reason,
+      `config not verified against the base ref: ${gateConfig.baseUnavailable}`,
+    );
+    log(`⚠ ${verdict.reason}`);
   }
 
   // M4: post-gate hooks — annotation only. They run after the verdict is
