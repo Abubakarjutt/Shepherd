@@ -539,6 +539,7 @@ async function cmdGate(opts: CliOptions): Promise<void> {
   // branch can change the spec it is judged by. A missing/unparseable spec is
   // an ingest error → needs-human (the report says why).
   let spec: Spec | null = null;
+  let specSource: "base" | "worktree" | undefined;
   const ingestDetails: Record<string, unknown> = {
     headSha,
     prNumber: prNumber ?? null,
@@ -581,6 +582,7 @@ async function cmdGate(opts: CliOptions): Promise<void> {
     const result = await loadSpec(cwd, specId, baseRef);
     if (result.ok) {
       spec = result.loaded.spec;
+      specSource = result.loaded.source;
       ingestDetails.spec = {
         id: spec.id,
         status: spec.closed ? "closed" : "parsed",
@@ -658,6 +660,7 @@ async function cmdGate(opts: CliOptions): Promise<void> {
         log,
         ...(baseRef !== undefined ? { baseRef } : {}),
         spec,
+        ...(specSource !== undefined ? { specSource } : {}),
       });
   for (const ev of pipeline.evidence) {
     record({ type: "gate.evidence", runId, evidence: ev, at: now() });
@@ -720,6 +723,7 @@ async function cmdGate(opts: CliOptions): Promise<void> {
         prNumber,
         baseRef,
         spec,
+        ...(specSource !== undefined ? { specSource } : {}),
         ingest,
         hookEvidence,
         failedEvidence: evidence.filter((e) => e.status === "fail"),
@@ -835,6 +839,7 @@ async function attemptFix(args: {
   prNumber: number | undefined;
   baseRef: string | undefined;
   spec: Spec | null;
+  specSource?: "base" | "worktree";
   ingest: Evidence;
   /** Pre-gate hook evidence — persists through the fix loop (a hook deny is
    *  a policy decision the fix loop cannot re-run away). */
@@ -854,6 +859,7 @@ async function attemptFix(args: {
     prNumber,
     baseRef,
     spec,
+    specSource,
     ingest,
     hookEvidence,
     failedEvidence,
@@ -904,6 +910,7 @@ async function attemptFix(args: {
           log,
           ...(baseRef !== undefined ? { baseRef } : {}),
           spec,
+          ...(specSource !== undefined ? { specSource } : {}),
         })
       ).evidence,
     onEvent: (event) => {

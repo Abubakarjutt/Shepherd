@@ -89,8 +89,9 @@ test("zero configured gates → zero configured, skip evidence for every mandate
   // spec it skips with its own reason and never counts toward configuredGates).
   // Docs-driven (R4): docs-conformance joins the mandated categories — disabled
   // → skip with its own reason, never counted toward configuredGates.
-  expect(result.evidence.length).toBe(6);
+  expect(result.evidence.length).toBe(7);
   expect(result.evidence.map((e) => e.stage)).toEqual([
+    "test-integrity",
     "runtime",
     "security",
     "coverage",

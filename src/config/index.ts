@@ -72,7 +72,7 @@ const TOP_LEVEL_KEYS = new Set([
   "notifications",
   "localModels",
 ]);
-const GATE_KEYS = new Set(["tests", "lint", "typecheck", "build", "advanced", "security", "coverage", "aiReview", "runtime"]);
+const GATE_KEYS = new Set(["tests", "lint", "typecheck", "build", "advanced", "security", "coverage", "aiReview", "runtime", "testIntegrity"]);
 const COMMAND_GATE_KEYS = new Set(["command", "timeoutMs"]);
 const ADVANCED_KEYS = new Set(["command", "timeoutMs", "kinds"]);
 const SECURITY_KEYS = new Set(["enabled", "sast", "audit", "allowlist"]);
@@ -649,6 +649,12 @@ export function validateConfig(raw: Record<string, unknown>, path = "<config>"):
       };
     }
 
+    if (gates.testIntegrity !== undefined) {
+      const rec = asMapping(gates.testIntegrity, `${path}:gates.testIntegrity`);
+      assertKeys(rec, new Set(["enabled"]), `${path}:gates.testIntegrity`);
+      if (typeof rec.enabled !== "boolean") throw new ConfigError(`${path}:gates.testIntegrity.enabled: expected a boolean`);
+      config.gates.testIntegrity = { enabled: rec.enabled };
+    }
     if (gates.runtime !== undefined) {
       const rec = asMapping(gates.runtime, `${path}:gates.runtime`);
       assertKeys(rec, RUNTIME_KEYS, `${path}:gates.runtime`);
