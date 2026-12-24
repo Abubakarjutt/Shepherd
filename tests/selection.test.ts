@@ -93,6 +93,17 @@ test("config-ci: shepherd config, github workflows, container definitions", () =
   expect(classifyFile("docker-compose.yml")).toBe("config-ci");
 });
 
+test("config-ci: extensionless dotfiles are config, not source", () => {
+  expect(classifyFile(".gitignore")).toBe("config-ci");
+  expect(classifyFile(".npmrc")).toBe("config-ci");
+  expect(classifyFile(".editorconfig")).toBe("config-ci");
+  expect(classifyFile(".dockerignore")).toBe("config-ci");
+  expect(classifyFile(".envrc")).toBe("config-ci");
+  expect(classifyFile("sub/.gitignore")).toBe("config-ci"); // any depth
+  // Boundary: a dotfile WITH an extension is not caught — stays source.
+  expect(classifyFile(".babelrc.js")).toBe("source");
+});
+
 test("source: everything else", () => {
   expect(classifyFile("src/index.ts")).toBe("source");
   expect(classifyFile("cmd/main.go")).toBe("source");
