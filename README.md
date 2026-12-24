@@ -98,9 +98,8 @@ shepherd gate                   # runs the gates, prints the verdict
   or re-scope"). `--print` mode never auto-continues; `shepherd task` keeps
   its own continuation bounds.
 - **Todo visibility:** when the agent keeps a working checklist with the `todo`
-  tool, a live panel renders between the activity area and the bottom rail —
-  one row per item (pending ○, in progress ▶, completed ✓) with a done
-  counter, updated as the checklist changes.
+  tool, a live panel renders above the input — one row per item (pending ☐, in
+  progress ◼, completed ☒) with a done counter, until every item is done.
 - **Multimodal attachments:** `/attach <path>` queues an image (png / jpg /
   jpeg / gif / webp, raw files up to 5 MiB) to ride with your next message —
   a `📎` indicator line above the input shows what is pending, and the queue
@@ -159,7 +158,7 @@ shepherd gate                   # runs the gates, prints the verdict
   bypass`. auto-edits approves file-edit prompts (`write_file` / `edit_file`) without
   asking — commands still prompt; plan restricts the toolset to read-only exploration
   with a plan-approval gate (above); bypass approves every prompt. The active mode shows
-  on the bottom rail (`auto-edits ·` / `plan ·` in magenta / `bypass ·`). Hard rails never
+  under the input (`⏵⏵ accept edits on`, `⏸ plan mode on`, `⏵⏵ bypass permissions on`). Hard rails never
   bend: banned wrappers and deny rules stay denied, and unattended runs (CI, `--print`)
   ignore modes entirely — an `ask` there still degrades to deny.
 - **Switching models on a one-model server:** servers like Splash hold one model at a time. List
@@ -174,16 +173,19 @@ shepherd gate                   # runs the gates, prints the verdict
       provider: splash
       command: splash serve --model local/qwen4 --model-dir ~/models/qwen4 --port 8001
   ```
-- **Interface:** colour reports state and nothing else: green means a test or typecheck command
-  passed, amber means you are needed, red means something failed. Tool calls are logged one per
-  row (`·` ran, `✓` verified, `✗` failed or rejected), and approvals and questions sit behind a
-  left bar just above the input, ring the terminal bell and stop the spinner while they wait. The input sits between two rules with one status line under it: context use (amber,
-  then red as compaction nears), tokens sent (↑) and received (↓) this session, permission mode, provider and model, working directory. Turns
-  animate a braille spinner with elapsed seconds. Tool rows print as each call finishes. Reasoning is not shown, and only the last few rows of a
-  streaming reply are drawn until it is printed whole. Typing a slash command surfaces matching hints, and Tab completes
-  the first one; typing `@` surfaces file-path hints, and Tab completes the path. The typing
-  caret is drawn at the insertion point — like a real terminal — so
-  you always see where the next character lands, even as a long line wraps or hints stack up.
+- **Interface:** laid out like Claude Code. Each message, reply and tool call starts its own
+  block: `>` is you, `⏺` is Shepherd (`⏺ Bash(git status)`), and successive reads, searches and
+  listings share one row (`⏺ 3 files read, 1 search`). Colour reports state and nothing else:
+  green `✓` means a test or typecheck command passed, amber means you are needed, red `✗` means
+  something failed or was rejected. Replies are shown without their markdown punctuation.
+  Approvals and questions sit in a box just above the input, ring the terminal bell and stop the
+  spinner while they wait. A running turn shows one line: what it is doing, elapsed seconds,
+  tokens written and `esc to interrupt`. Reasoning is not shown, and only the last few rows of a
+  streaming reply are drawn until it is printed whole. Under the input one line shows the
+  permission mode (or `/help for commands`) and the model, plus context use once compaction
+  nears; `/cost` has the token totals. Typing a slash command lists matching hints below the
+  input, and Tab completes the first one; typing `@` does the same for file paths. The typing
+  caret is drawn at the insertion point, even as a long line wraps.
 - **@-mentions:** typing `@path` attaches a workspace file to your message — its contents ride
   verbatim in a `[file: <path>]` section appended after your typed text (first-occurrence
   order; the same file mentioned twice — e.g. `@foo` and `./foo` — attaches once). Resolution
