@@ -30,11 +30,6 @@ export function approvalOptions(tool: string): ApprovalOption[] {
   ];
 }
 
-/** The word a "command family" rule would cover; "" when there is none to offer. */
-export function commandFamily(tool: string, resource: string): string {
-  return tool === "run_command" ? (resource.trim().split(/\s+/)[0] ?? "") : "";
-}
-
 export interface Pointer {
   index: number;
   /** Set by the arrows; until then Enter does nothing. */
@@ -53,7 +48,8 @@ export interface KeyPress {
 /** What a key does while an approval waits: decide, move the pointer, or nothing. */
 export function approvalKey(
   tool: string,
-  resource: string,
+  /** The command words "f" would save; empty when it is not on offer. */
+  families: readonly string[],
   pointer: Pointer,
   input: string,
   key: KeyPress,
@@ -74,7 +70,7 @@ export function approvalKey(
   if (numbered !== undefined) return { choice: numbered.choice };
   if (tool === "exit_plan_mode") return null;
   if (typed === "a") return { choice: "always" };
-  if (typed === "f" && commandFamily(tool, resource) !== "") return { choice: "always-family" };
+  if (typed === "f" && tool === "run_command" && families.length > 0) return { choice: "always-family" };
   if (typed === "b" && tool === "run_command") return { choice: "always-all" };
   return null;
 }
