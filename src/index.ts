@@ -514,9 +514,11 @@ async function cmdGate(opts: CliOptions): Promise<void> {
   const base = await detectBaseRef(cwd);
   const baseRef = base?.ref;
   log(
-    baseRef !== undefined
-      ? `base ref: ${baseRef} (${base?.source})`
-      : "base ref: none — coverage minDiff and ai-review will route to needs-human",
+    base === null || baseRef === undefined
+      ? "base ref: none — coverage minDiff and ai-review will route to needs-human"
+      : base.source === "stale-sha"
+        ? `base ref: ${baseRef} (stale-sha — event base ${base.superseded} is an ancestor of the current base; superseded)`
+        : `base ref: ${baseRef} (${base.source})`,
   );
 
   // Change spec (G0): SHEPHERD_SPEC — or, when unset, a `Spec: <id>` line
