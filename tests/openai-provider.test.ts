@@ -147,6 +147,32 @@ test("translates a simple turn and synthesizes a BetaMessage", async () => {
   expect(body?.tools).toBeUndefined(); // no tools → no tools key (minimal request surface)
 });
 
+test("maps cached prompt tokens to cache_read — budgets count new work, not re-sent context", async () => {
+  const server = mockServer(() =>
+    chatCompletion({
+      content: "All tests pass.",
+      finish: "stop",
+      usage: {
+        prompt_tokens: 100,
+        completion_tokens: 5,
+        prompt_tokens_details: { cached_tokens: 60 },
+      },
+    }),
+  );
+  const provider = new OpenAICompatProvider({ model: "test-model", baseUrl: server.url });
+  const result = await provider.step(stepOptions);
+
+  const usage = result.message.usage as {
+    input_tokens: number;
+    output_tokens: number;
+    cache_read_input_tokens?: number;
+  };
+  // 100 prompt − 60 cached = 40 new-work input tokens; cached reported separately.
+  expect(usage.input_tokens).toBe(40);
+  expect(usage.output_tokens).toBe(5);
+  expect(usage.cache_read_input_tokens).toBe(60);
+});
+
 test("translates tool definitions, assistant tool_use history, and tool_result fan-out", async () => {
   const server = mockServer(() => chatCompletion({ content: "ok" }));
   const provider = new OpenAICompatProvider({ model: "test-model", baseUrl: server.url });
@@ -570,6 +596,31 @@ test("streaming happy path: deltas, reassembled text, usage, finish mapping", as
   expect(result.message.id).toBe("chatcmpl-s1");
   // The request carried streaming params.
   expect(server.requests[0]?.body).toMatchObject({ stream: true, stream_options: { include_usage: true } });
+});
+
+test("streaming maps cached prompt tokens to cache_read — budgets count new work", async () => {
+  const server = mockServer(() =>
+    sseResponse([
+      chunk({ id: "chatcmpl-s1", choices: [{ index: 0, delta: { content: "Hello world" }, finish_reason: null }] }),
+      chunk({
+        id: "chatcmpl-s1",
+        choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+        usage: { prompt_tokens: 100, completion_tokens: 5, prompt_tokens_details: { cached_tokens: 60 } },
+      }),
+      "data: [DONE]\n",
+    ]),
+  );
+  const provider = new OpenAICompatProvider({ model: "test-model", baseUrl: server.url });
+  const result = await provider.step({ ...stepOptions, onDelta: () => {} });
+
+  const usage = result.message.usage as {
+    input_tokens: number;
+    output_tokens: number;
+    cache_read_input_tokens?: number;
+  };
+  expect(usage.input_tokens).toBe(40);
+  expect(usage.output_tokens).toBe(5);
+  expect(usage.cache_read_input_tokens).toBe(60);
 });
 
 test("the C1 thinking seam is never called — the OpenAI wire protocol has no equivalent", async () => {
