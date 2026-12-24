@@ -10,7 +10,7 @@
  * distribution (round-robin, all-providers-pass), suite validation (including
  * marker hygiene), runner mechanics (fresh context per trial, fail-closed
  * turns), the promotion gate, and an audit of the SHIPPED fixtures against the
- * builtin skills.
+ * builtin + workspace skills.
  */
 
 import { test, expect, afterAll } from "bun:test";
@@ -18,8 +18,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defaultConfig } from "../src/config";
-import { BUILTIN_SKILLS } from "../src/chat/builtin-skills";
-import type { Skill } from "../src/chat/skills";
+import { loadSkills, type Skill } from "../src/chat/skills";
 import { ProviderError } from "../src/providers";
 import { MockProvider, mockMessage } from "./mockProvider";
 import {
@@ -66,12 +65,6 @@ function makeCaseDir(files: Record<string, string>): string {
   for (const [name, content] of Object.entries(files)) writeFileSync(join(dir, name), content);
   return dir;
 }
-
-const builtinSkills: Skill[] = BUILTIN_SKILLS.map((s) => ({
-  ...s,
-  path: `builtin:${s.name}`,
-  source: "builtin" as const,
-}));
 
 const survivorResponse = (text: string) => mockMessage({ content: [{ type: "text", text, citations: null }] });
 
@@ -429,18 +422,25 @@ test("runner: an empty provider list fails closed before any run", async () => {
 
 // ── shipped-fixture audit ────────────────────────────────────────────────
 
-test("shipped fixtures: schema, protocol, pre-registration, builtin coverage all clean", () => {
+test("shipped fixtures: schema, protocol, pre-registration, skill coverage all clean", () => {
   const repoRoot = join(import.meta.dir, "..");
   expect(defaultCasesDir()).toBe(join(repoRoot, "evals", "pressure-cases"));
   const cases = loadPressureCases(defaultCasesDir());
   expect(cases.length).toBeGreaterThanOrEqual(10);
-  const { violations, uncovered } = validatePressureSuite(cases, builtinSkills);
+  // Skill universe: builtins + the repo's workspace skills — deterministic via
+  // an isolated empty home (never the real HOME: user skills shadow builtins
+  // and would make the audit machine-dependent).
+  const isolatedHome = mkdtempSync(join(tmpdir(), "shepherd-audit-home-"));
+  tempDirs.push(isolatedHome);
+  const skills = loadSkills(repoRoot, isolatedHome);
+  const { violations, uncovered } = validatePressureSuite(cases, skills);
   expect(violations).toEqual([]);
-  // Every builtin skill is pressure-cased — the suite survives OR is uncovered, never silently skipped.
+  // Every builtin and workspace skill is pressure-cased — the suite survives
+  // OR is uncovered, never silently skipped.
   expect(uncovered).toEqual([]);
   for (const c of cases) {
     expect(() => assertSanitizedLabel(c.id)).not.toThrow();
-    expect(builtinSkills.some((s) => s.name === c.skill)).toBe(true);
+    expect(skills.some((s) => s.name === c.skill)).toBe(true);
   }
   // The shipped pre-registration is valid: exclusion rule declared, threshold in (0, 1].
   expect(defaultPreregPath()).toBe(join(repoRoot, "evals", "preregistration.json"));

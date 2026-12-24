@@ -11,7 +11,7 @@ Shepherd is one engine with two surfaces: the interactive chat harness and the b
 
 The app is the CLI: every surface is a subcommand of one entry point.
 
-- `bun run src/index.ts --help` — starts the entry point and prints the command catalog (chat, task, gate, init, override, audit, index, docs, lint-skills, retro, ablate, eval, auth).
+- `bun run src/index.ts --help` — starts the entry point and prints the command catalog; every subcommand name is read from that printed output, never from memory.
 - Installed form: `shepherd --help` — the `shepherd-gate` package, runnable from any directory via the global config fallback.
 - Self-verification suite: `bun run test` — Do not run bare `bun test`: discovery must ignore `research/**`, third-party clones whose tests must never execute.
 
@@ -23,13 +23,13 @@ Is this instance worth driving? A broken instance produces evidence about the ha
 - `ls node_modules/.bin/tsc` — typecheck dependency resolved (`bun install` state).
 - `.shepherd.yaml` present and parsing — every command loads it; `--config <path>` beats project and global config.
 - Provider reachability gates only the model surfaces: `curl -s -o /dev/null -w "%{http_code}" <baseUrl>/models` — 200 means reachable. A down provider does not block the deterministic drives; it marks chat/task unverified. Never start or restart the user's model server — report it and stop that surface.
-- Skill-sensitive commands (`eval`, `lint-skills`) run under an isolated HOME (`HOME=<tmpdir> bun run src/index.ts ...`) — a real user skills directory shadows builtins (precedence workspace > claude-project > claude-user > builtin) and contaminates protocol checks.
+- Skill-sensitive commands — `lint-skills` and the structural-validation subcommand — run under an isolated HOME (`HOME=<tmpdir> bun run src/index.ts ...`) — a real user skills directory shadows builtins (precedence workspace > claude-project > claude-user > builtin) and contaminates protocol checks. The structural-validation subcommand's name is read from the `--help` catalog.
 
 ## Drive
 
 Exercise the real behavior; capture each command's output verbatim with its exit code.
 
-- `bun run src/index.ts eval pressure` — structural protocol validation of the pressure suite; fails closed on meta-language in candidate-visible text.
+- Structural protocol validation — run the structural-validation subcommand (name in the `--help` catalog) with the `pressure` argument; fails closed on meta-language in any assembled prompt text.
 - `bun run src/index.ts lint-skills` — every discovered skill linted; exit 1 on any error-level issue.
 - `bun run src/index.ts gate` — the full verification pipeline over this repo (tests + typecheck + security + docs stages); the verdict is the terminal event.
 - Model surface, only with a reachable provider: `bun run src/index.ts chat --print "reply with exactly: ok" [--config <path>]` — a real request through the real provider, not a mock of itself.
@@ -40,7 +40,7 @@ Success and failure are both observable — verify side effects, not just exit c
 
 - Launch: `--help` prints the command catalog; the usage path exits 3 by design — a printed catalog with exit 3 is a healthy launch, not a failure.
 - Doctor: each check's observed value — version string, dependency path, HTTP code.
-- Drive: `eval pressure` prints "protocol checks clean"; `lint-skills` prints its summary with 0 errors; `gate` prints the verdict line. Capture all of it verbatim.
+- Drive: the structural-validation run prints "protocol checks clean"; `lint-skills` prints its summary with 0 errors; `gate` prints the verdict line. Capture all of it verbatim.
 - Failure: any non-zero exit, any violation line, or a verdict other than pass — STOP and report the observed output verbatim; Do not paper over it with a green unit test.
 
 The run is complete only when every drive command's output and exit code is captured verbatim.
