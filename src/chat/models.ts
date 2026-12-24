@@ -10,19 +10,36 @@ export interface ProviderModels {
   configured?: string;
   /** Why nothing can be listed. */
   problem?: string;
+  /** Models not being served that Shepherd can start (from ~/.shepherd.yaml). */
+  startable?: string[];
 }
 
 export interface ModelChoice {
   provider: string;
   model: string;
   contextWindow?: number;
+  /** Not loaded: choosing it restarts the server. */
+  restart?: true;
 }
 
 /** Every selectable model, in listing order (the numbers in the listing). */
 export function modelChoices(groups: readonly ProviderModels[]): ModelChoice[] {
-  return groups.flatMap((g) => {
+  return groups.flatMap((g): ModelChoice[] => {
+    const idle = (g.startable ?? [])
+      .filter((model) => !g.served?.some((m) => m.id === model))
+      .map((model): ModelChoice => ({ provider: g.provider, model, restart: true }));
+    return [...loadedChoices(g), ...idle];
+  });
+}
+
+function loadedChoices(g: ProviderModels): ModelChoice[] {
+  return [g].flatMap((): ModelChoice[] => {
     if (g.served !== undefined) return g.served.map((m) => ({ provider: g.provider, model: m.id, ...(m.contextWindow !== undefined ? { contextWindow: m.contextWindow } : {}) }));
-    return g.configured !== undefined ? [{ provider: g.provider, model: g.configured }] : [];
+    // A silent server's configured model is only offered when nothing can start one.
+    const startable = g.startable?.length ?? 0;
+    return g.configured !== undefined && startable === 0 && g.problem === undefined
+      ? [{ provider: g.provider, model: g.configured }]
+      : [];
   });
 }
 
@@ -34,7 +51,7 @@ export function modelListing(groups: readonly ProviderModels[], current: { provi
     for (const choice of modelChoices([g])) {
       n++;
       const active = choice.provider === current.provider && choice.model === current.model;
-      lines.push(`    ${String(n).padStart(2)}  ${choice.model}${active ? "   (current)" : ""}`);
+      lines.push(`    ${String(n).padStart(2)}  ${choice.model}${active ? "   (current)" : ""}${choice.restart === true ? "   (restarts the server)" : ""}`);
     }
   }
   lines.push("switch with /model <number>, /model <model> or /model <provider>");

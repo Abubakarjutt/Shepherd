@@ -125,6 +125,7 @@ import { parsePromptArgs, renderPromptText } from "../mcp/prompts";
 import type { McpPromptCommand } from "../mcp/prompts";
 import { MARK_GLYPHS, statusLine as fitStatusLine, toolLine, toolMark, truncateEnd } from "./view";
 import pkg from "../../package.json";
+import { logTail, serverLog, switchServer, type LocalModel } from "../providers/localModels";
 import { modelChoices, modelListing, pickerWindow, pickModel, type ModelChoice, type ProviderModels } from "./models";
 import type { ServedModel } from "../providers/discovery";
 import { REASONING_EFFORTS, type ReasoningEffort } from "../types";
@@ -153,6 +154,7 @@ export interface ProviderCatalogEntry {
   listModels?: () => Promise<ServedModel[]>;
   /** A provider for any served model (OpenAI-compatible providers only). */
   withModel?: (model: string, effort?: ReasoningEffort) => Provider;
+  baseUrl?: string;
   /** The configured reasoning effort, when there is one. */
   reasoningEffort?: ReasoningEffort;
 }
@@ -197,6 +199,8 @@ export interface ChatLaunchOptions {
   extraTools?: ToolExecutor[];
   /** M6: /model catalog — every configured provider, resolvable or not. */
   catalog?: ProviderCatalogEntry[];
+  /** Launch commands from ~/.shepherd.yaml. */
+  localModels?: LocalModel[];
   /** M6: startup notes (MCP servers that failed, tool counts…). */
   mcpNotes?: string[];
   /** Per-tool hooks (PreToolUse/PostToolUse) from config — every session runs them. */
@@ -682,6 +686,7 @@ export interface ChatAppProps {
   mcpNotes: string[];
   /** C9: MCP server prompts as /mcp_<server>_<prompt> slash commands (empty when none). */
   mcpPrompts: McpPromptCommand[];
+  localModels?: LocalModel[];
   /** D1: custom slash commands — /<name> prompt templates from the workspace and Claude Code command dirs (empty when none). */
   customCommands?: CustomCommand[];
   /** Notifies the launcher when /model hot-swaps, so resumed sessions inherit the choice. */
@@ -739,18 +744,26 @@ function Choice({ keys, children }: { keys: string; children: ReactNode }) {
 }
 
 /** Each configured provider's live models, asked in parallel; a silent server is reported, not fatal. */
-function askProviders(catalog: readonly ProviderCatalogEntry[]): Promise<ProviderModels[]> {
+function askProviders(
+  catalog: readonly ProviderCatalogEntry[],
+  localModels: readonly LocalModel[],
+): Promise<ProviderModels[]> {
   return Promise.all(
     catalog.map(async (entry): Promise<ProviderModels> => {
       const configured = entry.model ?? entry.provider?.model;
-      const base = { provider: entry.name, ...(configured !== undefined ? { configured } : {}) };
+      const startable = localModels.filter((m) => m.provider === entry.name).map((m) => m.model);
+      const base = {
+        provider: entry.name,
+        ...(configured !== undefined ? { configured } : {}),
+        ...(startable.length > 0 && entry.baseUrl !== undefined ? { startable } : {}),
+      };
       if (entry.listModels === undefined) {
         return entry.note !== undefined ? { provider: entry.name, problem: entry.note } : base;
       }
       try {
         return { ...base, served: await entry.listModels() };
       } catch (err) {
-        return { provider: entry.name, problem: err instanceof Error ? err.message : String(err) };
+        return { ...base, problem: err instanceof Error ? err.message : String(err) };
       }
     }),
   );
@@ -768,6 +781,7 @@ export function ChatApp({
   skills,
   mcpNotes,
   mcpPrompts,
+  localModels = [],
   customCommands = [],
   onProviderSwitch,
   theme,
@@ -889,6 +903,10 @@ export function ChatApp({
 
   // The open /model picker; null when closed.
   const [picker, setPicker] = useState<{ choices: ModelChoice[]; index: number } | null>(null);
+  // A chosen model that needs a server restart, awaiting yes or no.
+  const [restart, setRestart] = useState<ModelChoice | null>(null);
+  // The model a server is loading right now; no turns until it is up.
+  const loading = useRef<string | null>(null);
   // /think's override for this run; undefined = each provider's configured effort.
   const effortRef = useRef<ReasoningEffort | undefined>(undefined);
   const [windowVersion, setWindowVersion] = useState(0);
@@ -1239,8 +1257,42 @@ export function ChatApp({
     }
   }, [busy, session, todos, runTurn, stallLimit, cwd]);
 
+  const restartServer = (choice: ModelChoice): void => {
+    const note = (message: string): void => setItems((prev) => [...prev, nextItem("system", message)]);
+    const entry = catalog.find((e) => e.name === choice.provider);
+    const declared = localModels.filter((m) => m.provider === choice.provider);
+    const target = declared.find((m) => m.model === choice.model);
+    if (entry?.baseUrl === undefined || target === undefined) return;
+    loading.current = choice.model;
+    note(`loading ${choice.model} — this can take a few minutes; you can keep reading`);
+    void switchServer(entry.baseUrl, target, declared).then(
+      (up) => {
+        loading.current = null;
+        const { restart: _done, ...loaded } = choice;
+        // The latest one: /clear or /resume may have replaced the session meanwhile.
+        switchRef.current({ ...loaded, ...(up.contextWindow !== undefined ? { contextWindow: up.contextWindow } : {}) });
+      },
+      (err: unknown) => {
+        loading.current = null;
+        const tail = logTail(serverLog(Number(new URL(entry.baseUrl ?? "http://localhost").port || "80")));
+        setItems((prev) => [
+          ...prev,
+          nextItem("error", `${err instanceof Error ? err.message : String(err)}${tail !== "" ? `\n${tail}` : ""}`),
+        ]);
+      },
+    );
+  };
+
   const switchModel = (choice: ModelChoice): void => {
     const note = (message: string): void => setItems((prev) => [...prev, nextItem("system", message)]);
+    if (loading.current !== null) {
+      note(`still loading ${loading.current}`);
+      return;
+    }
+    if (choice.restart === true) {
+      setRestart(choice);
+      return;
+    }
     const entry = catalog.find((e) => e.name === choice.provider);
     const provider = entry?.withModel?.(choice.model, effortRef.current) ?? entry?.provider;
     if (entry === undefined || provider === undefined) {
@@ -1254,9 +1306,16 @@ export function ChatApp({
     note(`switched to ${entry.name} (${provider.model})`);
   };
 
+  const switchRef = useRef(switchModel);
+  switchRef.current = switchModel;
+
   const submit = useCallback(async (typed?: string) => {
     const text = (typed ?? value).trim();
     if (text === "" || busy || pending !== null) return;
+    if (loading.current !== null && !text.startsWith("/")) {
+      setItems((prev) => [...prev, nextItem("system", `still loading ${loading.current} — send that again when it is ready`)]);
+      return;
+    }
     setValue("");
 
     if (text === "/exit" || text === "/quit") {
@@ -1279,7 +1338,7 @@ export function ChatApp({
     if (text === "/model" || text.startsWith("/model ")) {
       const arg = text.slice("/model".length).trim();
       const note = (message: string): void => setItems((prev) => [...prev, nextItem("system", message)]);
-      void askProviders(catalog).then((groups) => {
+      void askProviders(catalog, localModels).then((groups) => {
         if (arg === "") {
           const choices = modelChoices(groups);
           if (choices.length === 0) {
@@ -1915,6 +1974,14 @@ export function ChatApp({
       }
       return;
     }
+    // Restarting a server cuts off whatever else is using it: only y does it.
+    if (restart !== null) {
+      if (input === "y" || input === "Y") {
+        setRestart(null);
+        restartServer(restart);
+      } else if (input === "n" || input === "N" || key.escape) setRestart(null);
+      return;
+    }
     // The model picker takes every key until a model is chosen or it is closed.
     if (picker !== null) {
       const { choices, index } = picker;
@@ -2099,7 +2166,7 @@ export function ChatApp({
   // restores the shell cursor automatically on unmount). Otherwise the caret
   // accounts for everything drawn above the input: the busy block, the C2
   // checklist, the C3 attachment indicator, a pending question and the rule.
-  if (pending === null && picker === null) {
+  if (pending === null && picker === null && restart === null) {
     let above = 1; // the rule over the input; the status line sits below it
     above += todoPanelLines(todos); // C2: checklist panel rows — visible idle or busy
     above += attachmentIndicatorLines(attachments.length); // C3: indicator rows — idle or busy
@@ -2250,6 +2317,18 @@ export function ChatApp({
           </Box>
         </Decision>
       )}
+      {restart !== null && pending === null && (
+        <Decision color={palette.warn}>
+          <Text bold>Restart {restart.provider} with {restart.model}?</Text>
+          <Box marginTop={1}>
+            <Text>This stops the model it is serving now, for everything using it. Loading can take a few minutes.</Text>
+          </Box>
+          <Box flexDirection="column" marginTop={1}>
+            <Choice keys="y">Restart and switch</Choice>
+            <Choice keys="n">Keep the current model</Choice>
+          </Box>
+        </Decision>
+      )}
       {picker !== null && pending === null && (
         <Decision color={palette.accent}>
           <Text bold>Choose a model</Text>
@@ -2262,6 +2341,7 @@ export function ChatApp({
                 <Text key={`${c.provider}/${c.model}`} bold={i === picker.index} dimColor={i !== picker.index} wrap="truncate-end">
                   {i === picker.index ? "❯" : " "} {String(i + 1).padStart(2)}  {c.provider.padEnd(10)} {c.model}
                   {active ? "   (current)" : ""}
+                  {c.restart === true ? "   (restart)" : ""}
                 </Text>
               );
             })}
@@ -2304,7 +2384,7 @@ export function ChatApp({
       {/* C1: the input stays visible during a turn — Esc interrupts, typed text steers.
           It also stays visible during a question (the user types an answer). Only an
           approval prompt hides it. */}
-      {pending === null && picker === null && (
+      {pending === null && picker === null && restart === null && (
         <Box paddingX={1}>
           <Text bold>
             {PROMPT}
@@ -2317,7 +2397,7 @@ export function ChatApp({
           </Box>
         </Box>
       )}
-      {pending === null && picker === null && (
+      {pending === null && picker === null && restart === null && (
         <Box paddingX={1}>
           <Text dimColor>{ruleLine}</Text>
         </Box>
@@ -2415,6 +2495,7 @@ export function launchChat(options: ChatLaunchOptions): Instance {
       providerName={options.providerName}
       catalog={options.catalog ?? [{ name: options.providerName, provider: options.provider }]}
       skills={skills}
+      localModels={options.localModels ?? []}
       mcpNotes={options.mcpNotes ?? []}
       mcpPrompts={options.mcpPrompts ?? []}
       customCommands={commands}

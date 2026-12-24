@@ -332,6 +332,12 @@ export interface ProviderEntryConfig {
   reasoningEffort?: ReasoningEffort;
 }
 
+/** One `localModels:` entry — how to start a model on a one-model server. */
+export interface LocalModelConfig {
+  provider: string;
+  command: string;
+}
+
 export const REASONING_EFFORTS = ["low", "medium", "high", "xhigh"] as const;
 export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
 
@@ -548,7 +554,9 @@ export interface ShepherdConfig {
   approvers: string[]; // override approvers (PRGate pattern)
   /** Globs; a change to a matching file sends an otherwise passing run to a person. */
   sensitivePaths?: string[];
-  providers: Record<string, ProviderEntryConfig>; // BYOK / OpenAI-compatible servers
+  providers: Record<string, ProviderEntryConfig>;
+  /** Honoured only from ~/.shepherd.yaml (see providers/localModels.ts). */
+  localModels?: Record<string, LocalModelConfig>; // BYOK / OpenAI-compatible servers
   defaultProvider?: string;
   defaultModel?: string;
   /**
