@@ -135,8 +135,13 @@ export async function changedLines(
   let current: string | null = null;
   let currentLines: Set<number> | null = null;
 
+  // "+++ " is a file header only between "diff --git" and the first hunk; inside
+  // a hunk it is an added line that begins with "++ ".
+  let inHeader = false;
   for (const line of diff.text.split("\n")) {
-    if (line.startsWith("+++ ")) {
+    if (line.startsWith("diff --git ")) inHeader = true;
+    else if (line.startsWith("@@ ")) inHeader = false;
+    if (inHeader && line.startsWith("+++ ")) {
       // Commit the previous file before switching to the next one.
       if (current !== null && currentLines !== null) files.set(current, currentLines);
       const path = normalizeDiffPath(line.slice(4));
@@ -211,7 +216,7 @@ interface GitDiffResult {
 }
 
 async function runGitDiff(cwd: string, baseRef: string, extraArgs: string): Promise<GitDiffResult> {
-  const argv = ["git", "diff", extraArgs, `${baseRef}...HEAD`];
+  const argv = ["git", "-c", "core.quotepath=false", "diff", extraArgs, `${baseRef}...HEAD`];
   try {
     const proc = Bun.spawn(argv, {
       cwd,

@@ -25,7 +25,7 @@
  * untested files are invisible to it.
  */
 
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { Evidence, SandboxConfig } from "../../types";
 import { changedLines } from "../diff";
@@ -93,7 +93,7 @@ export async function coverageStage(opts: CoverageStageOptions): Promise<Evidenc
   }
 
   // ── Parse coverage data ────────────────────────────────────────────────
-  const data = parseCoverage(opts.cwd, res.output);
+  const data = parseCoverage(opts.cwd, res.output, start);
   if (data === null) {
     return {
       stage: "coverage",
@@ -171,17 +171,37 @@ export async function coverageStage(opts: CoverageStageOptions): Promise<Evidenc
 
 // ── Data parsing ─────────────────────────────────────────────────────────
 
-function parseCoverage(cwd: string, output: string): CoverageData | null {
+/**
+ * A report git tracks that this run did not rewrite is the author's claim about
+ * coverage, not a measurement.
+ */
+function isCommittedReport(cwd: string, path: string, since: number): boolean {
+  try {
+    if (statSync(path).mtimeMs >= since) return false;
+    return Bun.spawnSync(["git", "ls-files", "--error-unmatch", path], { cwd, stderr: "ignore", stdout: "ignore" })
+      .exitCode === 0;
+  } catch {
+    return false;
+  }
+}
+
+function parseCoverage(cwd: string, output: string, since: number): CoverageData | null {
+  const fresh = (...parts: string[]): string | null => {
+    const path = join(cwd, ...parts);
+    return isCommittedReport(cwd, path, since) ? null : path;
+  };
   // 1. istanbul/nyc JSON summary
-  const summary = readJsonFile(join(cwd, "coverage", "coverage-summary.json"));
+  const summaryPath = fresh("coverage", "coverage-summary.json");
+  const summary = summaryPath === null ? null : readJsonFile(summaryPath);
   const pct = getPathNumber(summary, "total", "lines", "pct");
   if (pct !== null) {
     return { source: "istanbul-summary", overall: pct };
   }
 
   // 2. lcov.info — overall from LF/LH sums; DA records for diff coverage
+  const lcovPaths = [fresh("coverage", "lcov.info"), fresh("lcov.info")];
   const lcovText =
-    readTextFile(join(cwd, "coverage", "lcov.info")) ?? readTextFile(join(cwd, "lcov.info"));
+    lcovPaths.map((path) => (path === null ? null : readTextFile(path))).find((text) => text !== null) ?? null;
   const lcov = lcovText !== null ? parseLcov(lcovText) : null;
   if (lcov !== null && lcov.lineCount > 0) {
     return { source: "lcov", overall: lcov.overall, lcovLines: lcov.lines };
@@ -242,7 +262,25 @@ function normalizeLcovPath(p: string): string {
   return out;
 }
 
+/** The `% Lines` cell of a coverage table's "All files" row (Bun puts `% Funcs` first). */
+function tableLinesPct(output: string): number | null {
+  const cells = (row: string): string[] => row.split("|").map((c) => c.trim()).filter((c) => c !== "");
+  let column = -1;
+  for (const row of output.split("\n")) {
+    const c = cells(row);
+    const header = c.findIndex((cell) => /^%\s*Lines$/i.test(cell));
+    if (header !== -1) column = header;
+    else if (column !== -1 && /^All files$/i.test(c[0] ?? "")) {
+      const n = Number(c[column]);
+      return Number.isFinite(n) ? n : null;
+    }
+  }
+  return null;
+}
+
 function parsePercentText(output: string): number | null {
+  const fromTable = tableLinesPct(output);
+  if (fromTable !== null) return fromTable;
   const patterns = [
     /\bLines?\s*:\s*([\d.]+)\s*%/i, // istanbul/jest summary: "Lines : 85.9%"
     /\bStatements\s*:\s*([\d.]+)\s*%/i, // "Statements : 85.5%"

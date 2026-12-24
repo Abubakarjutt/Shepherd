@@ -123,12 +123,11 @@ export async function aiReviewStage(opts: AiReviewStageOptions): Promise<Evidenc
   }
 
   // ── Build the prompt ───────────────────────────────────────────────────
+  const base = opts.criteria !== undefined && opts.criteria.length > 0 ? opts.criteria : DEFAULT_CRITERIA;
   const criteria =
-    opts.criteria !== undefined && opts.criteria.length > 0
-      ? opts.criteria
-      : opts.spec !== null && opts.spec !== undefined
-        ? [...DEFAULT_CRITERIA, "spec compliance"]
-        : DEFAULT_CRITERIA;
+    opts.spec !== null && opts.spec !== undefined && !base.includes("spec compliance")
+      ? [...base, "spec compliance"]
+      : base;
 
   const userPrompt = buildUserPrompt(criteria, opts.spec, opts.baseRef, diff);
 
@@ -186,6 +185,15 @@ export async function aiReviewStage(opts: AiReviewStageOptions): Promise<Evidenc
         ...details,
         reason: "ai review uncertain — routed to human (when unsure, don't block)",
       },
+    };
+  }
+  if (diff.truncated) {
+    // Part of the change was never shown to the reviewer.
+    return {
+      stage: "ai-review",
+      status: "error",
+      durationMs: Date.now() - start,
+      details: { ...details, reason: "diff too large to review in full — routed to human" },
     };
   }
   return {

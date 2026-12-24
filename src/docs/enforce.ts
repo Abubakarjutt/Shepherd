@@ -61,6 +61,8 @@ export function createDocsGate(cwd: string, docs: DocsConfig | undefined): ToolP
       const abs = isAbsolute(resource) ? resource : resolve(cwd, resource);
       // Docset writes are never blocked — fixing the docset must always be possible.
       if (isUnderDocsDir(docsAbs, abs)) return null;
+      // Harness state (.shepherd/**) is never blocked (PRD non-goal).
+      if (isUnderDocsDir(resolve(cwd, ".shepherd"), abs)) return null;
       const kind = classifyFile(relative(cwd, abs));
       if (kind !== "source" && kind !== "tests") return null;
       const result = checkDocSet(cwd, docs);

@@ -132,7 +132,10 @@ export function classifyFile(path: string): FileKind {
   // Docs: prose extensions, well-known doc basenames, or anything under a
   // docs/ directory that is not code-bearing.
   if (DOC_EXTENSIONS.has(ext)) return "docs";
-  if (DOC_BASENAME.test(base)) return "docs";
+  // A basename like LICENSE or NOTICE only means prose when it is not code, and
+  // CMakeLists.txt is a build script despite its extension.
+  if (base === "CMakeLists.txt") return "source";
+  if (DOC_BASENAME.test(base) && !CODE_EXTENSIONS.has(ext)) return "docs";
   if (segments.includes("docs") && !CODE_EXTENSIONS.has(ext)) return "docs";
 
   return "source";
