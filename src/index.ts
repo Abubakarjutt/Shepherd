@@ -1319,11 +1319,14 @@ function chatStopHooks(config: ShepherdConfig): HookEntry[] | undefined {
 }
 
 /** M6 /model catalog: every configured provider, resolution failures carried as notes. */
-function buildProviderCatalog(config: ShepherdConfig): { name: string; provider?: Provider; note?: string }[] {
-  const catalog: { name: string; provider?: Provider; note?: string }[] = [];
+function buildProviderCatalog(
+  config: ShepherdConfig,
+): { name: string; provider?: Provider; note?: string; contextWindow?: number }[] {
+  const catalog: { name: string; provider?: Provider; note?: string; contextWindow?: number }[] = [];
   for (const name of Object.keys(config.providers)) {
     try {
-      catalog.push({ name, provider: resolveProviderEntry(config, name).provider });
+      const { provider, contextWindow } = resolveProviderEntry(config, name);
+      catalog.push({ name, provider, ...(contextWindow !== undefined ? { contextWindow } : {}) });
     } catch (err) {
       catalog.push({ name, note: err instanceof Error ? err.message : String(err) });
     }

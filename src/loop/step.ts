@@ -294,9 +294,16 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
           }
           consecutiveRetries++;
           appendAssistant(message);
-          history.appendFeedback(
+          // Every tool_use needs a matching result or the next request is rejected.
+          history.appendToolResults(
             messages,
-            "Your previous response was truncated by the max_tokens limit before tool inputs completed. Continue, but break your work into smaller tool calls.",
+            toolUses.map((pending) => ({
+              tool_use_id: pending.id,
+              type: "tool_result",
+              is_error: true,
+              content:
+                "Your previous response was truncated by the max_tokens limit before tool inputs completed. This tool was not run. Continue, but break your work into smaller tool calls.",
+            })),
           );
           continue;
         }
@@ -327,8 +334,7 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
           // in-flight tool is never cancelled, but at the between-blocks
           // boundary the remaining blocks get synthetic tool_results — every
           // tool_use has a matching result, so history stays valid for the
-          // next model call (unlike guard-stop, which drops collected results
-          // because the conversation ends there).
+          // next model call (guard-stop does the same).
           if (interrupted?.() === true) {
             for (const pending of toolUses.slice(i)) {
               results.push({
@@ -342,9 +348,17 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
           }
           const guard = guards.noteToolCall(toolCallFingerprint(block.name, block.input));
           if (!guard.ok) {
-            // Guard fired mid-turn: stop now. Collected results are dropped —
-            // the assistant turn has no tool_results, but the loop ends here,
-            // so the conversation is never re-sent in this state.
+            // Guard fired mid-turn: stop now. Chat sessions send this history
+            // again, so every unrun tool_use still gets its result.
+            for (const pending of toolUses.slice(i)) {
+              results.push({
+                tool_use_id: pending.id,
+                type: "tool_result",
+                is_error: true,
+                content: "The turn was stopped by a loop guard — this tool was not run.",
+              });
+            }
+            history.appendToolResults(messages, results);
             return settle("guard-stop", guard.reason);
           }
           toolCalls++;

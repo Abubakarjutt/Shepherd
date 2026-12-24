@@ -240,7 +240,9 @@ test("truncated tool turn is re-issued with feedback (not executed)", async () =
   expect(messages.length).toBe(4);
   expect(messages[1]?.role).toBe("assistant");
   expect(messages[2]?.role).toBe("user");
-  expect(String(messages[2]?.content)).toContain("truncated by the max_tokens limit");
+  // The unrun tool_use gets a matching result, or the API rejects the next request.
+  expect(messages[2]?.content).toMatchObject([{ type: "tool_result", tool_use_id: "tu_t", is_error: true }]);
+  expect(JSON.stringify(messages[2]?.content)).toContain("truncated by the max_tokens limit");
   expect(messages[3]?.role).toBe("assistant");
 });
 
@@ -380,7 +382,7 @@ test("unexpected stop_reason surfaces as provider-error", async () => {
   expect(result.steps).toBe(1);
 });
 
-test("repeated tool calls trip the stuck guard mid-turn; results are dropped", async () => {
+test("repeated tool calls trip the stuck guard mid-turn; every tool_use keeps a result", async () => {
   const provider = new MockProvider();
   provider.enqueue(
     mockMessage({
@@ -397,7 +399,8 @@ test("repeated tool calls trip the stuck guard mid-turn; results are dropped", a
   expect(result.status).toBe("guard-stop");
   expect(result.reason).toContain("repeated 2 times");
   expect(result.toolCalls).toBe(1);
-  expect(messages.length).toBe(2); // assistant appended, tool results dropped
+  expect(messages.length).toBe(3);
+  expect(messages[2]?.content).toMatchObject([{ tool_use_id: "tu_1" }, { tool_use_id: "tu_2", is_error: true }]);
 });
 
 test("token budget guard stops the turn before tools run", async () => {
@@ -799,4 +802,19 @@ test("without the seam, provider.step receives no onThinking key", async () => {
   expect(provider.thinkingCallbacks[0]).toBeUndefined();
   // The recorded (cloneable) options carry no thinking key at all.
   expect("onThinking" in (provider.stepCalls[0] ?? {})).toBe(false);
+});
+
+test("a guard stop leaves history the next request can replay", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(
+    mockMessage({
+      stop_reason: "tool_use",
+      content: [toolUseBlock("tu_a", "read_file", { path: "note.txt", offset: null, limit: null })],
+    }),
+  );
+  const guards = new LoopGuards({ enabled: true, maxIterations: 1, loopWindow: 10, loopMaxRepeats: 1 });
+  const messages = userMsg();
+  const result = await runAgentTurn(makeOptions(provider, messages, { guards }));
+  expect(result.status).toBe("guard-stop");
+  expect(messages[2]?.content).toMatchObject([{ type: "tool_result", tool_use_id: "tu_a" }]);
 });

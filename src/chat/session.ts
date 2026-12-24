@@ -236,7 +236,7 @@ export class ChatSession {
    * never capture).
    */
   private readonly checkpointStore: CheckpointStore | undefined;
-  private readonly contextWindow: number;
+  private contextWindow: number;
   /**
    * C8: process-local per-model token ledger — every provider step's usage is
    * noted under the provider's CURRENT model string (a /model hot-swap starts
@@ -333,6 +333,21 @@ export class ChatSession {
     const drained = this.steeringQueue;
     this.steeringQueue = [];
     return drained;
+  }
+
+  /** True once the user asked to stop the latest turn, even if it settled before noticing. */
+  get wasInterrupted(): boolean {
+    return this.interruptRequested;
+  }
+
+  /** @-mentions in mid-turn steering; an unresolvable one stays literal rather than killing the turn. */
+  private expandSteering(text: string): string {
+    try {
+      return expandMentions(text, this.cwd);
+    } catch (err) {
+      console.error(`chat: steering mention not attached (${err instanceof Error ? err.message : String(err)})`);
+      return text;
+    }
   }
 
   /** C1: number of queued steering messages (TUI busy-area indicator). */
@@ -540,8 +555,9 @@ export class ChatSession {
   }
 
   /** M6 /model: hot-swap the provider (messages stay Anthropic-shaped — thinking is stripped). */
-  setProvider(provider: Provider): void {
+  setProvider(provider: Provider, contextWindow?: number): void {
     this.provider = provider;
+    this.contextWindow = contextWindow ?? DEFAULT_CONTEXT_WINDOW;
   }
 
   /** Shift+Tab auto mode: hot-swap the permission mode (TUI cycles default → edits → plan → bypass). */
@@ -697,7 +713,7 @@ export class ChatSession {
       // queue SURVIVES an interrupt (the loop checks interrupt before
       // steering), so remaining steering starts the next turn automatically.
       interrupted: () => this.interruptRequested,
-      takeSteering: () => this.drainSteering(),
+      takeSteering: () => this.drainSteering().map((queued) => this.expandSteering(queued)),
       // C6: the plan-approval seam rides the plan-phase call only — the loop
       // settles "plan-approved" at the next boundary once the user approves.
       ...(withPlanSeam ? { planApproved: () => this.planApprovalRequested } : {}),
