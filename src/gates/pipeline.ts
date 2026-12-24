@@ -36,6 +36,7 @@ import { runtimeStage } from "./stages/runtime";
 import { securityStage } from "./stages/security";
 import { specConformanceStage } from "./stages/specconformance";
 import { docsConformanceStage } from "./stages/docs";
+import { testIntegrityStage } from "./stages/testIntegrity";
 import { adaptivelySkipped, selectChangeShape } from "./selection";
 import type { Spec } from "../specs/parser";
 import type { Evidence, GateStageId, SandboxConfig, ShepherdConfig } from "../types";
@@ -50,6 +51,8 @@ export interface PipelineOptions {
   baseRef?: string;
   /** Loaded change spec — runs spec-conformance and feeds the ai-review prompt. */
   spec?: Spec | null;
+  /** Where that spec was read from; only a base spec can excuse test changes. */
+  specSource?: "base" | "worktree";
 }
 
 export interface PipelineResult {
@@ -154,6 +157,22 @@ export async function runConfiguredGates(options: PipelineOptions): Promise<Pipe
           (adaptiveSkip ? " — code gates adaptively skipped" : " — all configured gates run")),
   );
 
+  const evidence: Evidence[] = [];
+
+  // Runs first, before any command from this checkout could rewrite HEAD or
+  // the tests. Never counts toward configuredGates.
+  if (g.testIntegrity?.enabled !== false) {
+    const ev = await testIntegrityStage({
+      cwd,
+      ...(baseRef !== undefined ? { baseRef } : {}),
+      ...(options.specSource === "base" && spec ? { approvedSpec: spec } : {}),
+    });
+    evidence.push(ev);
+    const count = typeof ev.details?.heldCount === "number" ? ev.details.heldCount : 0;
+    log(`▶ test-integrity: ${ev.status}${count > 0 ? ` · ${count} held` : ""} · ${ev.durationMs}ms`);
+    if (count > 0) log(String(ev.outputExcerpt));
+  }
+
   const commandStages: Array<{ stage: GateStageId; command: string | undefined; timeoutMs: number }> = [
     { stage: "tests", command: g.tests?.command, timeoutMs: g.tests?.timeoutMs ?? defaultTimeout },
     { stage: "lint", command: g.lint?.command, timeoutMs: g.lint?.timeoutMs ?? defaultTimeout },
@@ -163,7 +182,6 @@ export async function runConfiguredGates(options: PipelineOptions): Promise<Pipe
     { stage: "advanced-tests", command: g.advanced?.command, timeoutMs: g.advanced?.timeoutMs ?? defaultTimeout },
   ];
 
-  const evidence: Evidence[] = [];
   for (const s of commandStages) {
     if (!s.command) continue;
     if (adaptiveSkip && adaptivelySkipped(s.stage)) {

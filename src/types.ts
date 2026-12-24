@@ -18,6 +18,7 @@ export type GateStageId =
   | "build"
   | "security"
   | "coverage"
+  | "test-integrity"
   | "spec-conformance"
   | "ai-review"
   | "advanced-tests"
@@ -517,6 +518,8 @@ export interface ShepherdConfig {
       minDiff?: number;
     };
     aiReview?: { enabled: boolean; criteria?: string[] };
+    /** On unless `enabled: false`: holds changes that could weaken the tests. */
+    testIntegrity?: { enabled: boolean };
     /** Runtime verification — launch the real app, drive probes, observe output (thesis implication 1). */
     runtime?: RuntimeGateConfig;
   };

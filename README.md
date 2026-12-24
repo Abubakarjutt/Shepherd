@@ -546,6 +546,16 @@ Coverage reports must be produced by the run: a committed report the command did
 rewrite is ignored. Diff coverage sees only files the report lists, so a new file no test
 imports may not be counted. An AI review whose diff had to be truncated routes to a human.
 
+**Test integrity (on by default).** A run ends `needs-human` when the branch deletes, renames or
+edits an existing test, switches one off (`skip`, `only`, an early return, a comment block), or
+changes test settings (`bunfig.toml`, jest/vitest/pytest config, `tsconfig*.json`, `package.json`
+scripts, CI workflows). Adding tests passes. To allow a change in advance, give the spec on the
+base branch a requirement that starts `Changes existing tests:` and quotes paths or globs.
+Overrides only downgrade a `fail`, so with a required check an undeclared change cannot merge
+without an admin. The check reads file names and diff lines, not meaning: it cannot see a new test
+that stubs the code under test, or tests written inside source files. Turn it off with
+`gates.testIntegrity.enabled: false`.
+
 **Sensitive paths (opt-in).** `sensitivePaths` takes globs. When the branch changes a matching
 file, a run that would pass ends `needs-human` instead. It is empty by default. Overrides only
 downgrade a `fail`, so with a required check such a PR cannot merge without an admin.

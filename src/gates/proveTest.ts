@@ -288,7 +288,7 @@ function isGateConfigFile(path: string): boolean {
 }
 
 /** Test files across common ecosystems (naming conventions + test directories). */
-function isTestFile(path: string): boolean {
+export function isTestFile(path: string): boolean {
   const base = path.slice(path.lastIndexOf("/") + 1);
   if (/\.test\.[cm]?[jt]sx?$/.test(base)) return true;
   if (/\.spec\.[cm]?[jt]sx?$/.test(base)) return true;
@@ -333,7 +333,7 @@ function newSide(diff: string): string {
 }
 
 /** Canonical form of package.json's scripts; unparseable text never equals a parsed one. */
-function scriptsOf(text: string): string {
+export function scriptsOf(text: string): string {
   try {
     const parsed = JSON.parse(text) as { scripts?: unknown };
     return JSON.stringify(parsed.scripts ?? {});
