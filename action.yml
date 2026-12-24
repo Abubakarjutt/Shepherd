@@ -2,6 +2,10 @@ name: "shepherd-gate"
 description: "Mandatory verification gates: runs tests/lint/typecheck/security in a sandbox and posts a shepherd-gate check with a machine-readable verdict."
 
 inputs:
+  source:
+    description: "Directory of the Shepherd code to run; defaults to this action. Point it at a base-commit copy when the action comes from the PR's own checkout."
+    required: false
+    default: ""
   config-path:
     description: "Path to the Shepherd config, relative to the repository root"
     required: false
@@ -41,8 +45,10 @@ runs:
     # them, so not executing them removes a whole supply-chain attack surface.
     - name: Install Shepherd dependencies
       shell: bash
+      env:
+        SOURCE: ${{ inputs.source }}
       run: |
-        cd "$GITHUB_ACTION_PATH"
+        cd "${SOURCE:-$GITHUB_ACTION_PATH}"
         bun install --frozen-lockfile --ignore-scripts
 
     - name: Run gates
@@ -54,6 +60,7 @@ runs:
         SANDBOX_MODE: ${{ inputs.sandbox }}
         GATE_IMAGE: ${{ inputs.image }}
         FIX: ${{ inputs.fix }}
+        SOURCE: ${{ inputs.source }}
         # Auto-fix loop AND AI-review gate: the API key is read from the env
         # var named by providers.<name>.apiKeyEnv in .shepherd.yaml (default:
         # ANTHROPIC_API_KEY). Expose it at the job level in your calling
@@ -76,11 +83,14 @@ runs:
       run: |
         # A pull request is always judged against its base, whether or not the workflow passed it in.
         if [ -z "${SHEPHERD_BASE_SHA:-}" ] && [ -n "$PR_BASE_SHA" ]; then export SHEPHERD_BASE_SHA="$PR_BASE_SHA"; fi
-        args=(gate --cwd "$GITHUB_WORKSPACE" --config "$CONFIG_PATH" --sandbox "$SANDBOX_MODE" --json-out "$RUNNER_TEMP/shepherd-verdict.json")
+        case "$CONFIG_PATH" in /*) config="$CONFIG_PATH" ;; *) config="$GITHUB_WORKSPACE/$CONFIG_PATH" ;; esac
+        args=(gate --cwd "$GITHUB_WORKSPACE" --config "$config" --sandbox "$SANDBOX_MODE" --json-out "$RUNNER_TEMP/shepherd-verdict.json")
         if [ -n "$GATE_IMAGE" ]; then args+=(--image "$GATE_IMAGE"); fi
         if [ "$FIX" = "false" ]; then args+=(--no-fix); fi
         set +e
-        bun run "$GITHUB_ACTION_PATH/src/index.ts" "${args[@]}"
+        # Start bun inside the gate's own code: run from the workspace, it would
+        # load the branch's bunfig.toml (preload) and .env into the gate process.
+        (cd "${SOURCE:-$GITHUB_ACTION_PATH}" && bun run src/index.ts "${args[@]}")
         code=$?
         set -e
         echo "gate_exit=$code" >> "$GITHUB_OUTPUT"

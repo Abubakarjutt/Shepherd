@@ -291,3 +291,13 @@ export function specLine(body: string | null): string | null {
   const only = distinct.values().next();
   return only.done ? null : only.value;
 }
+
+/**
+ * The paths a requirement starting with `label` quotes — how a spec declares,
+ * in advance, something a gate would otherwise hold.
+ */
+export function declaredPaths(spec: Spec | null | undefined, label: string): string[] {
+  return Object.values(spec?.requirements ?? {})
+    .filter((text) => text.replace(/^\*+/, "").toLowerCase().startsWith(label))
+    .flatMap((text) => [...text.matchAll(/`([^`]+)`/g)].map((m) => m[1] ?? ""));
+}

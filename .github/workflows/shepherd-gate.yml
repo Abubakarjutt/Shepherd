@@ -84,9 +84,18 @@ jobs:
           EOF
           docker build -t shepherd-gate:ci "$RUNNER_TEMP/gate-image"
 
+      # The gate that judges a PR is the base's code, not the branch's. The
+      # workflow and action.yml still come from the branch: gate-guard.yml
+      # holds changes to those.
+      - name: Take the gate from the base commit
+        run: |
+          mkdir -p "$RUNNER_TEMP/gate-src"
+          git archive "${SHEPHERD_BASE_SHA:-$GITHUB_SHA}" | tar -x -C "$RUNNER_TEMP/gate-src"
+
       - name: Run shepherd-gate
         uses: ./
         with:
+          source: ${{ runner.temp }}/gate-src
           config-path: ".shepherd.yaml"
           sandbox: docker
           image: "shepherd-gate:ci"

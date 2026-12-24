@@ -1,0 +1,186 @@
+/**
+ * Test proof — tests that stay green when the changed code is broken on
+ * purpose are not testing it. For each changed source file, a few changed
+ * lines are mutated one at a time and the test command is rerun; a file none
+ * of whose mutants makes the tests fail ends "error" → needs-human.
+ *
+ * One caught mutant proves a file is exercised, not that every line in it is.
+ * A base spec can declare code with no tests: "Untested code: `path`".
+ */
+
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { globMatch } from "../glob";
+import { isTestFile } from "../proveTest";
+import { runCommand } from "../runner";
+import { declaredPaths, type Spec } from "../../specs/parser";
+import type { Evidence, SandboxConfig } from "../../types";
+
+export interface TestProofOptions {
+  cwd: string;
+  baseRef?: string;
+  command: string;
+  sandbox: SandboxConfig;
+  timeoutMs: number;
+  /** Upper bound on test reruns. */
+  maxMutants?: number;
+  /** A spec loaded from the base ref; any other spec must not be passed. */
+  approvedSpec?: Spec | null;
+}
+
+export interface Mutant {
+  line: number;
+  text: string;
+}
+
+const DEFAULT_MAX_MUTANTS = 12;
+const TRIES_PER_FILE = 4;
+const CODE = /\.([cm]?[jt]sx?|py)$/;
+/** Lines whose mutation cannot change behaviour. */
+const INERT = /^\s*(\/\/|\/\*|\*|#|import\b|export\s+(type|interface)\b|type\s|interface\s|from\s)/;
+
+const SWAPS: Array<[RegExp, string]> = [
+  [/===/, "!=="],
+  [/!==/, "==="],
+  [/(?<![=!<>])==(?!=)/, "!="],
+  [/!=(?!=)/, "=="],
+  [/ <= /, " > "],
+  [/ >= /, " < "],
+  [/ < /, " >= "],
+  [/ > /, " <= "],
+  [/&&/, "||"],
+  [/\|\|/, "&&"],
+  [/ \+ /, " - "],
+  [/ - /, " + "],
+  [/\btrue\b/, "false"],
+  [/\bfalse\b/, "true"],
+  [/\bTrue\b/, "False"],
+  [/\bFalse\b/, "True"],
+  [/ and /, " or "],
+  [/ or /, " and "],
+];
+
+/** The line with strings and a trailing comment blanked, same length up to the comment. */
+function mask(line: string): string {
+  const blanked = line.replace(/(["'`])(?:\\.|(?!\1).)*\1/g, (s) => "_".repeat(s.length));
+  return blanked.replace(/\/\/.*$/, "");
+}
+
+/** One way to break this line, or undefined when there is none. */
+export function mutate(line: string): string | undefined {
+  if (INERT.test(line)) return undefined;
+  const code = mask(line);
+  for (const [from, to] of SWAPS) {
+    const m = from.exec(code);
+    if (m !== null) return line.slice(0, m.index) + to + line.slice(m.index + m[0].length);
+  }
+  const ret = /^(\s*return )(?!undefined\b)[^;{}]*[^;{}([,\s];\s*$/.exec(code);
+  return ret?.[1] !== undefined ? `${ret[1]}undefined as never;` : undefined;
+}
+
+async function git(cwd: string, args: string[]): Promise<{ ok: boolean; out: string }> {
+  const proc = Bun.spawn(["git", ...args], { cwd, stdin: "ignore", stdout: "pipe", stderr: "ignore" });
+  const out = await new Response(proc.stdout).text();
+  return { ok: (await proc.exited) === 0, out };
+}
+
+/** Line numbers (1-based) a zero-context diff added or rewrote. */
+function addedLines(diff: string): number[] {
+  const out: number[] = [];
+  for (const m of diff.matchAll(/^@@ [^+]*\+(\d+)(?:,(\d+))? @@/gm)) {
+    const start = Number(m[1]);
+    const count = m[2] === undefined ? 1 : Number(m[2]);
+    for (let i = 0; i < count; i++) out.push(start + i);
+  }
+  return out;
+}
+
+/** Changed source files with the mutants their changed lines offer. */
+async function targets(cwd: string, base: string): Promise<Array<{ file: string; mutants: Mutant[] }> | null> {
+  const tracked = await git(cwd, ["diff", "--merge-base", base, "--name-only", "--diff-filter=AMR", "-z"]);
+  const untracked = await git(cwd, ["ls-files", "--others", "--exclude-standard", "-z"]);
+  if (!tracked.ok || !untracked.ok) return null;
+  const fresh = new Set(untracked.out.split("\0").filter((p) => p !== ""));
+  const files = [...tracked.out.split("\0").filter((p) => p !== ""), ...fresh];
+  const out: Array<{ file: string; mutants: Mutant[] }> = [];
+  for (const file of files) {
+    if (!CODE.test(file) || file.endsWith(".d.ts") || isTestFile(file)) continue;
+    let lines: string[];
+    try {
+      lines = readFileSync(join(cwd, file), "utf8").split("\n");
+    } catch {
+      continue;
+    }
+    let changed = lines.map((_, i) => i + 1);
+    if (!fresh.has(file)) {
+      const diff = await git(cwd, ["diff", "--merge-base", base, "-M", "--unified=0", "--no-color", "--", file]);
+      if (!diff.ok) return null;
+      changed = addedLines(diff.out);
+    }
+    const mutants: Mutant[] = [];
+    for (const n of changed) {
+      const text = mutate(lines[n - 1] ?? "");
+      if (text !== undefined) mutants.push({ line: n, text });
+    }
+    if (mutants.length > 0) out.push({ file, mutants });
+  }
+  return out;
+}
+
+export async function testProofStage(opts: TestProofOptions): Promise<Evidence> {
+  const started = Date.now();
+  const stage = "test-proof" as const;
+  const done = (status: Evidence["status"], details: Record<string, unknown>): Evidence => ({
+    stage,
+    status,
+    durationMs: Date.now() - started,
+    details,
+    ...(typeof details.reason === "string" ? { outputExcerpt: details.reason } : {}),
+  });
+  const base = opts.baseRef?.trim();
+  if (base === undefined || base === "") return done("skip", { reason: "no base ref — no changed lines to prove" });
+  const all = await targets(opts.cwd, base);
+  if (all === null) return done("error", { reason: `cannot compare with ${base}` });
+  const declared = declaredPaths(opts.approvedSpec, "untested code");
+  const files = all.filter((t) => !declared.some((d) => d === t.file || globMatch(t.file, d)));
+
+  let budget = opts.maxMutants ?? DEFAULT_MAX_MUTANTS;
+  const proven = new Set<string>();
+  const survived = new Map<string, number[]>();
+  // One mutant per file per round, so a large change cannot starve later files.
+  for (let round = 0; round < TRIES_PER_FILE && budget > 0; round++) {
+    for (const { file, mutants } of files) {
+      const mutant = mutants[round];
+      if (proven.has(file) || mutant === undefined || budget === 0) continue;
+      budget--;
+      const path = join(opts.cwd, file);
+      const original = readFileSync(path);
+      let res;
+      try {
+        const lines = original.toString("utf8").split("\n");
+        lines[mutant.line - 1] = mutant.text;
+        writeFileSync(path, lines.join("\n"));
+        res = await runCommand(opts.command, { sandbox: opts.sandbox, timeoutMs: opts.timeoutMs, cwd: opts.cwd });
+      } finally {
+        writeFileSync(path, original);
+      }
+      if (!res.ok) return done("error", { reason: res.error });
+      // A hang is a change the tests noticed.
+      if (res.timedOut || res.exitCode !== 0) proven.add(file);
+      else survived.set(file, [...(survived.get(file) ?? []), mutant.line]);
+    }
+  }
+
+  const unproven = files
+    .filter((t) => !proven.has(t.file))
+    .map((t) => {
+      const lines = survived.get(t.file);
+      return lines === undefined ? `${t.file} (not checked: over the mutant limit)` : `${t.file} (broke line ${lines.join(", ")}; tests still passed)`;
+    });
+  const details = { provenCount: proven.size, unprovenCount: unproven.length, unproven: unproven.slice(0, 20) };
+  if (unproven.length === 0) return done("pass", details);
+  const reason =
+    `the tests do not prove ${String(unproven.length)} changed file(s) — add a test that fails when they break, ` +
+    `or declare them in the base spec ("Untested code: \`path\`"):\n${details.unproven.join("\n")}`;
+  return done("error", { ...details, reason });
+}

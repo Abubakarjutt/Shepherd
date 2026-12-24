@@ -558,6 +558,19 @@ without an admin. The check reads file names and diff lines, not meaning: it can
 that stubs the code under test, or tests written inside source files. Turn it off with
 `gates.testIntegrity.enabled: false`.
 
+**Test proof (opt-in).** `gates.testProof.enabled: true` breaks changed source lines on purpose
+(`===` to `!==`, `true` to `false`, a dropped return value) and reruns the tests. A changed
+JavaScript, TypeScript or Python file where no break is noticed ends `needs-human`. It costs one
+extra test run per changed file when tests are good, up to `maxMutants` (default 12). One caught
+break proves the file is exercised, not every line of it. Declare code that has no tests with a
+base-spec requirement starting `Untested code:`.
+
+**Judging the gate itself.** A workflow that runs the gate from the PR checkout lets a PR rewrite
+the gate. This repository runs the base commit's copy (`source` input of the action), and
+`.github/workflows/gate-guard.yml`, which GitHub always takes from the base, holds changes to
+`.github/` and `action.yml` unless the base spec declares them (`Changes the gate:`). Make
+`gate-guard` a required check, or it only warns.
+
 **Sensitive paths (opt-in).** `sensitivePaths` takes globs. When the branch changes a matching
 file, a run that would pass ends `needs-human` instead. It is empty by default. Overrides only
 downgrade a `fail`, so with a required check such a PR cannot merge without an admin.

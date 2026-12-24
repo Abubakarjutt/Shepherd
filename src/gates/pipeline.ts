@@ -37,6 +37,7 @@ import { securityStage } from "./stages/security";
 import { specConformanceStage } from "./stages/specconformance";
 import { docsConformanceStage } from "./stages/docs";
 import { testIntegrityStage } from "./stages/testIntegrity";
+import { testProofStage } from "./stages/testProof";
 import { adaptivelySkipped, selectChangeShape } from "./selection";
 import type { Spec } from "../specs/parser";
 import type { Evidence, GateStageId, SandboxConfig, ShepherdConfig } from "../types";
@@ -225,6 +226,25 @@ export async function runConfiguredGates(options: PipelineOptions): Promise<Pipe
     evidence.push(ev);
     const code = ev.exitCode !== undefined ? ` (exit ${ev.exitCode})` : "";
     log(`  ${ev.status}${code} · ${ev.durationMs}ms`);
+  }
+
+  // Opt-in, and only meaningful once the tests pass on the unbroken code.
+  const proof = g.testProof;
+  const testsPassed = evidence.some((e) => e.stage === "tests" && e.status === "pass");
+  if (proof?.enabled && g.tests?.command && testsPassed) {
+    log("▶ test-proof: breaking changed lines");
+    const ev = await testProofStage({
+      cwd,
+      ...(baseRef !== undefined ? { baseRef } : {}),
+      command: g.tests.command,
+      sandbox,
+      timeoutMs: g.tests.timeoutMs ?? defaultTimeout,
+      ...(proof.maxMutants !== undefined ? { maxMutants: proof.maxMutants } : {}),
+      ...(options.specSource === "base" && spec ? { approvedSpec: spec } : {}),
+    });
+    evidence.push(ev);
+    log(`  ${ev.status} · ${ev.durationMs}ms`);
+    if (ev.status === "error") log(String(ev.outputExcerpt));
   }
 
   // Runtime verification — launch/drive/observe the real app (thesis

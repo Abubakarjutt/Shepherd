@@ -72,7 +72,7 @@ const TOP_LEVEL_KEYS = new Set([
   "notifications",
   "localModels",
 ]);
-const GATE_KEYS = new Set(["tests", "lint", "typecheck", "build", "advanced", "security", "coverage", "aiReview", "runtime", "testIntegrity"]);
+const GATE_KEYS = new Set(["tests", "lint", "typecheck", "build", "advanced", "security", "coverage", "aiReview", "runtime", "testIntegrity", "testProof"]);
 const COMMAND_GATE_KEYS = new Set(["command", "timeoutMs"]);
 const ADVANCED_KEYS = new Set(["command", "timeoutMs", "kinds"]);
 const SECURITY_KEYS = new Set(["enabled", "sast", "audit", "allowlist"]);
@@ -654,6 +654,16 @@ export function validateConfig(raw: Record<string, unknown>, path = "<config>"):
       assertKeys(rec, new Set(["enabled"]), `${path}:gates.testIntegrity`);
       if (typeof rec.enabled !== "boolean") throw new ConfigError(`${path}:gates.testIntegrity.enabled: expected a boolean`);
       config.gates.testIntegrity = { enabled: rec.enabled };
+    }
+    if (gates.testProof !== undefined) {
+      const rec = asMapping(gates.testProof, `${path}:gates.testProof`);
+      assertKeys(rec, new Set(["enabled", "maxMutants"]), `${path}:gates.testProof`);
+      if (typeof rec.enabled !== "boolean") throw new ConfigError(`${path}:gates.testProof.enabled: expected a boolean`);
+      const max = rec.maxMutants;
+      if (max !== undefined && (typeof max !== "number" || !Number.isInteger(max) || max < 1)) {
+        throw new ConfigError(`${path}:gates.testProof.maxMutants: expected a positive integer`);
+      }
+      config.gates.testProof = { enabled: rec.enabled, ...(max !== undefined ? { maxMutants: max } : {}) };
     }
     if (gates.runtime !== undefined) {
       const rec = asMapping(gates.runtime, `${path}:gates.runtime`);
