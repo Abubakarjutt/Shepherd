@@ -5,13 +5,13 @@
  * for the input line (see tests/tui-caret.test.ts for the idle geometry).
  */
 import { describe, expect, test } from "bun:test";
-import { THINKING_MAX_LINES, tailLines, busyBlockLines, caretPosition } from "../src/chat/tui";
+import { LIVE_MAX_LINES, tailLines, busyBlockLines, caretPosition } from "../src/chat/tui";
 
-describe("tailLines — thinking display cap", () => {
-  test("caps a thinking flood to the last THINKING_MAX_LINES lines", () => {
+describe("tailLines — live stream cap", () => {
+  test("caps a streaming flood to the last LIVE_MAX_LINES lines", () => {
     const text = Array.from({ length: 25 }, (_, i) => `line ${i}`).join("\n");
-    const tail = Array.from({ length: THINKING_MAX_LINES }, (_, i) => `line ${15 + i}`).join("\n");
-    expect(tailLines(text, THINKING_MAX_LINES)).toBe(tail);
+    const tail = Array.from({ length: LIVE_MAX_LINES }, (_, i) => `line ${25 - LIVE_MAX_LINES + i}`).join("\n");
+    expect(tailLines(text, LIVE_MAX_LINES)).toBe(tail);
   });
 
   test("text shorter than the cap passes through unchanged", () => {

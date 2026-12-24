@@ -179,7 +179,8 @@ shepherd gate                   # runs the gates, prints the verdict
   row (`·` ran, `✓` verified, `✗` failed or rejected), and approvals and questions sit behind a
   left bar just above the input, ring the terminal bell and stop the spinner while they wait. The input sits between two rules with one status line under it: context use (amber,
   then red as compaction nears), tokens sent (↑) and received (↓) this session, permission mode, provider and model, working directory. Turns
-  animate a braille spinner with elapsed seconds. Tool rows print as each call finishes, and the model's reasoning shows dim while it thinks. Typing a slash command surfaces matching hints, and Tab completes
+  animate a braille spinner with elapsed seconds. Tool rows print as each call finishes. Reasoning is not shown, and only the last few rows of a
+  streaming reply are drawn until it is printed whole. Typing a slash command surfaces matching hints, and Tab completes
   the first one; typing `@` surfaces file-path hints, and Tab completes the path. The typing
   caret is drawn at the insertion point — like a real terminal — so
   you always see where the next character lands, even as a long line wraps or hints stack up.
