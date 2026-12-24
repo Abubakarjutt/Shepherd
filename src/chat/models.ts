@@ -71,3 +71,9 @@ export function pickModel(
   }
   return { error: `no model or provider "${arg}" — /model to list` };
 }
+
+/** The slice of a long list to draw: at most `size` rows, keeping `index` in view. */
+export function pickerWindow(index: number, length: number, size = 10): { start: number; end: number } {
+  const start = Math.max(0, Math.min(index - Math.floor(size / 2), length - size));
+  return { start, end: Math.min(length, start + size) };
+}

@@ -125,7 +125,7 @@ import { parsePromptArgs, renderPromptText } from "../mcp/prompts";
 import type { McpPromptCommand } from "../mcp/prompts";
 import { MARK_GLYPHS, statusLine as fitStatusLine, toolLine, toolMark, truncateEnd } from "./view";
 import pkg from "../../package.json";
-import { modelListing, pickModel, type ProviderModels } from "./models";
+import { modelChoices, modelListing, pickerWindow, pickModel, type ModelChoice, type ProviderModels } from "./models";
 import type { ServedModel } from "../providers/discovery";
 import { REASONING_EFFORTS, type ReasoningEffort } from "../types";
 import { handleThemeCommand, resolveTheme, DEFAULT_THEME } from "./theme";
@@ -887,6 +887,8 @@ export function ChatApp({
     });
   }, [value, busy, pendingQuestion, cwd]);
 
+  // The open /model picker; null when closed.
+  const [picker, setPicker] = useState<{ choices: ModelChoice[]; index: number } | null>(null);
   // /think's override for this run; undefined = each provider's configured effort.
   const effortRef = useRef<ReasoningEffort | undefined>(undefined);
   const [windowVersion, setWindowVersion] = useState(0);
@@ -1237,6 +1239,21 @@ export function ChatApp({
     }
   }, [busy, session, todos, runTurn, stallLimit, cwd]);
 
+  const switchModel = (choice: ModelChoice): void => {
+    const note = (message: string): void => setItems((prev) => [...prev, nextItem("system", message)]);
+    const entry = catalog.find((e) => e.name === choice.provider);
+    const provider = entry?.withModel?.(choice.model, effortRef.current) ?? entry?.provider;
+    if (entry === undefined || provider === undefined) {
+      note(`provider "${choice.provider}" unavailable: ${entry?.note ?? "resolution failed"}`);
+      return;
+    }
+    // The configured window describes the configured model; others use the server's.
+    const configured = choice.model === entry.model ? entry.contextWindow : undefined;
+    useProvider(entry, provider, configured ?? choice.contextWindow ?? entry.contextWindow);
+    setCurrentKey(entry.name);
+    note(`switched to ${entry.name} (${provider.model})`);
+  };
+
   const submit = useCallback(async (typed?: string) => {
     const text = (typed ?? value).trim();
     if (text === "" || busy || pending !== null) return;
@@ -1264,7 +1281,14 @@ export function ChatApp({
       const note = (message: string): void => setItems((prev) => [...prev, nextItem("system", message)]);
       void askProviders(catalog).then((groups) => {
         if (arg === "") {
-          note(modelListing(groups, { provider: currentKey, model: session.model }));
+          const choices = modelChoices(groups);
+          if (choices.length === 0) {
+            note(modelListing(groups, { provider: currentKey, model: session.model }));
+            return;
+          }
+          for (const g of groups) if (g.problem !== undefined) note(`${g.provider}: ${g.problem}`);
+          const current = choices.findIndex((c) => c.provider === currentKey && c.model === session.model);
+          setPicker({ choices, index: Math.max(0, current) });
           return;
         }
         const picked = pickModel(arg, groups);
@@ -1272,18 +1296,7 @@ export function ChatApp({
           note(picked.error);
           return;
         }
-        const { choice } = picked;
-        const entry = catalog.find((e) => e.name === choice.provider);
-        const provider = entry?.withModel?.(choice.model, effortRef.current) ?? entry?.provider;
-        if (entry === undefined || provider === undefined) {
-          note(`provider "${choice.provider}" unavailable: ${entry?.note ?? "resolution failed"}`);
-          return;
-        }
-        // The configured window describes the configured model; others use the server's.
-        const configured = choice.model === entry.model ? entry.contextWindow : undefined;
-        useProvider(entry, provider, configured ?? choice.contextWindow ?? entry.contextWindow);
-        setCurrentKey(entry.name);
-        note(`switched to ${entry.name} (${provider.model})`);
+        switchModel(picked.choice);
       });
       return;
     }
@@ -1902,6 +1915,21 @@ export function ChatApp({
       }
       return;
     }
+    // The model picker takes every key until a model is chosen or it is closed.
+    if (picker !== null) {
+      const { choices, index } = picker;
+      const digit = /^[1-9]$/.test(input) ? Number(input) - 1 : -1;
+      const chosen = key.return ? choices[index] : choices[digit];
+      if (chosen !== undefined) {
+        setPicker(null);
+        switchModel(chosen);
+      } else if (key.escape) setPicker(null);
+      else if (key.upArrow || key.downArrow) {
+        const step = key.upArrow ? -1 : 1;
+        setPicker({ choices, index: (index + step + choices.length) % choices.length });
+      }
+      return;
+    }
     // C1: while a turn runs the user can still steer. Esc requests an
     // interrupt at the next safe boundary (an in-flight tool finishes first);
     // typed text + Enter queues steering that the loop injects at its next
@@ -2071,7 +2099,7 @@ export function ChatApp({
   // restores the shell cursor automatically on unmount). Otherwise the caret
   // accounts for everything drawn above the input: the busy block, the C2
   // checklist, the C3 attachment indicator, a pending question and the rule.
-  if (pending === null) {
+  if (pending === null && picker === null) {
     let above = 1; // the rule over the input; the status line sits below it
     above += todoPanelLines(todos); // C2: checklist panel rows — visible idle or busy
     above += attachmentIndicatorLines(attachments.length); // C3: indicator rows — idle or busy
@@ -2222,6 +2250,27 @@ export function ChatApp({
           </Box>
         </Decision>
       )}
+      {picker !== null && pending === null && (
+        <Decision color={palette.accent}>
+          <Text bold>Choose a model</Text>
+          <Box flexDirection="column" marginTop={1}>
+            {picker.choices.map((c, i) => {
+              const { start, end } = pickerWindow(picker.index, picker.choices.length);
+              if (i < start || i >= end) return null;
+              const active = c.provider === currentKey && c.model === session.model;
+              return (
+                <Text key={`${c.provider}/${c.model}`} bold={i === picker.index} dimColor={i !== picker.index} wrap="truncate-end">
+                  {i === picker.index ? "❯" : " "} {String(i + 1).padStart(2)}  {c.provider.padEnd(10)} {c.model}
+                  {active ? "   (current)" : ""}
+                </Text>
+              );
+            })}
+          </Box>
+          <Box marginTop={1}>
+            <Text dimColor>↑↓ to move, Enter to select, 1-9 to pick, Esc to close.</Text>
+          </Box>
+        </Decision>
+      )}
       {pendingQuestion !== null && (
         <Decision color={palette.accent}>
           <Text bold>{pendingQuestion.question}</Text>
@@ -2255,7 +2304,7 @@ export function ChatApp({
       {/* C1: the input stays visible during a turn — Esc interrupts, typed text steers.
           It also stays visible during a question (the user types an answer). Only an
           approval prompt hides it. */}
-      {pending === null && (
+      {pending === null && picker === null && (
         <Box paddingX={1}>
           <Text bold>
             {PROMPT}
@@ -2268,7 +2317,7 @@ export function ChatApp({
           </Box>
         </Box>
       )}
-      {pending === null && (
+      {pending === null && picker === null && (
         <Box paddingX={1}>
           <Text dimColor>{ruleLine}</Text>
         </Box>

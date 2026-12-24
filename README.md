@@ -195,7 +195,8 @@ shepherd gate                   # runs the gates, prints the verdict
   verifies before claiming done (runs tests/typecheck and reports actual results), never
   weakens or deletes tests, and cites file paths.
 
-Slash commands: `/help`, `/model` (lists the models each provider serves right now, numbered —
+Slash commands: `/help`, `/model` (opens a picker of the models each provider serves right now — ↑↓ and Enter, or a
+number;
 OpenAI-compatible servers such as Ollama, Splash and oMLX are asked via `GET {baseUrl}/models`;
 `/model <number|model|provider>` hot-swaps mid-session, and chat warns at startup when the
 configured model is not served), `/think low|medium|high|xhigh|default` (reasoning effort for OpenAI-compatible providers;
