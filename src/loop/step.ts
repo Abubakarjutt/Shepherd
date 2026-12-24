@@ -170,7 +170,11 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
   const replyParts: string[] = [];
   /** Append an assistant turn AND accumulate its text blocks for replyText. */
   const appendAssistant = (message: Anthropic.Beta.BetaMessage): void => {
-    history.appendAssistantTurn(messages, message);
+    // Nothing but thinking would be stored as an empty turn, which the API rejects.
+    const stored = message.content.some(
+      (b) => b.type !== "thinking" && b.type !== "redacted_thinking" && !(b.type === "text" && b.text === ""),
+    );
+    if (stored) history.appendAssistantTurn(messages, message);
     for (const b of message.content) {
       if (b.type === "text") replyParts.push(b.text);
     }
@@ -404,7 +408,7 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
         }
         // A turn with no text (nothing, or thinking only) never enters history:
         // the API rejects an empty assistant message once it is no longer last.
-        if (messageHasText || replyParts.length > 0) appendAssistant(message);
+        appendAssistant(message);
         if (replyParts.length === 0) {
           const emptySettle = await settleCompleted(`model returned an empty response ${maxRetries + 1} times in a row`);
           if (emptySettle !== undefined) return emptySettle;
@@ -561,6 +565,7 @@ async function executeToolCall(
   const decision = evaluatePermission(permissions, block.name, resource, {
     interactive: execCtx?.interactive === true,
     mode: execCtx?.mode,
+    cwd: tools.find((t) => t.name === block.name)?.root,
   });
   if (decision.effect === "ask" && execCtx?.approval !== undefined) {
     // M5 interactive seam: the user decides. Granted → execute; declined → feedback.

@@ -1,7 +1,7 @@
 /**
  * LSP client + registry + tool tests (D2) — deterministic fixture language
  * servers (written to a temp dir and spawned with process.execPath, the bun
- * binary under `bun test`) speak NDJSON JSON-RPC over stdio: the initialize
+ * binary under `bun test`) speak framed JSON-RPC over stdio: the initialize
  * handshake, didOpen/didChange document sync, and pushed publishDiagnostics
  * collection. Coverage: 0-based→1-based conversion, severity names, source
  * omission, honest failures (silent-server timeout, server death, malformed
@@ -42,7 +42,7 @@ const dir = mkdtempSync(join(tmpdir(), "shepherd-lsp-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 /**
- * Fixture LSP server (NDJSON over stdio). Deterministic and minimal — the
+ * Fixture LSP server (Content-Length framing over stdio). Deterministic and minimal — the
  * behavior is selected by argv[2] (the mode) so one fixture covers every
  * scenario:
  *  - error     → push 2 diagnostics (severity 1 with source at line 2 char 4;

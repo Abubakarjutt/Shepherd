@@ -133,9 +133,9 @@ shepherd gate                   # runs the gates, prints the verdict
   settles honestly with the reason recorded in the session log; authentication and
   other typed errors stay fail-closed.
 - **Cost tracking:** `/cost` reports this session's provider token usage — steps,
-  input/output/cache tokens per model — with a dollar estimate computed ONLY from the
+  input/output/cache tokens per model (subagent steps are not counted) — with a dollar estimate computed ONLY from the
   `pricing:` config entries (USD per million tokens). No built-in price table ships:
-  prices change (subagent steps are not counted), so an unpriced model shows tokens only (`not priced`), and cache tokens
+  prices change, so an unpriced model shows tokens only (`not priced`), and cache tokens
   without a cache price are excluded from the estimate — the report says so explicitly.
   The ledger survives `/clear` and `/rewind` (billing is fact) but is never persisted —
   a resumed session starts a fresh ledger. Headless runs never show costs.
@@ -655,6 +655,8 @@ scripts executed), and the example workflow documents pinning `actions/checkout`
 itself the same way.
 
 ## CI usage
+
+Check out with `fetch-depth: 0`: the gate reads its config and specs from the base commit.
 
 On PRs from forks the workflow token is normally read-only, so the check cannot be posted and
 a required check stays pending.

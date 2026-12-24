@@ -1251,3 +1251,27 @@ test("thinking display is display-only — thinking deltas and blocks never reac
   expect(types).not.toContain("thinking");
   expect(types).toContain("text");
 });
+
+test("no empty assistant turn is stored, wherever the reply runs out", async () => {
+  const thinking = () => mockMessage({ content: [{ type: "thinking", thinking: "t", signature: "s" }] });
+  const text = (t: string) => mockMessage({ content: [{ type: "text", text: t, citations: null }] });
+  const provider = new MockProvider();
+  provider.enqueue(mockMessage({ content: [{ type: "thinking", thinking: "t", signature: "s" }], stop_reason: "max_tokens" }));
+  provider.enqueue(text("first"));
+  provider.enqueue(
+    mockMessage({
+      content: [
+        { type: "text", text: "working", citations: null },
+        { type: "tool_use", id: "t1", name: "nope", input: {} },
+      ],
+      stop_reason: "tool_use",
+    }),
+  );
+  provider.enqueue(mockMessage({ content: [] }));
+  provider.enqueue(thinking());
+  provider.enqueue(text("second"));
+  const session = makeSession(provider);
+  for (const q of ["q1", "q2", "q3"]) await session.send(q);
+  expect(session.messages.filter((m) => m.role === "assistant" && m.content.length === 0)).toEqual([]);
+});
+

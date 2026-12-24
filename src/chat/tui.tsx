@@ -120,7 +120,7 @@ import {
 import { cyclePermissionMode } from "../permissions/policy";
 import { CLEAR_START_FRACTION, SUMMARIZE_THRESHOLD_FRACTION } from "./compaction";
 import { loadImageAttachment, formatBytes } from "./images";
-import { lastAtToken, replaceTrailingToken, listMentionCandidates, MentionError } from "./mentions";
+import { lastAtToken, replaceTrailingToken, listMentionCandidates, MentionError, expandMentions } from "./mentions";
 import { parsePromptArgs, renderPromptText } from "../mcp/prompts";
 import type { McpPromptCommand } from "../mcp/prompts";
 import { handleThemeCommand, resolveTheme, DEFAULT_THEME } from "./theme";
@@ -921,7 +921,12 @@ export function ChatApp({
       setThinkingText("");
       setInterruptPending(false);
       turnEvents.current = [];
-      if (echo) setItems((prev) => [...prev, nextItem("user", displayText)]);
+      if (echo) {
+        // The person's own turn starts a fresh stall allowance.
+        continueStalls.current = 0;
+        lastContinueKey.current = null;
+        setItems((prev) => [...prev, nextItem("user", displayText)]);
+      }
       try {
         const result = await session.send(
           sendText,
@@ -1021,7 +1026,16 @@ export function ChatApp({
     const remaining = session.drainSteering();
     if (remaining.length > 0) {
       const joined = remaining.join("\n\n");
-      void runTurn(joined, joined, false);
+      continueStalls.current = 0;
+      lastContinueKey.current = null;
+      // A bad @token must not lose what was typed: send it as written instead.
+      let source = joined;
+      try {
+        expandMentions(joined, cwd);
+      } catch {
+        source = "";
+      }
+      void runTurn(joined, joined, false, undefined, source);
       return;
     }
     // Esc during the final model call settles "completed" — it still stops the loop.
@@ -1048,7 +1062,7 @@ export function ChatApp({
         nextItem("system", `paused — checklist unchanged for ${decision.stalls} turns — type to continue or re-scope`),
       ]);
     }
-  }, [busy, session, todos, runTurn, stallLimit]);
+  }, [busy, session, todos, runTurn, stallLimit, cwd]);
 
   const submit = useCallback(async (typed?: string) => {
     const text = (typed ?? value).trim();
@@ -1689,6 +1703,8 @@ export function ChatApp({
         const typed = value.trim();
         if (typed !== "") {
           session.queueSteering(typed);
+          continueStalls.current = 0;
+          lastContinueKey.current = null;
           setValue("");
           setItems((prev) => [...prev, nextItem("user", `⟳ ${typed} — queued, joins the running turn`)]);
         }
@@ -1707,6 +1723,8 @@ export function ChatApp({
           const combined = `${value} ${flat}`.trim();
           if (combined !== "") {
             session.queueSteering(combined);
+            continueStalls.current = 0;
+            lastContinueKey.current = null;
             setValue("");
             setItems((prev) => [...prev, nextItem("user", `⟳ ${combined} — queued, joins the running turn`)]);
           }

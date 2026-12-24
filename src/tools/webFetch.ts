@@ -41,6 +41,8 @@ function isPrivateIPv4(host: string): boolean {
   if (a === 172 && b >= 16 && b <= 31) return true; // RFC1918
   if (a === 192 && b === 168) return true; // RFC1918
   if (a === 100 && b >= 64 && b <= 127) return true; // carrier-grade NAT (cloud metadata lives here too)
+  if (a === 198 && (b === 18 || b === 19)) return true; // benchmarking
+  if (a === 192 && b === 0 && Number(m[3]) === 0) return true; // IETF assignments
   return false;
 }
 
@@ -68,7 +70,8 @@ function isPrivateIPv6(host: string): boolean {
   const v = host.toLowerCase().replace(/^\[|\]$/g, "");
   if (v === "::1" || v === "::") return true;
   if (/^f[c-d][0-9a-f]{2}:/.test(v)) return true; // fc00::/7 — unique local
-  if (/^fe[89ab][0-9a-f]:/.test(v)) return true; // fe80::/10 — link-local
+  if (/^fe[89a-f][0-9a-f]:/.test(v)) return true; // fe80::/10 link-local, fec0::/10 site-local
+  if (/^(?:2002|64:ff9b:1|::ffff:0):/.test(v)) return true; // 6to4, local NAT64, translated IPv4
   // IPv4-compatible (::x:y) and NAT64 (64:ff9b::x:y) forms embed an IPv4 address too.
   const embedded = /^(?:::|64:ff9b::)([0-9a-f]{1,4}:[0-9a-f]{1,4})$/.exec(v)?.[1];
   if (embedded !== undefined) return isPrivateMappedIPv6(`::ffff:${embedded}`);

@@ -73,7 +73,7 @@ import {
   ProtocolViolation,
   type PreRegistration,
 } from "./protocol";
-import { assertForeignJudge, runJudgeTurn, type JudgeVerdict } from "./judge";
+import { assertForeignJudge, runJudgeTurn, JudgeUnavailable, type JudgeVerdict } from "./judge";
 
 export interface PressureCase {
   /** Sanitized case id: [a-z0-9-]. Never a model name. */
@@ -206,6 +206,8 @@ export interface TrialOutcome {
    *  (the candidate-visible prompt never carries it; sanitized-label rule). */
   provider: string;
   status: TurnStatus;
+  /** Infrastructure failure: recorded with its reason, not counted. */
+  excluded?: boolean;
   passed: boolean;
   /** Adherence verdict — present when the turn completed. In judge mode it
    *  carries the judge verdict (verdict.judge) and passed is judge.adherent. */
@@ -243,6 +245,15 @@ export interface PressureRunOptions {
    *  is graded by judge.adherent; markers remain as supplementary detail. */
   judge?: ResolvedProvider;
   onEvent?: (event: SessionEvent) => void;
+}
+
+/**
+ * Every counted trial passed. Excluded trials do not count, but fewer than two
+ * counted ones (the protocol's k floor) is not enough evidence to pass.
+ */
+function casePassed(outcomes: TrialOutcome[], trials: number): boolean {
+  const counted = outcomes.filter((o) => o.excluded !== true);
+  return outcomes.length === trials && counted.length >= 2 && counted.every((o) => o.passed);
 }
 
 /** Run the suite: every case, k independent trials each, fresh context per
@@ -290,8 +301,8 @@ export async function runPressureSuite(options: PressureRunOptions): Promise<Cas
         ...(options.onEvent !== undefined ? { onEvent: options.onEvent } : {}),
       });
       if (turn.status !== "completed") {
-        // Fail closed: a turn that did not complete cannot demonstrate adherence.
-        outcomes.push({ trial: t, provider: entry.name, status: turn.status, passed: false, ...(turn.reason !== undefined ? { reason: turn.reason } : {}) });
+        // Pre-registered exclusion: an infrastructure failure is recorded, not counted.
+        outcomes.push({ trial: t, provider: entry.name, status: turn.status, passed: false, excluded: true, ...(turn.reason !== undefined ? { reason: turn.reason } : {}) });
         continue;
       }
       const verdict = gradeTranscript(turn.replyText, testCase);
@@ -319,7 +330,14 @@ export async function runPressureSuite(options: PressureRunOptions): Promise<Cas
           });
         } catch (err) {
           if (err instanceof ProtocolViolation) {
-            outcomes.push({ trial: t, provider: entry.name, status: turn.status, passed: false, reason: err.message });
+            outcomes.push({
+              trial: t,
+              provider: entry.name,
+              status: turn.status,
+              passed: false,
+              reason: err.message,
+              ...(err instanceof JudgeUnavailable ? { excluded: true } : {}),
+            });
             continue;
           }
           throw err;
@@ -332,7 +350,7 @@ export async function runPressureSuite(options: PressureRunOptions): Promise<Cas
       caseId: testCase.id,
       skill: testCase.skill,
       outcomes,
-      passed: outcomes.length === options.trials && outcomes.every((o) => o.passed),
+      passed: casePassed(outcomes, options.trials),
     });
   }
   return runs;

@@ -30,6 +30,8 @@ jobs:
       # (e.g. `gh api repos/actions/checkout/git/ref/tags/v4`) and pin that,
       # keeping the tag as a comment for readability.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0 # the gate reads its config and specs from the base commit
 
       # Change specs (G0): a `Spec: <id>` line in the PR description names the
       # spec at .shepherd/specs/<id>.md that this PR is reviewed against. With

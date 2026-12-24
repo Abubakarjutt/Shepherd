@@ -49,6 +49,8 @@ export interface ToolExecutor {
   name: string;
   definition: Anthropic.Beta.BetaTool;
   execute(input: unknown): Promise<ToolResult>;
+  /** The directory a command tool runs in; the permission rail resolves paths against it. */
+  root?: string;
 }
 
 // ── Input validation (client owns it — eager_input_streaming) ───────────
@@ -330,6 +332,7 @@ function readFileTool(root: string): ToolExecutor {
 
 function writeFileTool(root: string): ToolExecutor {
   return {
+    root,
     name: "write_file",
     definition: {
       name: "write_file",
@@ -371,6 +374,7 @@ function writeFileTool(root: string): ToolExecutor {
 
 function editFileTool(root: string): ToolExecutor {
   return {
+    root,
     name: "edit_file",
     definition: {
       name: "edit_file",
@@ -438,6 +442,7 @@ function editFileTool(root: string): ToolExecutor {
 
 function runCommandTool(root: string, sandbox: SandboxConfig, jobs?: BackgroundJobRegistry): ToolExecutor {
   return {
+    root,
     name: "run_command",
     definition: {
       name: "run_command",
