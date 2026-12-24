@@ -78,6 +78,12 @@ export type RequestDiagnosticsResult =
   | { ok: true; diagnostics: LspDiagnostic[] }
   | { ok: false; reason: string };
 
+/** One LSP base-protocol frame. */
+function frame(message: Record<string, unknown>): string {
+  const body = JSON.stringify(message);
+  return `Content-Length: ${String(Buffer.byteLength(body))}\r\n\r\n${body}`;
+}
+
 export class LspError extends Error {
   constructor(message: string) {
     super(message);
@@ -155,7 +161,7 @@ export class LspClient {
   private readonly versions = new Map<string, number>();
   private nextId = 1;
   /** Partial NDJSON line(s) not yet terminated by "\n" — split across chunks. */
-  private stdoutBuffer = "";
+  private stdoutBuffer: Buffer = Buffer.alloc(0);
   private stderrData = "";
   private exited = false;
   private exitReason: string | null = null;
@@ -260,8 +266,8 @@ export class LspClient {
     const stdin = child.stdin;
     if (stdin !== null && stdin !== undefined && !stdin.destroyed) {
       try {
-        stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: this.nextId++, method: "shutdown" })}\n`);
-        stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "exit" })}\n`);
+        stdin.write(frame({ jsonrpc: "2.0", id: this.nextId++, method: "shutdown" }));
+        stdin.write(frame({ jsonrpc: "2.0", method: "exit" }));
       } catch {
         // best-effort — the kill below still runs.
       }
@@ -344,18 +350,26 @@ export class LspClient {
   }
 
   /**
-   * NDJSON reader: accumulate chunks, then consume every COMPLETE line (text
-   * up to the next "\n"). Messages can split across chunks arbitrarily, so
-   * anything after the last newline stays buffered until its terminator.
+   * LSP base protocol: `Content-Length` headers, a blank line, then that many
+   * BYTES of JSON. Chunks split anywhere, so incomplete frames stay buffered.
    */
   private onStdout(chunk: Buffer): void {
-    this.stdoutBuffer += chunk.toString("utf8");
-    let newline = this.stdoutBuffer.indexOf("\n");
-    while (newline !== -1) {
-      const line = this.stdoutBuffer.slice(0, newline);
-      this.stdoutBuffer = this.stdoutBuffer.slice(newline + 1);
-      this.onMessage(line);
-      newline = this.stdoutBuffer.indexOf("\n");
+    this.stdoutBuffer = Buffer.concat([this.stdoutBuffer, chunk]);
+    for (;;) {
+      const headerEnd = this.stdoutBuffer.indexOf("\r\n\r\n");
+      if (headerEnd === -1) return;
+      const header = this.stdoutBuffer.subarray(0, headerEnd).toString("ascii");
+      const length = /content-length:\s*(\d+)/i.exec(header)?.[1];
+      const start = headerEnd + 4;
+      if (length === undefined) {
+        this.stdoutBuffer = this.stdoutBuffer.subarray(start); // not a frame — resync
+        continue;
+      }
+      const end = start + Number(length);
+      if (this.stdoutBuffer.length < end) return;
+      const body = this.stdoutBuffer.subarray(start, end).toString("utf8");
+      this.stdoutBuffer = this.stdoutBuffer.subarray(end);
+      this.onMessage(body);
     }
   }
 
@@ -367,7 +381,7 @@ export class LspClient {
   }
 
   /**
-   * Handle one complete NDJSON line. Unparseable lines are ignored (they are
+   * Handle one message body. Unparseable bodies are ignored (they are
    * not ours to interpret); server-initiated notifications settle only
    * publishDiagnostics waiters; ids we never issued are ignored.
    */
@@ -419,13 +433,13 @@ export class LspClient {
     this.settleWaiter(uri, { ok: true, diagnostics: normalizeDiagnostics(raw) });
   }
 
-  /** Write one NDJSON message (request or notification) to the server's stdin. */
+  /** Write one framed message (request or notification) to the server's stdin. */
   private write(message: Record<string, unknown>): void {
     const stdin = this.child?.stdin;
     if (stdin === null || stdin === undefined) {
       throw new LspError(`lsp server '${this.serverName}': server stdin is unavailable`);
     }
-    stdin.write(`${JSON.stringify(message)}\n`);
+    stdin.write(frame(message));
   }
 
   /**

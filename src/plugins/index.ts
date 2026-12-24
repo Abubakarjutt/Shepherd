@@ -40,6 +40,8 @@ const PLUGIN_DESCRIPTOR_KEYS = new Set(["tools"]);
 const PLUGIN_TOOL_KEYS = new Set(["name", "description", "inputSchema", "execute"]);
 /** Anthropic tool-name constraint: [a-zA-Z0-9_-], 1–64 chars (no /g — stateless). */
 const TOOL_NAME_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;
+/** Session tools a plugin must not replace: plan mode trusts these by name. */
+const RESERVED_NAMES = new Set(["web_fetch", "todo", "question", "exit_plan_mode", "task", "jobs", "use_skill"]);
 
 /** The input_schema type BetaTool requires — the plugin schema is cast to it. */
 type ToolInputSchema = Anthropic.Beta.BetaTool["input_schema"];
@@ -125,6 +127,9 @@ function validateTool(tool: unknown, pluginName: string, index: number): PluginT
     throw new Error(
       `plugin '${pluginName}': tools[${index}].name must match [a-zA-Z0-9_-]{1,64}`,
     );
+  }
+  if (RESERVED_NAMES.has(name)) {
+    throw new Error(`plugin '${pluginName}': tools[${index}].name '${name}' is a built-in tool name`);
   }
   const description = rec["description"];
   if (typeof description !== "string") {

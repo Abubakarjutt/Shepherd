@@ -89,6 +89,8 @@ export const BANNED_COMMAND_PREFIXES: readonly string[] = [
   "node -e",
   "node --eval",
   "node --print",
+  "bun -e",
+  "deno eval",
   "perl -e",
   "ruby -e",
   "php -r",

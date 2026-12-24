@@ -155,8 +155,9 @@ function classifyPreHook(run: RunResult): PreHookEffect {
   if (run.exitCode === 0) {
     const json = hookSpecificOutput(parseHookJson(run.stdout), "PreToolUse");
     if (json === null) return { decision: "allow" };
-    const decision = json["permissionDecision"];
-    if (decision !== "allow" && decision !== "deny" && decision !== "ask") return { decision: "allow" };
+    // No decision (or an unknown one) is an allow that still carries its rewrite and context.
+    const raw = json["permissionDecision"];
+    const decision = raw === "deny" || raw === "ask" ? raw : "allow";
     // updatedInput must be a plain object — anything else fails closed as an error.
     if (json["updatedInput"] !== undefined) {
       const ui = json["updatedInput"];

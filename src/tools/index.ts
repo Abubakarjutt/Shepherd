@@ -13,7 +13,7 @@
  * validation is not path validation.
  */
 
-import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, lstatSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import type { Dirent, Stats } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type Anthropic from "@anthropic-ai/sdk";
@@ -139,6 +139,14 @@ function isWithin(base: string, target: string): boolean {
   return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
 }
 
+function isSymlink(path: string): boolean {
+  try {
+    return lstatSync(path).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
 /**
  * realpath the deepest existing ancestor and re-append the missing suffix —
  * works for write targets that don't exist yet, and catches symlink escapes
@@ -150,6 +158,10 @@ function canonicalizeWithin(target: string, realRoot: string): string {
   while (!existsSync(probe)) {
     const parent = dirname(probe);
     if (parent === probe) break;
+    // A dangling symlink "does not exist", yet a write would follow it anywhere.
+    if (isSymlink(probe)) {
+      throw new Error(`path escapes the workspace through a symlink: "${target}"`);
+    }
     suffix.unshift(basename(probe));
     probe = parent;
   }
