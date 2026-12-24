@@ -26,10 +26,12 @@ const BASE_REF_CANDIDATES = ["origin/main", "origin/master", "main", "master"];
  * Detect the base ref to diff against, in priority order:
  *   1. SHEPHERD_BASE_SHA  — exact base commit (CI: github.event.pull_request.base.sha).
  *      The event SHA is frozen at PR-creation time; when the first existing
- *      base candidate strictly contains it, that candidate IS the base the
- *      checkout was merged onto — return it as source "stale-sha" with the
- *      superseded SHA recorded. Otherwise (diverged history, unresolvable
- *      SHA, no candidate) keep the env SHA exactly as before, fail-closed.
+ *      base candidate strictly contains it AND the checkout has advanced
+ *      beyond that candidate (the CI merge-commit topology), the candidate
+ *      IS the base the checkout was merged onto — return it as source
+ *      "stale-sha" with the superseded SHA recorded. Otherwise (the
+ *      candidate IS the checkout, diverged history, unresolvable SHA, no
+ *      candidate) keep the env SHA exactly as before, fail-closed.
  *   2. SHEPHERD_BASE_REF  — named ref (CI or local override); current by nature.
  *   3. git rev-parse --verify of origin/main, origin/master, main, master
  * Returns null when no base can be resolved — callers then treat diff-dependent
@@ -41,11 +43,17 @@ export async function detectBaseRef(cwd: string): Promise<BaseRef | null> {
     // The first existing candidate decides. If it strictly contains the event
     // SHA, diffing/spec-loading against the frozen SHA would drag in every
     // main-side change since PR creation (and miss amendments that landed
-    // after it) — substitute the candidate. A candidate that does not contain
-    // the SHA (diverged history) keeps the env SHA: fail-closed as today.
+    // after it) — substitute the candidate. But substitution is only correct
+    // when the checkout actually advanced PAST the candidate: CI checks out
+    // the merge commit built on the current base head, so the candidate is a
+    // strict ancestor of HEAD. When the candidate IS HEAD — a local
+    // single-branch run with the change committed on main — substituting
+    // would empty the diff and blind the gate, so the env SHA is kept.
+    // Diverged histories and unresolvable SHAs also keep the env SHA:
+    // fail-closed as today.
     for (const candidate of BASE_REF_CANDIDATES) {
       if (!(await gitRefExists(cwd, candidate))) continue;
-      if (await isStrictAncestor(cwd, sha, candidate)) {
+      if ((await isStrictAncestor(cwd, sha, candidate)) && (await isStrictAncestor(cwd, candidate, "HEAD"))) {
         return { ref: candidate, source: "stale-sha", superseded: sha };
       }
       break;

@@ -124,11 +124,28 @@ test("no base anywhere → null (diff-dependent gates route to needs-human)", as
   });
 });
 
-test("stale event SHA strictly ancestor of main → substituted (stale-sha)", async () => {
+test("stale event SHA strictly ancestor of main, checkout merged beyond → substituted (stale-sha)", async () => {
   const { dir, baseSha } = await makeRepo();
+  // The CI topology: the checkout (a merge commit) advanced past the base
+  // branch — main is a strict ancestor of HEAD.
+  await git(dir, "checkout", "-b", "work");
+  writeFileSync(join(dir, "w.txt"), "W1\n");
+  await git(dir, "add", ".");
+  await git(dir, "commit", "-m", "checkout commit");
   await withEnv({ SHEPHERD_BASE_SHA: baseSha, SHEPHERD_BASE_REF: undefined }, async () => {
     const base = await detectBaseRef(dir);
     expect(base).toEqual({ ref: "main", source: "stale-sha", superseded: baseSha });
+  });
+});
+
+test("candidate IS the checkout (local single-branch run) → kept as env-sha", async () => {
+  // makeRepo leaves HEAD on main's tip: the event SHA is a strict ancestor of
+  // the candidate, but the candidate is not an ancestor of HEAD — substituting
+  // would empty the diff and blind the gate, so the env SHA is kept.
+  const { dir, baseSha } = await makeRepo();
+  await withEnv({ SHEPHERD_BASE_SHA: baseSha, SHEPHERD_BASE_REF: undefined }, async () => {
+    const base = await detectBaseRef(dir);
+    expect(base).toEqual({ ref: baseSha, source: "env-sha" });
   });
 });
 
