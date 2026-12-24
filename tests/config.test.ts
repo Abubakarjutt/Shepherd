@@ -2,7 +2,7 @@ import { test, expect, afterAll } from "bun:test";
 import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CONFIG_TEMPLATE, ConfigError, globalConfigPath, loadConfig, validateConfig } from "../src/config";
+import { CONFIG_TEMPLATE, ConfigError, globalConfigPath, loadConfig, parsePermissionRules, validateConfig } from "../src/config";
 import type { RuntimeProbe } from "../src/types";
 
 const dir = await mkdtemp(join(tmpdir(), "shepherd-config-test-"));
@@ -401,6 +401,49 @@ test("allow rules may not reference banned interpreters; deny rules may", () => 
   // Deny rules referencing interpreters are valid hardening, not a bypass.
   const hardened = validateConfig({ permissions: [{ action: "run_command", resource: "node", effect: "deny" }] });
   expect(hardened.permissions[0]?.effect).toBe("deny");
+});
+
+test("parsePermissionRules: config context rejects any local marker — blanket grants need an interactive choice", () => {
+  expect(() =>
+    parsePermissionRules([{ action: "run_command", resource: "cargo", effect: "allow", local: true }], "t.yaml"),
+  ).toThrow(/config rules cannot carry them/);
+  expect(() =>
+    parsePermissionRules([{ action: "run_command", resource: "x", effect: "allow", local: false }], "t.yaml"),
+  ).toThrow(/must be true when present/);
+});
+
+test("parsePermissionRules localStore: the marker rule is the only blanket-shell grant that persists", () => {
+  const marker = parsePermissionRules(
+    [{ action: "run_command", effect: "allow", local: true }],
+    "p.json",
+    { localStore: true },
+  );
+  expect(marker).toEqual([{ action: "run_command", effect: "allow", local: true }]);
+  // Marker-less blanket grants still throw here — with the interactive-choice hint.
+  expect(() =>
+    parsePermissionRules([{ action: "run_command", effect: "allow" }], "p.json", { localStore: true }),
+  ).toThrow(/blanket shell grants/);
+  expect(() =>
+    parsePermissionRules([{ action: "run_command", effect: "allow" }], "p.json", { localStore: true }),
+  ).toThrow(/must carry the local: true marker/);
+  // The marker only belongs on a resourceless run_command allow rule.
+  expect(() =>
+    parsePermissionRules([{ action: "run_command", resource: "cargo", effect: "allow", local: true }], "p.json", {
+      localStore: true,
+    }),
+  ).toThrow(/only valid on a resourceless run_command allow/);
+  expect(() =>
+    parsePermissionRules([{ action: "*", effect: "allow", local: true }], "p.json", { localStore: true }),
+  ).toThrow(ConfigError);
+  expect(() =>
+    parsePermissionRules([{ action: "run_command", resource: "cargo", effect: "deny", local: true }], "p.json", {
+      localStore: true,
+    }),
+  ).toThrow(ConfigError);
+  // Banned wrapper resources throw in this context too.
+  expect(() =>
+    parsePermissionRules([{ action: "run_command", resource: "bash -c", effect: "allow" }], "p.json", { localStore: true }),
+  ).toThrow(/banned interpreter/);
 });
 
 test("defaultProvider must reference a configured provider", async () => {

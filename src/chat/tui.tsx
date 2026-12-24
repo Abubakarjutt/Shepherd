@@ -106,7 +106,14 @@ import { appendSessionEvent, listSessions, loadSession } from "./persistence";
 import type { SessionSummary } from "./persistence";
 import type { CheckpointEntry } from "./checkpoints";
 import { costReportLines } from "./cost";
-import { appendPermissionRule, loadPermissionRules, permissionsFilePath, ruleForApproval } from "../permissions/store";
+import {
+  appendPermissionRule,
+  loadPermissionRules,
+  permissionsFilePath,
+  ruleForAllCommands,
+  ruleForApproval,
+  ruleForFamilyApproval,
+} from "../permissions/store";
 import { cyclePermissionMode } from "../permissions/policy";
 import { CLEAR_START_FRACTION, SUMMARIZE_THRESHOLD_FRACTION } from "./compaction";
 import { loadImageAttachment, formatBytes } from "./images";
@@ -709,37 +716,70 @@ export function ChatApp({
    * Resolve the pending approval. "always" (Claude Code option 2) persists the
    * rule to .shepherd/permissions.json AND adds it to the live rule set before
    * granting — the array is shared by reference, so resumed sessions inherit it.
-   * A persistence failure still grants once (the user explicitly allowed) but
-   * says so loudly; the rule is NOT added to the live set in that case.
+   * approval-categories adds the category choices "always-family" (the command's
+   * first word) and "always-all" (all bash, the machine-local marker rule) —
+   * same persistence semantics. A persistence failure still grants once (the
+   * user explicitly allowed) but says so loudly; the rule is NOT added to the
+   * live set in that case.
    */
   const resolveApproval = useCallback(
-    (choice: "allow" | "always" | "deny") => {
+    (choice: "allow" | "always" | "always-family" | "always-all" | "deny") => {
       // C6: plan approval (exit_plan_mode) is allow/deny only — persisting an
-      // "always" rule for it would let future plans auto-execute without review
-      // (the key handler never offers "always"; this guard is defense in depth).
-      if (choice === "always" && pending !== null && pending.tool !== "exit_plan_mode") {
-        const rule = ruleForApproval(pending);
-        const scope = rule.resource !== undefined ? ` ${rule.resource}` : "";
-        try {
-          const saved = appendPermissionRule(cwd, rule);
-          session.addPermissionRule(rule);
-          setItems((prev) => [
-            ...prev,
-            nextItem(
-              "system",
-              saved
-                ? `always-allow rule saved: ${rule.action}${scope} (.shepherd/permissions.json)`
-                : `rule already saved — allowed`,
-            ),
-          ]);
-        } catch (err) {
-          setItems((prev) => [
-            ...prev,
-            nextItem(
-              "error",
-              `could not save always-allow rule (${err instanceof Error ? err.message : String(err)}) — allowed once, rule NOT persisted`,
-            ),
-          ]);
+      // "always" rule for it would let future plans auto-execute without review.
+      // approval-categories: category grants are command-only too — defense in
+      // depth (the key handler never offers them elsewhere); a misrouted
+      // category choice denies with a note instead of granting.
+      if (
+        (choice === "always-family" || choice === "always-all") &&
+        (pending === null || pending.tool !== "run_command")
+      ) {
+        setItems((prev) => [...prev, nextItem("system", "category grants apply to command approvals only — denied")]);
+        pendingResolve.current?.(false);
+        pendingResolve.current = null;
+        setPending(null);
+        return;
+      }
+      if (
+        pending !== null &&
+        pending.tool !== "exit_plan_mode" &&
+        (choice === "always" || choice === "always-family" || choice === "always-all")
+      ) {
+        let rule: PermissionRule | null;
+        if (choice === "always") rule = ruleForApproval(pending);
+        else if (choice === "always-family") rule = ruleForFamilyApproval(pending);
+        else rule = ruleForAllCommands();
+        if (rule === null) {
+          // Empty/whitespace resource — the key handler never offers f then;
+          // defensively allow once without a rule and say so.
+          setItems((prev) => [...prev, nextItem("system", "no command family to save — allowed once")]);
+        } else {
+          const label =
+            choice === "always-all"
+              ? `${rule.action} (all commands — machine-local)`
+              : `${rule.action}${rule.resource !== undefined ? ` ${rule.resource}` : ""}${
+                  choice === "always-family" ? " — command family" : ""
+                }`;
+          try {
+            const saved = appendPermissionRule(cwd, rule);
+            session.addPermissionRule(rule);
+            setItems((prev) => [
+              ...prev,
+              nextItem(
+                "system",
+                saved
+                  ? `always-allow rule saved: ${label} (.shepherd/permissions.json)`
+                  : `rule already saved — allowed`,
+              ),
+            ]);
+          } catch (err) {
+            setItems((prev) => [
+              ...prev,
+              nextItem(
+                "error",
+                `could not save always-allow rule (${err instanceof Error ? err.message : String(err)}) — allowed once, rule NOT persisted`,
+              ),
+            ]);
+          }
         }
       }
       // C6: approving the plan exits the TUI's own mode display state — the
@@ -1157,7 +1197,9 @@ export function ChatApp({
       const ruleKey = (r: PermissionRule): string => `${r.action}|${r.resource ?? ""}|${r.effect}`;
       const localKeys = new Set(localRules.map(ruleKey));
       const ruleLine = (r: PermissionRule): string =>
-        `  ${(localKeys.has(ruleKey(r)) ? "[local] " : "[config]").padEnd(9)}${r.effect.padEnd(6)} ${r.action}${r.resource !== undefined ? ` ${truncate(r.resource, 48)}` : ""}`;
+        `  ${(localKeys.has(ruleKey(r)) ? "[local] " : "[config]").padEnd(9)}${r.effect.padEnd(6)} ${r.action}${
+          r.resource !== undefined ? ` ${truncate(r.resource, 48)}` : r.local === true ? " (all commands)" : ""
+        }`;
       const rulesText = permissions.length === 0 ? "  (no rules — defaults apply)" : permissions.map(ruleLine).join("\n");
       setItems((prev) => [
         ...prev,
@@ -1435,11 +1477,23 @@ export function ChatApp({
       // nothing here (a persisted rule would let future plans auto-execute
       // without review). Enter deliberately does nothing either way.
       const isPlanApproval = pending.tool === "exit_plan_mode";
+      const isCommandApproval = pending.tool === "run_command";
       // Claude Code-style options: 1 = allow once, 2 = always allow (persisted
-      // rule), 3 = deny. Enter deliberately does nothing — an accidental return
-      // must never allow an action; esc denies like Claude Code.
+      // rule), 3 = deny. approval-categories adds category grants for command
+      // approvals: f = always allow the command's family (first word), b =
+      // always allow all bash commands (machine-local marker rule). Enter
+      // deliberately does nothing — an accidental return must never allow an
+      // action; esc denies like Claude Code.
       if (input === "y" || input === "Y" || input === "1") resolveApproval("allow");
       else if (!isPlanApproval && (input === "a" || input === "A" || input === "2")) resolveApproval("always");
+      else if (
+        !isPlanApproval &&
+        isCommandApproval &&
+        (input === "f" || input === "F") &&
+        pending.resource.trim() !== ""
+      )
+        resolveApproval("always-family");
+      else if (!isPlanApproval && isCommandApproval && (input === "b" || input === "B")) resolveApproval("always-all");
       else if (input === "n" || input === "N" || input === "3" || key.escape) resolveApproval("deny");
       return;
     }
@@ -1724,6 +1778,18 @@ export function ChatApp({
                 <Text>
                   <Text color={palette.success} bold>2</Text>/a  always allow — save rule (.shepherd/permissions.json)
                 </Text>
+                {pending.tool === "run_command" && (
+                  <>
+                    {pending.resource.trim() !== "" && (
+                      <Text>
+                        <Text color={palette.success} bold>f</Text>  always allow "{pending.resource.trim().split(/\s+/)[0] ?? ""}" commands — save rule (command family)
+                      </Text>
+                    )}
+                    <Text>
+                      <Text color={palette.success} bold>b</Text>  always allow all bash commands — save rule (machine-local)
+                    </Text>
+                  </>
+                )}
                 <Text>
                   <Text color={palette.error} bold>3</Text>/n  deny (esc also denies — enter never allows)
                 </Text>

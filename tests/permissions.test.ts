@@ -125,6 +125,39 @@ test("blanket shell allow rule never matches at runtime (rail is defense in dept
   expect(decisionFeedback(decision)).toContain("safe-command list");
 });
 
+test("resourceless wildcard allow never matches at runtime either", () => {
+  const decision = evaluatePermission([{ action: "*", effect: "allow" }], COMMAND_ACTION, "cargo test");
+  expect(decision.effect).toBe("deny");
+});
+
+test("the local marker rule grants arbitrary commands — only run_command, wrappers still hard-denied", () => {
+  const marker: PermissionRule = { action: COMMAND_ACTION, effect: "allow", local: true };
+  // An interactive always-allow choice grants any command, attended or unattended.
+  expect(evaluatePermission([marker], COMMAND_ACTION, "curl example.com", { interactive: true })).toEqual({
+    effect: "allow",
+    rule: marker,
+  });
+  expect(evaluatePermission([marker], COMMAND_ACTION, "curl example.com").effect).toBe("allow");
+  // The marker never matches other tool actions — write_file falls to its default, not the marker.
+  const other = evaluatePermission([marker], "write_file", "src/a.ts", { interactive: true });
+  expect(other.rule).toEqual({ action: "write_file", effect: "allow" });
+  // Banned wrappers stay hard-denied under the marker — the rail runs before the rule loop.
+  for (const cmd of ["bash -c 'ls'", "sudo reboot", "node -e 'x'", "eval something"]) {
+    const denied = evaluatePermission([marker], COMMAND_ACTION, cmd);
+    expect(denied.effect).toBe("deny");
+    expect(decisionFeedback(denied)).toContain("banned interpreter/shell wrapper");
+  }
+});
+
+test("a command-family rule covers every command starting with that word", () => {
+  const family: PermissionRule = { action: COMMAND_ACTION, resource: "cargo", effect: "allow" };
+  expect(evaluatePermission([family], COMMAND_ACTION, "cargo build --release").effect).toBe("allow");
+  expect(evaluatePermission([family], COMMAND_ACTION, "cargo test").effect).toBe("allow");
+  // Word boundary: "cargox" does not match; other families stay denied.
+  expect(evaluatePermission([family], COMMAND_ACTION, "cargox").effect).toBe("deny");
+  expect(evaluatePermission([family], COMMAND_ACTION, "docker run x").effect).toBe("deny");
+});
+
 test("ask degrades to deny in unattended runs", () => {
   const rules: PermissionRule[] = [{ action: "write_file", resource: "secrets/", effect: "ask" }];
   const decision = evaluatePermission(rules, "write_file", "secrets/token.txt");
