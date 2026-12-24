@@ -60,6 +60,35 @@ test("replay resumes after the LAST session.reset marker", () => {
   expect(loaded?.messages).toEqual([userMsg("new")]);
 });
 
+test("turn.end markers are ignored by replay — even malformed ones never fail it", () => {
+  const cwd = join(root, "turn-end");
+  mkdirSync(cwd, { recursive: true });
+  appendSessionEvent(cwd, "s-te", { type: "session.start", sessionId: "s-te", runId: "r", provider: "p", model: "m", cwd, at });
+  appendSessionEvent(cwd, "s-te", { type: "message", message: userMsg("q"), at });
+  appendSessionEvent(cwd, "s-te", { type: "turn.end", status: "completed", at });
+  appendSessionEvent(cwd, "s-te", { type: "message", message: asstMsg("a"), at });
+  appendSessionEvent(cwd, "s-te", { type: "turn.end", status: "provider-error", reason: "provider error (api): boom", at });
+
+  const loaded = loadSession(cwd, "s-te");
+  expect(loaded?.messages).toEqual([userMsg("q"), asstMsg("a")]);
+
+  // Malformed markers (missing status, garbage fields) are ignored too —
+  // turn.end carries no replay state, so it never feeds the fail-closed
+  // validation the state-carrying markers require.
+  const rawCwd = join(root, "turn-end-raw");
+  mkdirSync(sessionsDir(rawCwd), { recursive: true });
+  writeFileSync(
+    join(sessionsDir(rawCwd), "x.jsonl"),
+    [
+      `{"type":"session.start","sessionId":"x","runId":"r","provider":"p","model":"m","cwd":"${rawCwd}","at":"${at}"}`,
+      `{"type":"turn.end","at":"${at}"}`, // no status at all
+      `{"type":"message","message":{"role":"user","content":"q"},"at":"${at}"}`,
+      `{"type":"turn.end","status":"nonsense","reason":123,"at":"${at}"}`, // garbage fields
+    ].join("\n") + "\n",
+  );
+  expect(loadSession(rawCwd, "x")?.messages).toEqual([userMsg("q")]);
+});
+
 test("session.compact marker replaces the replayed history", () => {
   const cwd = join(root, "compact");
   mkdirSync(cwd, { recursive: true });
