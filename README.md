@@ -77,7 +77,8 @@ shepherd auth login             # OAuth login for kind: "oauth" providers (see p
   decision when the agent genuinely needs one; offered only when the host can present it,
   never in `--print` mode), and `jobs` (list, poll, and kill the chat's background jobs —
   interactive chat only). Also any tools your configured MCP servers expose, plus
-  `mcp_resource` when a server advertises resources (see below).
+  `mcp_resource` when a server advertises resources (see below). Code-index queries —
+  `find_code`, `file_api`, `trace_calls`, `repo_map` — come with the workspace tools.
 - **Streaming:** the reply renders live as the model produces it; the model's
   thinking renders dim above it, capped to the last 10 lines — display-only,
   never saved to the transcript or resumed.
@@ -150,7 +151,10 @@ shepherd auth login             # OAuth login for kind: "oauth" providers (see p
   accidental return can't sign off an action; a declined action is fed back to the model so
   it finds another way within policy. Shell wrappers (`sh -c`, `bash -c`, `node -e`, `eval`,
   `sudo`) and config `deny` rules stay hard-denied in every mode — under every rule, marker
-  or not.
+  or not — wherever they appear in a command line. A family or prefix grant covers one
+  command, not a chain. Tool calls can never write `.shepherd/permissions.json`,
+  `.shepherd/overrides.jsonl` or `.git/`, and editing `.shepherd.yaml` asks first. These
+  rails match command text; they are not a sandbox.
 - **Auto modes:** Shift+Tab (or `/mode <name>`) cycles `default → auto-edits → plan →
   bypass`. auto-edits approves file-edit prompts (`write_file` / `edit_file`) without
   asking — commands still prompt; plan restricts the toolset to read-only exploration
@@ -229,8 +233,9 @@ names only — never a forced background, so the UI adapts to your terminal them
 **Context compaction:** past 85% of the provider's context window (default 200k tokens;
 override per provider with `contextWindow`), the history is summarized in place by the model
 itself and the conversation continues from the summary — with a `session.compact` marker in
-the saved transcript. A failed summarization is non-fatal: the session continues with full
-history and says so.
+the saved transcript. A failed summarization is non-fatal: it retries with a shorter
+transcript and, failing that, truncates the oldest history and says so. `/compact` does the
+same on demand (preview, then confirm), and stale tool output is cleared from 60% of the window.
 
 **AGENTS.md / CLAUDE.md discovery:** a project context file is found by walking up from the
 working directory and injected into the system prompt, so repo conventions apply to every
@@ -389,8 +394,8 @@ runs a **bounded agent fix loop** on the same runner:
 1. The failed gate evidence (stage, status, exit code, truncated output) is injected into a fix
    prompt that forbids gaming the gates — the agent is told never to weaken, delete, skip, or
    rewrite tests, and never to touch `.shepherd.yaml`.
-2. The agent works with four workspace tools (`read_file`, `write_file`, `edit_file`,
-   `run_command`) under a permission policy: shell wrappers (`sh -c`, `bash -c`, `node -e`,
+2. The agent works with the workspace tools (read, write, edit, run, glob, grep and the
+   code-index queries) under a permission policy: shell wrappers (`sh -c`, `bash -c`, `node -e`,
    `eval`, `sudo`) are hard-denied, blanket shell allows are rejected at config validation, and
    unsafe commands need an explicit allow rule. Background jobs (`run_in_background`) are
    interactive-chat only — no job registry is wired here or in subagents, and the attempt
@@ -442,8 +447,9 @@ authenticates via Anthropic's OAuth flow instead of an API key — no `apiKeyEnv
 for this kind). `shepherd auth login` runs the interactive flow for every `kind: "oauth"`
 provider: a local callback server on a random port, browser approval at Anthropic's OAuth
 endpoint (PKCE S256), and a token exchange. Tokens are stored in the platform keychain — macOS
-uses the `security` CLI keychain; other platforms use an AES-256-GCM-encrypted file at
-`.shepherd/oauth-tokens.json` keyed to the workspace path — and are refreshed automatically 5
+uses the `security` CLI keychain; other platforms use an AES-256-GCM file at
+`.shepherd/oauth-tokens.json` whose key derives from the workspace path (obfuscation, not
+protection: anyone holding the file and path can decrypt it) — and are refreshed automatically 5
 minutes before expiry. `shepherd auth status` prints stored tokens' expiry and scopes (never
 the token itself); `shepherd auth logout` removes stored tokens. The wire protocol is the
 existing Anthropic Messages path (the same streaming call), so streaming, thinking, and
@@ -528,6 +534,15 @@ don't say Blocked* — route to a person). Unparseable responses, provider error
 API keys are transparent errors, never silent passes. When a change spec is loaded, a
 `spec compliance` criterion is appended automatically.
 
+Coverage reports must be produced by the run: a committed report the command did not
+rewrite is ignored. Diff coverage sees only files the report lists, so a new file no test
+imports may not be counted. An AI review whose diff had to be truncated routes to a human.
+
+**Always-on behaviour.** A docs-only change skips the code stages (lint, typecheck, build,
+runtime, coverage, AI review). A `pass` also needs the gate-set floor — the security scan plus
+tests, coverage or runtime — otherwise the run routes to `needs-human`. Secret scanning covers the worktree plus every git-tracked file; SAST and
+dependency audit run only if you set `gates.security.sast` / `audit`.
+
 **Change specs (G0).** Put a spec at `.shepherd/specs/<id>.md` — six headings in a fixed order
 (Goal, Requirements, Out of scope, Expected places, Acceptance checks, Risks), ported from
 PRGate's spec semantics — and name it in the PR description as `Spec: <id>`. The workflow
@@ -570,12 +585,20 @@ deterministic change-spec path derived from the goal (`.shepherd/specs/<goal-slu
 instructing the agent to write it before touching code. When docs are disabled, all of it is
 dropped.
 
+## Other commands
+
+`shepherd task "<goal>"` (autonomous runner, verified by the gates), `shepherd index
+build|check` (code index), `shepherd lint-skills`, `shepherd retro` (session
+retrospectives), `shepherd eval` and `shepherd ablate` (prompt and skill evaluations).
+`shepherd --help` lists the flags.
+
 ## Audit, overrides & hooks (M4)
 
 **Durable rollout + replay audit.** Every gate run appends one JSON event per line to
 `.shepherd/runs/<runId>.jsonl`, ending with the terminal verdict event carrying the full
 GateVerdict document. The file is append-only: strict reads reject a corrupted or edited line —
-the history is the trust anchor. `shepherd audit --latest` (or `--run <runId>`) replays the
+a line that no longer parses fails the read. There is no hash chain, so a consistently
+rewritten rollout is not detected. `shepherd audit --latest` (or `--run <runId>`) replays the
 rollout and checks seven invariants: readable history, first event, run-id consistency, terminal
 verdict, verdict document, head-sha consistency, and **replay-matches** — the recorded verdict
 recomputed from the evidence alone. Only `pass` is a trust claim, so a tampered `fail → pass`
@@ -592,7 +615,9 @@ bun run src/index.ts override <40-char-sha> "flaky test, root cause tracked" --a
 The record is appended to `.shepherd/overrides.jsonl` with approver, reason, sha (lowercased),
 and timestamp; the next gate run for that sha exits 0 with `verdict.override` and the reason
 appended (`override: alice — …`), and the rollout carries an `override.applied` event the audit
-sees. Validation is fail-closed: unknown approvers, missing `approvers` config, malformed sha,
+sees. The gate reads overrides before running anything from the checkout and honors only
+config-listed approvers. The file is local and gitignored, so CI does not receive it.
+Validation is fail-closed: unknown approvers, missing `approvers` config, malformed sha,
 and empty reasons are all refused (exit 3).
 
 **Run-level hooks (Claude Code-compatible protocol).** `hooks.preGate` and `hooks.postGate`
