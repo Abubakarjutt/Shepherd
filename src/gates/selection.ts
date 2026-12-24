@@ -123,6 +123,11 @@ export function classifyFile(path: string): FileKind {
   if (base === ".shepherd.yaml" || base === ".shepherd.yml") return "config-ci";
   if (segments[0] === ".github") return "config-ci";
   if (/^dockerfile/i.test(base) || /^docker-compose|^compose\.(yml|yaml)$/i.test(base)) return "config-ci";
+  // Extensionless dotfiles (.gitignore, .npmrc, .editorconfig, .envrc, ...) are
+  // configuration by convention — never tests, never source — so they must not
+  // fall through to the source fallback. Narrow: a dotfile WITH an extension
+  // (.babelrc.js, .travis.yml) is not matched and keeps its current kind.
+  if (base.startsWith(".") && base.lastIndexOf(".") === 0) return "config-ci";
 
   // Docs: prose extensions, well-known doc basenames, or anything under a
   // docs/ directory that is not code-bearing.
