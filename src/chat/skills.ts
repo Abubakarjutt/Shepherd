@@ -253,6 +253,17 @@ export function loadSkills(cwd: string, homeDir: string = os.homedir()): Skill[]
   return [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
 }
 
+/**
+ * The skills matching what was typed: every word must appear in the name or the
+ * description; name matches come first.
+ */
+export function filterSkills(skills: readonly Skill[], query: string): Skill[] {
+  const words = query.toLowerCase().split(/\s+/).filter((w) => w !== "");
+  const has = (text: string): boolean => words.every((w) => text.toLowerCase().includes(w));
+  const named = skills.filter((s) => has(s.name));
+  return [...named, ...skills.filter((s) => !has(s.name) && has(`${s.name} ${s.description}`))];
+}
+
 /** Collapse to one line and cap length — keeps the system-prompt catalog compact. */
 function shortDescription(description: string, max = 90): string {
   const oneLine = description.replace(/\s+/g, " ").trim();
