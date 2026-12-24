@@ -92,6 +92,7 @@ import type Anthropic from "@anthropic-ai/sdk";
 import type { ApprovalRequest, DocsConfig, HookEntry, ModelPricing, PermissionMode, PermissionRule, QuestionRequest, SessionEvent } from "../types";
 import type { Provider } from "../providers";
 import type { ToolExecutor } from "../tools";
+import type { TurnStatus } from "../loop/step";
 import { ChatSession } from "./session";
 import type { BackgroundJobRegistry } from "./jobs";
 import type { NotifyFn } from "./notify";
@@ -363,6 +364,20 @@ export function tailLines(text: string, max: number): string {
   if (max <= 0) return "";
   const lines = text.split("\n");
   return lines.slice(Math.max(0, lines.length - max)).join("\n");
+}
+
+/** turn-end-events: the notice a completed-but-empty turn renders — otherwise that turn ends in silence. */
+export const EMPTY_RESPONSE_NOTICE = "model returned an empty response — the turn produced no reply text";
+
+/**
+ * turn-end-events: pure (exported for tests) — returns the empty-response notice
+ * ONLY for a completed turn whose reply text is empty. The assistant item is
+ * gated on non-empty reply, so an empty completed turn otherwise renders
+ * nothing at all and looks like a hang. Non-completed statuses return
+ * undefined — the `turn ended (<status>)` line already covers those.
+ */
+export function emptyResponseNotice(status: TurnStatus, replyText: string): string | undefined {
+  return status === "completed" && replyText === "" ? EMPTY_RESPONSE_NOTICE : undefined;
 }
 
 /**
@@ -818,6 +833,13 @@ export function ChatApp({
         }
         const reply = result.replyText; // compaction-immune — history indices may have shifted mid-turn
         if (reply !== "") additions.push(nextItem("assistant", reply));
+        else {
+          // turn-end-events: a completed turn with no reply text would render
+          // nothing — surface the notice instead of silence (non-completed turns
+          // keep the turn-ended line below; an interrupted empty turn stays quiet).
+          const notice = emptyResponseNotice(result.status, reply);
+          if (notice !== undefined) additions.push(nextItem("system", notice));
+        }
         if (result.status !== "completed") {
           additions.push(
             nextItem("system", `turn ended (${result.status})${result.reason !== undefined ? `: ${result.reason}` : ""}`),

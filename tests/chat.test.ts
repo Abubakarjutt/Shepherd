@@ -9,17 +9,18 @@
  * merging.
  */
 import { test, expect, afterAll } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type Anthropic from "@anthropic-ai/sdk";
 import { ChatSession } from "../src/chat/session";
 import type { ChatSessionOptions } from "../src/chat/session";
-import { loadSession, appendSessionEvent } from "../src/chat/persistence";
+import { loadSession, appendSessionEvent, sessionsDir } from "../src/chat/persistence";
 import { CLEAR_PLACEHOLDER, estimateTokens, SUMMARY_PROMPT } from "../src/chat/compaction";
 import { ConfigError } from "../src/config";
 import { evaluatePermission } from "../src/permissions/policy";
 import type { Provider } from "../src/providers";
+import { ProviderError } from "../src/providers";
 import type { ToolExecutor } from "../src/tools";
 import { MockProvider, mockMessage, mockUsage, toolUseBlock } from "./mockProvider";
 import { TASK_SYSTEM_PROMPT } from "../src/loop/task";
@@ -310,6 +311,52 @@ test("persistence round-trip: send() appends the conversation; loadSession repla
   expect(loaded?.messages[3]?.role).toBe("assistant");
   // The session id is stable across sends for one session.
   expect(loaded?.sessionId).toBe(session.sessionId);
+});
+
+/** The raw turn.end markers of a persisted session, in log order. */
+function turnEndMarkers(session: ChatSession): Array<{ status?: string; reason?: string }> {
+  const file = join(sessionsDir(root), `${session.sessionId}.jsonl`);
+  return readFileSync(file, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as { type: string; status?: string; reason?: string })
+    .filter((e) => e.type === "turn.end")
+    .map(({ status, reason }) => ({ status, reason }));
+}
+
+test("turn-end-events: send() records a turn.end marker for every settled turn", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(mockMessage()); // completes
+  provider.enqueueError(new ProviderError("api", "boom")); // settles as provider-error
+  const session = makeSession(provider, { persist: true });
+  const first = await session.send("first");
+  expect(first.status).toBe("completed");
+  const second = await session.send("second");
+  expect(second.status).toBe("provider-error");
+
+  const markers = turnEndMarkers(session);
+  expect(markers.length).toBe(2);
+  expect(markers[0]?.status).toBe("completed");
+  expect(markers[0]?.reason).toBeUndefined();
+  expect(markers[1]?.status).toBe("provider-error");
+  expect(markers[1]?.reason ?? "").toContain("provider error (api)");
+  // The marker lands after that turn's messages — replay order keeps the tail honest.
+  const lines = readFileSync(join(sessionsDir(root), `${session.sessionId}.jsonl`), "utf8")
+    .trim()
+    .split("\n");
+  expect((JSON.parse(lines[lines.length - 1] ?? "{}") as { type: string }).type).toBe("turn.end");
+});
+
+test("turn-end-events: an empty-reply completion records a completed marker", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(mockMessage({ content: [] })); // end_turn with no content blocks
+  const session = makeSession(provider, { persist: true });
+  const result = await session.send("hi");
+  expect(result.status).toBe("completed");
+  expect(result.replyText).toBe(""); // the silent case this feature exists for
+  const markers = turnEndMarkers(session);
+  expect(markers.length).toBe(1);
+  expect(markers[0]?.status).toBe("completed");
 });
 
 test("reset() persists a marker — replayed history starts empty", async () => {

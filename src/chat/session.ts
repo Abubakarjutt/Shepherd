@@ -720,8 +720,15 @@ export class ChatSession {
       // never reaches approval.
       ...(this.toolPolicy !== undefined ? { toolPolicy: this.toolPolicy } : {}),
     });
+    /**
+     * turn-end-events: the settled turn result, declared before the try so the
+     * finally block can record the turn.end marker. Paths that throw before a
+     * turn settles leave it undefined — no marker is written (those surfaces
+     * already show an error item to the user).
+     */
+    let result: AgentTurnResult | undefined;
     try {
-      let result = await runAgentTurn(buildTurnOptions(turnSystem, turnTools, planSeam));
+      result = await runAgentTurn(buildTurnOptions(turnSystem, turnTools, planSeam));
       // C6 consumption: the user approved the plan mid-turn — feed the approved
       // plan back as a user message (it survives compaction and anchors the
       // execution turn; consecutive user messages are API-safe — they merge,
@@ -759,6 +766,18 @@ export class ChatSession {
           const from = historyReplaced ? this.persistFrom : startIdx;
           for (const m of this.messages.slice(from)) {
             appendSessionEvent(this.cwd, this._sessionId, { type: "message", message: m, at: now() });
+          }
+          // turn-end-events: every settled turn leaves a marker (status + reason),
+          // so a stalled turn is diagnosable from the log alone — including
+          // "interrupted" and silent empty completions. Best-effort: the same
+          // catch keeps a persistence failure from killing the turn.
+          if (result !== undefined) {
+            appendSessionEvent(this.cwd, this._sessionId, {
+              type: "turn.end",
+              status: result.status,
+              reason: result.reason,
+              at: now(),
+            });
           }
         } catch (err) {
           console.error(`chat: failed to persist messages (${err instanceof Error ? err.message : String(err)})`);

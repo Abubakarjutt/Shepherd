@@ -113,6 +113,11 @@ shepherd auth login             # OAuth login for kind: "oauth" providers (see p
   list). Captures and rewinds are recorded in the saved transcript
   (`session.checkpoint` / `session.rewind` markers), so resumed sessions rewind too.
   Headless runs (`--print`, the task runner) never capture.
+- **Turn outcomes:** every settled turn appends a `turn.end` marker (status + reason)
+  to the saved transcript, so a stalled turn is diagnosable from the log alone — the
+  marker survives resume and never affects the replayed history. The TUI also surfaces
+  a completed turn that produced no reply text ("model returned an empty response")
+  instead of ending in silence.
 - **Cost tracking:** `/cost` reports this session's provider token usage — steps,
   input/output/cache tokens per model — with a dollar estimate computed ONLY from the
   `pricing:` config entries (USD per million tokens). No built-in price table ships:

@@ -25,6 +25,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type Anthropic from "@anthropic-ai/sdk";
 import type { CompactionMode } from "../types";
+import type { TurnStatus } from "../loop/step";
 import { MAX_CHECKPOINTS, type CheckpointEntry } from "./checkpoints";
 
 export type SessionLogEvent =
@@ -45,7 +46,9 @@ export type SessionLogEvent =
   | { type: "session.checkpoint"; checkpointId: string; preview?: string; at: string }
   /** C7: history was rewound to a checkpoint — replay restores that snapshot. */
   | { type: "session.rewind"; checkpointId: string; at: string }
-  | { type: "session.reset"; at: string };
+  | { type: "session.reset"; at: string }
+  /** turn-end-events: the settled outcome of a turn — an informational marker (carries no replay state) recording why the turn ended. */
+  | { type: "turn.end"; status: TurnStatus; reason?: string; at: string };
 
 export interface LoadedSession {
   sessionId: string;
@@ -193,6 +196,11 @@ export function loadSession(cwd: string, sessionId: string): LoadedSession | nul
         checkpoints = []; // C7: checkpoints belonged to the cleared conversation
         break;
       }
+      // turn-end-events: informational marker — carries no replay state, so it is
+      // ignored unconditionally; a malformed shape carries nothing and never
+      // fails the replay (unlike the state-carrying markers above).
+      case "turn.end":
+        break;
       default:
         throw new Error(`session log ${file} line ${i + 1}: unknown event type '${type}'`);
     }
