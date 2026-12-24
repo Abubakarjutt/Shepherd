@@ -14,6 +14,7 @@
  */
 
 import type { ShepherdConfig } from "../types";
+import { listServedModels, type ServedModel } from "./discovery";
 import { AnthropicProvider, DEFAULT_MODEL } from "./anthropic";
 import { OpenAICompatProvider } from "./openai";
 import type { Provider } from "./types";
@@ -120,3 +121,27 @@ export type { OpenAICompatProviderOptions } from "./openai";
 export type { Provider } from "./types";
 export { ProviderError } from "./types";
 export type { ProviderStepOptions, ProviderStepResult, StreamMessagesClient } from "./types";
+/**
+ * What the chat's /model needs beyond resolution: OpenAI-compatible servers can
+ * be asked for their models and switched to any of them — including an entry
+ * with no configured model, which cannot resolve on its own.
+ */
+export function providerModels(
+  config: ShepherdConfig,
+  name: string,
+): { model?: string; listModels?: () => Promise<ServedModel[]>; withModel?: (model: string) => Provider } {
+  const entry = config.providers[name];
+  if (entry === undefined) return {};
+  const model = entry.model ?? config.defaultModel;
+  const known = model !== undefined && model !== "" ? { model } : {};
+  const baseUrl = entry.baseUrl;
+  if (entry.kind !== "openai" || baseUrl === undefined || baseUrl === "") return known;
+  const apiKey = entry.apiKeyEnv !== undefined ? process.env[entry.apiKeyEnv] : undefined;
+  // A configured but missing key fails resolution; do not call without it.
+  if (entry.apiKeyEnv !== undefined && (apiKey === undefined || apiKey === "")) return known;
+  return {
+    ...known,
+    listModels: () => listServedModels(baseUrl, apiKey),
+    withModel: (id) => new OpenAICompatProvider({ model: id, baseUrl, ...(apiKey !== undefined ? { apiKey } : {}) }),
+  };
+}
