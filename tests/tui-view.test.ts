@@ -2,6 +2,7 @@
 
 import { describe, expect, test } from "bun:test";
 import stringWidth from "string-width";
+import { questionPanelRows } from "../src/chat/tui";
 import { statusLine, toolLine, toolMark, truncateEnd } from "../src/chat/view";
 
 describe("toolMark — green is reserved for verification", () => {
@@ -41,5 +42,16 @@ describe("statusLine — always one row", () => {
     expect(s.path.endsWith("Shepherd")).toBe(true);
     expect(s.percent).toBe("context 42%");
     expect(s.tokens).toBe("↑12.4k ↓1.2k tokens");
+  });
+});
+
+describe("questionPanelRows — the caret sits below the question", () => {
+  test("counts the margin, question, options, gaps and hint", () => {
+    expect(questionPanelRows({ question: "Which?" }, 100)).toBe(4);
+    expect(questionPanelRows({ question: "Which?", options: ["a", "b"] }, 100)).toBe(7);
+  });
+
+  test("counts wrapped rows on a narrow screen", () => {
+    expect(questionPanelRows({ question: "x".repeat(60), options: ["y".repeat(40)] }, 40)).toBe(1 + 2 + 1 + 2 + 1 + 2);
   });
 });
