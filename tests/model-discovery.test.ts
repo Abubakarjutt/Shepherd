@@ -2,7 +2,7 @@
 
 import { describe, expect, test } from "bun:test";
 import { listServedModels } from "../src/providers/discovery";
-import { modelListing, pickModel, type ProviderModels } from "../src/chat/models";
+import { modelListing, pickerWindow, pickModel, type ProviderModels } from "../src/chat/models";
 import { providerModels } from "../src/providers";
 import type { ShepherdConfig } from "../src/types";
 
@@ -61,4 +61,11 @@ test("only OpenAI-compatible providers can be asked, with or without a configure
   } as unknown as ShepherdConfig;
   expect(providerModels(config, "local").withModel?.("m").model).toBe("m");
   expect(providerModels(config, "claude").listModels).toBeUndefined();
+});
+
+test("the picker keeps the highlighted row in view", () => {
+  expect(pickerWindow(0, 3)).toEqual({ start: 0, end: 3 });
+  expect(pickerWindow(0, 30)).toEqual({ start: 0, end: 10 });
+  expect(pickerWindow(15, 30)).toEqual({ start: 10, end: 20 });
+  expect(pickerWindow(29, 30)).toEqual({ start: 20, end: 30 });
 });
