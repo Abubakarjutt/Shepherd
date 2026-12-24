@@ -315,14 +315,26 @@ function toBetaMessage(body: unknown, requestedModel: string): Anthropic.Beta.Be
 
   const hasToolCalls = blocks.some((b) => b["type"] === "tool_use");
 
-  // usage: OpenAI token names → Anthropic token names (guards.noteUsage)
+  // usage: OpenAI token names → Anthropic token names (guards.noteUsage).
+  // Cached prompt tokens map to cache_read_input_tokens and are subtracted
+  // from input_tokens, so token budgets count new work rather than the full
+  // re-sent context (guards.ts already excludes cache_read from usageTokens).
   let inputTokens = 0;
   let outputTokens = 0;
+  let cacheReadTokens: number | undefined;
   const rawUsage = rec["usage"];
   if (typeof rawUsage === "object" && rawUsage !== null) {
     const usage = rawUsage as Record<string, unknown>;
     if (typeof usage["prompt_tokens"] === "number") inputTokens = usage["prompt_tokens"] as number;
     if (typeof usage["completion_tokens"] === "number") outputTokens = usage["completion_tokens"] as number;
+    const details = usage["prompt_tokens_details"];
+    if (typeof details === "object" && details !== null) {
+      const cached = (details as Record<string, unknown>)["cached_tokens"];
+      if (typeof cached === "number" && cached > 0) {
+        cacheReadTokens = cached;
+        inputTokens = Math.max(0, inputTokens - cached);
+      }
+    }
   }
 
   // The synthesized message is structurally a BetaMessage; the SDK's beta
@@ -336,7 +348,11 @@ function toBetaMessage(body: unknown, requestedModel: string): Anthropic.Beta.Be
     content: blocks,
     stop_reason: mapFinishReason(choice["finish_reason"], hasToolCalls),
     stop_sequence: null,
-    usage: { input_tokens: inputTokens, output_tokens: outputTokens },
+    usage: {
+      input_tokens: inputTokens,
+      output_tokens: outputTokens,
+      ...(cacheReadTokens !== undefined ? { cache_read_input_tokens: cacheReadTokens } : {}),
+    },
   } as unknown as Anthropic.Beta.BetaMessage;
 }
 
@@ -356,6 +372,7 @@ interface StreamAccumulator {
   id: string | undefined;
   usageInput: number | undefined;
   usageOutput: number | undefined;
+  usageCacheRead?: number;
   toolFrags: Map<number, StreamToolFrag>;
 }
 
@@ -421,12 +438,18 @@ function ingestSseLine(line: string, acc: StreamAccumulator, onDelta: (text: str
   }
 
   // Token counts: servers honoring stream_options.include_usage send one
-  // final chunk with empty choices and the usage object.
+  // final chunk with empty choices and the usage object. Cached prompt tokens
+  // are captured so budgets count new work rather than the re-sent context.
   const rawUsage = rec["usage"];
   if (typeof rawUsage === "object" && rawUsage !== null) {
     const usage = rawUsage as Record<string, unknown>;
     if (typeof usage["prompt_tokens"] === "number") acc.usageInput = usage["prompt_tokens"] as number;
     if (typeof usage["completion_tokens"] === "number") acc.usageOutput = usage["completion_tokens"] as number;
+    const details = usage["prompt_tokens_details"];
+    if (typeof details === "object" && details !== null) {
+      const cached = (details as Record<string, unknown>)["cached_tokens"];
+      if (typeof cached === "number" && cached > 0) acc.usageCacheRead = cached;
+    }
   }
 }
 
@@ -463,6 +486,14 @@ function streamAccumulatorToBetaMessage(
   }
 
   const hasToolCalls = blocks.some((b) => b["type"] === "tool_use");
+  // Real counts when the server sent them; otherwise a chars/4 estimate so
+  // guards.noteUsage keeps working against a bounded budget. Cached prompt
+  // tokens map to cache_read_input_tokens and are subtracted from input_tokens
+  // (guards.ts excludes cache_read, so budgets count new work, not re-sent context).
+  const cacheRead = acc.usageCacheRead;
+  let inputTokens = acc.usageInput ?? estimatedInputTokens;
+  const outputTokens = acc.usageOutput ?? estimatedOutputTokens;
+  if (cacheRead !== undefined && cacheRead > 0) inputTokens = Math.max(0, inputTokens - cacheRead);
   return {
     id: acc.id ?? `msg_shepherd_${Date.now()}`,
     type: "message",
@@ -471,11 +502,10 @@ function streamAccumulatorToBetaMessage(
     content: blocks,
     stop_reason: mapFinishReason(acc.finish, hasToolCalls),
     stop_sequence: null,
-    // Real counts when the server sent them; otherwise a chars/4 estimate so
-    // guards.noteUsage keeps working against a bounded budget.
     usage: {
-      input_tokens: acc.usageInput ?? estimatedInputTokens,
-      output_tokens: acc.usageOutput ?? estimatedOutputTokens,
+      input_tokens: inputTokens,
+      output_tokens: outputTokens,
+      ...(cacheRead !== undefined && cacheRead > 0 ? { cache_read_input_tokens: cacheRead } : {}),
     },
   } as unknown as Anthropic.Beta.BetaMessage;
 }

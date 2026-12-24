@@ -489,8 +489,9 @@ instead of borrowing another project's setup.
 
 The adapter translates at the Provider seam — Anthropic-shaped history/tools become an OpenAI
 request, the OpenAI response becomes a synthesized `BetaMessage` — so the agent loop, guards, and
-review gate are untouched. Unsupported history block types, malformed responses, and missing
-config fail loudly as typed errors, never silently.
+review gate are untouched. Cached prompt tokens map to Anthropic cache-read tokens, so token
+budgets count new work rather than the re-sent context. Unsupported history block types,
+malformed responses, and missing config fail loudly as typed errors, never silently.
 
 Without a provider, or with `enforcement: report-only` (the default), the fix loop is skipped
 and the verdict says exactly why (`auto-fix skipped: …` / `auto-fix unavailable: …`).
