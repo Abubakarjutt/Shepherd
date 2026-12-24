@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { mutate, testProofStage } from "../src/gates/stages/testProof";
 import { undeclared } from "../scripts/gate-guard";
+import { mountArgs } from "../src/gates/runner";
 import type { Spec } from "../src/specs/parser";
 
 const SOURCE = "export function add(a: number, b: number): number {\n  return a + b;\n}\n";
@@ -70,5 +71,14 @@ describe("gate guard", () => {
     const files = [".github/workflows/x.yml", "action.yml", "src/index.ts"];
     expect(undeclared(files, [])).toEqual([".github/workflows/x.yml", "action.yml"]);
     expect(undeclared(files, ["action.yml", ".github/**"])).toEqual([]);
+  });
+});
+
+describe("docker mount", () => {
+  test("the sandbox cannot write the repository's .git", () => {
+    const dir = mkdtempSync(join(tmpdir(), "mnt-"));
+    expect(mountArgs(dir)).toEqual(["-v", `${dir}:/workspace`, "-w", "/workspace"]);
+    mkdirSync(join(dir, ".git"));
+    expect(mountArgs(dir)).toContain(`${join(dir, ".git")}:/workspace/.git:ro`);
   });
 });
