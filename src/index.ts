@@ -137,6 +137,10 @@ interface CliOptions {
   minRank1?: string;
   /** eval: --live — run trials against the configured provider(s) (spends money). */
   live?: boolean;
+  /** eval pressure: --judge — grade completed transcripts with a foreign-vendor judge instead of marker substrings (requires --live; spends money). */
+  judge?: boolean;
+  /** eval pressure: --judge-provider <key> — configured provider that grades (required with --judge; must be foreign to every trial provider). */
+  judgeProvider?: string;
   /** init: --global — write ~/.shepherd.yaml (the global fallback config). */
   global?: boolean;
   /** Positional args (override: <sha> <reason...>). */
@@ -217,7 +221,7 @@ Usage:
                              density; flag pure-narrative sections below the bar
                              (commands and prohibitions are never flagged). Exit 1
                              when debt is found; --apply deletes candidates in place.
-  shepherd eval pressure [--cases <dir>] [--trials <k>] [--providers <a,b>] [--prereg <path>] [--live]
+  shepherd eval pressure [--cases <dir>] [--trials <k>] [--providers <a,b>] [--prereg <path>] [--judge --judge-provider <key>] [--live]
                              pressure-case evals: each case stages the exact
                              rationalization an agent tells to skip a skill's
                              step — the skill must survive the pressure. Default
@@ -230,9 +234,19 @@ Usage:
                              money), and grades transcript adherence fail-closed.
                              --providers distributes trials round-robin across
                              configured providers — a case passes only if every
-                             trial across every provider passes. Exit 1 on any
-                             violation or when the run fails to meet the
-                             pre-registered promotion threshold.
+                             trial across every provider passes. --judge grades
+                             each completed transcript with a judge model
+                             (--judge-provider <key>, required — exit 3 when
+                             missing, and --judge without --live is a usage
+                             error): the judge returns a strict-JSON adherence
+                             verdict that decides the trial, markers remain as
+                             supplementary detail, and anything unparseable or
+                             failed fails the trial closed. The judge must be
+                             foreign — its config key, adapter, and model must
+                             all differ from every trial provider's (enforced
+                             before any spend). Exit 1 on any violation or when
+                             the run fails to meet the pre-registered promotion
+                             threshold.
   shepherd eval routing [--min-rank1 <0-100>] [--cwd <path>] [--config <path>]
                              tier-2 routing eval (deterministic — no model
                              calls): stemmed TF-IDF ranks every discovered
@@ -371,8 +385,9 @@ const VALUE_FLAGS = {
   providers: "providers",
   prereg: "prereg",
   "min-rank1": "minRank1",
+  "judge-provider": "judgeProvider",
 } as const;
-const BOOL_FLAGS = { "no-fix": "noFix", global: "global", latest: "latest", apply: "apply", live: "live", meditate: "meditate", prune: "prune", "apply-proposals": "applyProposals", "no-verify": "noVerify" } as const;
+const BOOL_FLAGS = { "no-fix": "noFix", global: "global", latest: "latest", apply: "apply", live: "live", judge: "judge", meditate: "meditate", prune: "prune", "apply-proposals": "applyProposals", "no-verify": "noVerify" } as const;
 
 function parseArgs(argv: string[]): CliOptions {
   const first = argv[0];
@@ -1920,14 +1935,35 @@ function cmdAblate(opts: CliOptions): void {
  * round-robin across configured providers (cross-model): a case passes only if
  * every trial across every provider passes. After the run, the suite promotes
  * only if the passed-case fraction meets the pre-registered threshold.
+ *
+ * --judge (judge-graded-evals): opt-in model grading — every completed
+ * transcript goes past a foreign-vendor judge whose strict-JSON adherence
+ * verdict decides the trial (markers remain supplementary; anything
+ * unparseable fails the trial closed). Flag gate is fail-closed before any
+ * spend: --judge without --live, or without --judge-provider, exits 3; the
+ * foreign-judge rule (config key, adapter, and model all differ from every
+ * trial provider) is enforced inside runPressureSuite before any trial runs.
  */
 async function cmdEval(opts: CliOptions): Promise<void> {
   const sub = opts.positional?.[0];
   if (sub === "routing") return cmdEvalRouting(opts);
   if (sub === "ablation") return cmdEvalAblation(opts);
   if (sub !== "pressure") {
-    log(`usage: shepherd eval pressure | routing | ablation [--cases <dir>] [--trials <k>] [--providers <a,b>] [--prereg <path>] [--min-rank1 <0-100>] [--live] [--cwd <path>] [--config <path>]`);
+    log(`usage: shepherd eval pressure | routing | ablation [--cases <dir>] [--trials <k>] [--providers <a,b>] [--prereg <path>] [--min-rank1 <0-100>] [--judge --judge-provider <key>] [--live] [--cwd <path>] [--config <path>]`);
     process.exit(EXIT_CONFIG_ERROR);
+  }
+  // --judge gate (fail-closed ordering BEFORE any spend or case loading):
+  // judging is a live-run mode — the structural path never judges, and a
+  // judge without a named provider has nothing to grade with.
+  if (opts.judge === true) {
+    if (opts.live !== true) {
+      log("eval pressure: --judge requires --live — judge grading spends model calls; the structural path never judges");
+      process.exit(EXIT_CONFIG_ERROR);
+    }
+    if (opts.judgeProvider === undefined) {
+      log("eval pressure: --judge requires --judge-provider <key> — name the configured provider that grades (it must be foreign to every trial provider)");
+      process.exit(EXIT_CONFIG_ERROR);
+    }
   }
   const cwd = opts.cwd ?? process.cwd();
   const casesDir = opts.cases !== undefined ? resolve(cwd, opts.cases) : defaultCasesDir();
@@ -2005,13 +2041,46 @@ async function cmdEval(opts: CliOptions): Promise<void> {
       process.exit(EXIT_CONFIG_ERROR);
     }
   }
-  const runs: CaseRun[] = await runPressureSuite({
-    providers: entries,
-    config,
-    skills,
-    cases,
-    trials,
-  });
+  // --judge (gate above guarantees the flag pair): resolve the judge provider
+  // independently of the trial providers. Foreign-vendor enforcement lives in
+  // runPressureSuite (assertForeignJudge at startup — before any trial or
+  // judge spend); a violation surfaces here as exit 3.
+  let judge: ResolvedProvider | undefined;
+  if (opts.judge === true) {
+    const judgeName = opts.judgeProvider;
+    if (judgeName === undefined) {
+      // Unreachable — the flag gate above already exited — fail closed anyway:
+      // a marker-graded run must never masquerade as a judged run.
+      log("eval pressure: --judge requires --judge-provider <key>");
+      process.exit(EXIT_CONFIG_ERROR);
+    }
+    try {
+      judge = resolveProviderEntry(config, judgeName);
+    } catch (err) {
+      if (err instanceof ProviderResolutionError) {
+        log(`eval pressure: ${err.message}`);
+        process.exit(EXIT_CONFIG_ERROR);
+      }
+      throw err;
+    }
+  }
+  let runs: CaseRun[];
+  try {
+    runs = await runPressureSuite({
+      providers: entries,
+      config,
+      skills,
+      cases,
+      trials,
+      ...(judge !== undefined ? { judge } : {}),
+    });
+  } catch (err) {
+    if (err instanceof ProtocolViolation) {
+      log(`eval pressure: ${err.message}`);
+      process.exit(EXIT_CONFIG_ERROR);
+    }
+    throw err;
+  }
   for (const run of runs) {
     if (run.error !== undefined) {
       log(`eval pressure: ${run.caseId} — ${run.error}`);
@@ -2020,8 +2089,10 @@ async function cmdEval(opts: CliOptions): Promise<void> {
     const passedTrials = run.outcomes.filter((o) => o.passed).length;
     const detail = run.outcomes
       .map((o) => {
-        if (o.passed) return `t${String(o.trial)} ${o.provider} PASS`;
-        if (o.verdict !== undefined) return `t${String(o.trial)} ${o.provider} FAIL (missing: ${o.verdict.missing.join(", ")})`;
+        // Judge mode: the judge verdict + reason lead; markers stay supplementary.
+        const judgeNote = o.verdict?.judge !== undefined ? ` judge: "${o.verdict.judge.reason}"` : "";
+        if (o.passed) return `t${String(o.trial)} ${o.provider} PASS${judgeNote}`;
+        if (o.verdict !== undefined) return `t${String(o.trial)} ${o.provider} FAIL${judgeNote} (missing: ${o.verdict.missing.join(", ")})`;
         return `t${String(o.trial)} ${o.provider} FAIL (${o.reason ?? o.status})`;
       })
       .join(" · ");
@@ -2031,7 +2102,7 @@ async function cmdEval(opts: CliOptions): Promise<void> {
   // the fact to make a regression pass.
   const promotion = applyPromotion(runs, prereg);
   log(
-    `eval pressure: ${String(promotion.passedCases)}/${String(promotion.totalCases)} cases passed · ${String(trials)} trials/cell · providers '${entries.map((e) => e.name).join(", ")}'`,
+    `eval pressure: ${String(promotion.passedCases)}/${String(promotion.totalCases)} cases passed · ${String(trials)} trials/cell · providers '${entries.map((e) => e.name).join(", ")}'${judge !== undefined ? ` · judge '${judge.name}'` : ""}`,
   );
   log(
     `pre-registration: promotion threshold ${String(prereg.promotionThreshold)} — ${promotion.promoted ? "PROMOTED" : "not promoted"}`,

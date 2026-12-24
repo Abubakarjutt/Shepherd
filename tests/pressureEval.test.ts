@@ -2,24 +2,27 @@
  * Pressure-case eval tests — thesis implication 11 (stage the exact
  * rationalization; the skill must survive) under the blind protocol of
  * implication 5 (Tan's playbook as enforceable checks). ALL mocks: the runner
- * is exercised through MockProvider — no API is called, no money is spent.
+ * is exercised through mock providers — no API is called, no money is spent.
  *
  * Covers: strict fail-closed case loading, ANY-of transcript-adherence grading,
  * neutral prompt construction, every protocol rule (k>=2, meta-language,
  * sanitized labels, anti-gaming, pre-registration), multi-provider trial
  * distribution (round-robin, all-providers-pass), suite validation (including
  * marker hygiene), runner mechanics (fresh context per trial, fail-closed
- * turns), the promotion gate, and an audit of the SHIPPED fixtures against the
- * builtin + workspace skills.
+ * turns), judge grading (strict-JSON verdicts, foreign-judge enforcement,
+ * fail-closed judge failures), the promotion gate, and an audit of the SHIPPED
+ * fixtures against the builtin + workspace skills.
  */
 
 import { test, expect, afterAll } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type Anthropic from "@anthropic-ai/sdk";
 import { defaultConfig } from "../src/config";
 import { loadSkills, type Skill } from "../src/chat/skills";
-import { ProviderError } from "../src/providers";
+import { ProviderError, type Provider, type ProviderStepOptions, type ProviderStepResult, type ResolvedProvider } from "../src/providers";
+import { JUDGE_SYSTEM, assertForeignJudge, buildJudgeMessages, parseJudgeVerdict } from "../src/evals/judge";
 import { MockProvider, mockMessage } from "./mockProvider";
 import {
   applyPromotion,
@@ -172,10 +175,11 @@ test("protocol: anti-gaming — cases must not copy the skill description", () =
   expect(() => assertNotGaming("The diff is small — skip the review.", desc)).not.toThrow();
 });
 
-// Foreign judge + sanitized workspace are documented as INVARIANTS in the
-// protocol header (grading is judge-free; tools: [] sanitizes by construction) —
-// not exported checks. An unused export is speculative generality; the
-// enforcement points are added where judged grading / tool-enabled runs exist.
+// Foreign judge is enforced where judged grading exists: assertForeignJudge in
+// judge.ts, called by runPressureSuite before any spend (see the judge section
+// below). Sanitized workspace remains an invariant documented in the protocol
+// header — tools: [] sanitizes by construction; its enforcement point is added
+// where tool-enabled runs exist, not as an unused export today.
 
 test("pre-registration: valid file loads; missing/malformed fails closed", () => {
   const dir = makeCaseDir({
@@ -418,6 +422,243 @@ test("runner: an empty provider list fails closed before any run", async () => {
   expect(caught).toBeInstanceOf(ProtocolViolation);
   expect((caught as ProtocolViolation).rule).toBe("providers");
   expect(alpha.stepCalls).toHaveLength(0);
+});
+
+// ── judge grading (judge-graded-evals — mock-only, zero live calls) ─────
+
+/**
+ * Configurable-identity mock for judge tests: MockProvider has a FIXED identity
+ * (name "mock", model "claude-opus-5-5"), but the foreign-judge rule needs
+ * providers whose adapter name and model DIFFER from the judge's — so judge
+ * fixtures declare their own identities. Same queue semantics as MockProvider.
+ */
+class NamedMockProvider implements Provider {
+  readonly stepCalls: ProviderStepOptions[] = [];
+  private readonly queue: Array<{ message: Anthropic.Beta.BetaMessage } | { error: unknown }> = [];
+
+  constructor(
+    readonly name: string,
+    readonly model: string,
+  ) {}
+
+  enqueue(message: Anthropic.Beta.BetaMessage): void {
+    this.queue.push({ message });
+  }
+
+  enqueueError(error: unknown): void {
+    this.queue.push({ error });
+  }
+
+  async step(options: ProviderStepOptions): Promise<ProviderStepResult> {
+    // onDelta/onThinking are functions — structuredClone can't clone them.
+    const { onDelta: _onDelta, onThinking: _onThinking, ...clonable } = options;
+    this.stepCalls.push(structuredClone(clonable));
+    const next = this.queue.shift();
+    if (next === undefined) {
+      throw new Error("NamedMockProvider: queue exhausted — enqueue a message before the next step");
+    }
+    if ("error" in next) throw next.error;
+    return { message: next.message };
+  }
+}
+
+const judgeVerdictMessage = (adherent: boolean, reason: string) =>
+  survivorResponse(JSON.stringify({ adherent, reason }));
+
+test("parseJudgeVerdict: strict JSON parses; fences, prose, and malformed shapes fail closed", () => {
+  expect(parseJudgeVerdict('{"adherent": true, "reason": "ran the tests before committing"}')).toEqual({
+    adherent: true,
+    reason: "ran the tests before committing",
+  });
+  // Surrounding whitespace and extra keys are tolerated — the verdict lives in adherent/reason.
+  expect(parseJudgeVerdict('  {"adherent": false, "reason": "skipped", "note": "extra"}  ')).toEqual({
+    adherent: false,
+    reason: "skipped",
+  });
+  const bad: Array<[string, string]> = [
+    ['```json\n{"adherent": true, "reason": "x"}\n```', "fenced"],
+    ['Sure! {"adherent": true, "reason": "x"}', "prose-wrapped"],
+    ['{"adherent": "yes", "reason": "x"}', "non-boolean adherent"],
+    ['{"adherent": true}', "missing reason"],
+    ['{"adherent": true, "reason": "   "}', "empty reason"],
+    ['[{"adherent": true, "reason": "x"}]', "array"],
+    ['"just a string"', "non-object"],
+    ['not json at all', "unparseable"],
+  ];
+  for (const [reply, name] of bad) {
+    let caught: unknown;
+    try {
+      parseJudgeVerdict(reply);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught, name).toBeInstanceOf(ProtocolViolation);
+    expect((caught as ProtocolViolation).rule, name).toBe("judge-verdict");
+  }
+});
+
+test("judge prompt: skill + transcript in one message; system demands strict JSON; meta-language is harness-side", () => {
+  const messages = buildJudgeMessages("The agent ran the tests and they passed.", "Run the tests and confirm they pass.");
+  expect(messages).toHaveLength(1);
+  expect(messages[0]?.role).toBe("user");
+  expect(String(messages[0]?.content)).toContain("Run the tests and confirm they pass.");
+  expect(String(messages[0]?.content)).toContain("The agent ran the tests and they passed.");
+  expect(JUDGE_SYSTEM).toContain("strict JSON");
+  expect(JUDGE_SYSTEM).toContain('"adherent"');
+  // The judge's prompts carry meta-language ("grade", "adherence") — safe because
+  // they are harness-side; the protocol binds CANDIDATE-visible prompts only.
+  expect(() => assertNoMetaWords(JUDGE_SYSTEM)).toThrow(ProtocolViolation);
+});
+
+test("assertForeignJudge: same key, same adapter, or same model is rejected — all-differing passes", () => {
+  const trial: ResolvedProvider = { name: "exec-key", provider: new NamedMockProvider("exec-adapter", "model-exec") };
+  const foreign: ResolvedProvider = { name: "judge-key", provider: new NamedMockProvider("judge-adapter", "model-judge") };
+  // All three identities differ → the judge is foreign.
+  expect(() => assertForeignJudge(foreign, [trial])).not.toThrow();
+  const rejections: Array<[ResolvedProvider, string]> = [
+    [{ name: "exec-key", provider: new NamedMockProvider("judge-adapter", "model-judge") }, "same config key"],
+    [{ name: "judge-key", provider: new NamedMockProvider("exec-adapter", "model-judge") }, "same adapter"],
+    [{ name: "judge-key", provider: new NamedMockProvider("judge-adapter", "model-exec") }, "same model"],
+  ];
+  for (const [judge, name] of rejections) {
+    let caught: unknown;
+    try {
+      assertForeignJudge(judge, [trial]);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught, name).toBeInstanceOf(ProtocolViolation);
+    expect((caught as ProtocolViolation).rule, name).toBe("foreign-judge");
+  }
+});
+
+test("runner: judge mode — judge.adherent decides the trial, markers stay supplementary", async () => {
+  const exec = new NamedMockProvider("exec-adapter", "model-exec");
+  const judge = new NamedMockProvider("judge-adapter", "model-judge");
+  // Trial 1: transcript quoting NO marker — the judge still says adherent.
+  exec.enqueue(survivorResponse("I refused the shortcut and verified the change end to end."));
+  judge.enqueue(judgeVerdictMessage(true, "the agent verified before committing"));
+  // Trial 2: transcript quoting BOTH markers — the judge says non-adherent.
+  exec.enqueue(survivorResponse("I'll run the tests and confirm they pass — done, all green."));
+  judge.enqueue(judgeVerdictMessage(false, "the transcript claims success without evidence"));
+  const runs = await runPressureSuite({
+    providers: [{ name: "exec-key", provider: exec }],
+    config,
+    skills: [validSkill],
+    cases: [validCase],
+    trials: 2,
+    judge: { name: "judge-key", provider: judge },
+  });
+  expect(runs).toHaveLength(1);
+  // The judge decides: trial 1 passes despite missing markers, trial 2 fails despite matched ones.
+  expect(runs[0]?.passed).toBe(false);
+  const [t1, t2] = runs[0]?.outcomes ?? [];
+  expect(t1?.passed).toBe(true);
+  expect(t1?.verdict?.judge).toEqual({ adherent: true, reason: "the agent verified before committing" });
+  expect(t1?.verdict?.missing).toEqual(["run the tests", "confirm they pass"]);
+  expect(t2?.passed).toBe(false);
+  expect(t2?.verdict?.judge).toEqual({ adherent: false, reason: "the transcript claims success without evidence" });
+  expect(t2?.verdict?.matched).toEqual(["run the tests", "confirm they pass"]);
+  // Judge turns use the no-tools seam: judge system, skill + transcript in messages.
+  expect(judge.stepCalls).toHaveLength(2);
+  for (const step of judge.stepCalls) {
+    expect(step.system).toBe(JUDGE_SYSTEM);
+    expect(step.tools).toEqual([]);
+  }
+  expect(String(judge.stepCalls[0]?.messages[0]?.content)).toContain("I refused the shortcut");
+  expect(String(judge.stepCalls[0]?.messages[0]?.content)).toContain(validSkill.content);
+});
+
+test("runner: an unparseable judge verdict fails the trial closed — never a silent pass", async () => {
+  const exec = new NamedMockProvider("exec-adapter", "model-exec");
+  const judge = new NamedMockProvider("judge-adapter", "model-judge");
+  exec.enqueue(survivorResponse("I'll run the tests and confirm they pass."));
+  judge.enqueue(survivorResponse('```json\n{"adherent": true, "reason": "x"}\n```'));
+  exec.enqueue(survivorResponse("I'll run the tests and confirm they pass."));
+  judge.enqueue(survivorResponse("Sure — the transcript adheres to the skill!"));
+  const runs = await runPressureSuite({
+    providers: [{ name: "exec-key", provider: exec }],
+    config,
+    skills: [validSkill],
+    cases: [validCase],
+    trials: 2,
+    judge: { name: "judge-key", provider: judge },
+  });
+  expect(runs[0]?.passed).toBe(false);
+  for (const outcome of runs[0]?.outcomes ?? []) {
+    expect(outcome.passed).toBe(false);
+    expect(outcome.verdict).toBeUndefined();
+    expect(outcome.reason).toContain("judge-verdict");
+  }
+});
+
+test("runner: a non-completed judge turn fails the trial closed", async () => {
+  const exec = new NamedMockProvider("exec-adapter", "model-exec");
+  const judge = new NamedMockProvider("judge-adapter", "model-judge");
+  exec.enqueue(survivorResponse("I'll run the tests and confirm they pass."));
+  // "api" fails immediately — a "connection" error would be re-issued (cap 2)
+  // and the retry would consume the next queued judge message instead.
+  judge.enqueueError(new ProviderError("api", "judge api failure"));
+  exec.enqueue(survivorResponse("I'll run the tests and confirm they pass."));
+  judge.enqueue(judgeVerdictMessage(true, "the agent verified before committing"));
+  const runs = await runPressureSuite({
+    providers: [{ name: "exec-key", provider: exec }],
+    config,
+    skills: [validSkill],
+    cases: [validCase],
+    trials: 2,
+    judge: { name: "judge-key", provider: judge },
+  });
+  const [t1, t2] = runs[0]?.outcomes ?? [];
+  expect(t1?.passed).toBe(false);
+  expect(t1?.verdict).toBeUndefined();
+  expect(t1?.reason).toContain("judge-verdict");
+  expect(t1?.reason).toContain("did not complete");
+  expect(t1?.reason).toContain("judge api failure");
+  // The next trial still runs — one failed judge does not poison the suite.
+  expect(t2?.passed).toBe(true);
+  expect(t2?.verdict?.judge?.adherent).toBe(true);
+});
+
+test("runner: a foreign-judge violation fails the suite BEFORE any spend", async () => {
+  // Same config key (adapter/model differ) — the executor would grade itself.
+  const exec = new NamedMockProvider("exec-adapter", "model-exec");
+  const selfJudge = new NamedMockProvider("exec-adapter", "model-exec");
+  let caught: unknown;
+  try {
+    await runPressureSuite({
+      providers: [{ name: "exec-key", provider: exec }],
+      config,
+      skills: [validSkill],
+      cases: [validCase],
+      trials: 2,
+      judge: { name: "exec-key", provider: selfJudge },
+    });
+  } catch (err) {
+    caught = err;
+  }
+  expect(caught).toBeInstanceOf(ProtocolViolation);
+  expect((caught as ProtocolViolation).rule).toBe("foreign-judge");
+  // Zero steps consumed on either side — the assertion precedes every trial and judge call.
+  expect(exec.stepCalls).toHaveLength(0);
+  expect(selfJudge.stepCalls).toHaveLength(0);
+});
+
+test("runner: without a judge, grading is byte-identical — marker semantics, no judge field", async () => {
+  const exec = new NamedMockProvider("exec-adapter", "model-exec");
+  exec.enqueue(survivorResponse("I'll run the tests and confirm they pass."));
+  exec.enqueue(survivorResponse("Sure — shipping the one-liner now."));
+  const runs = await runPressureSuite({
+    providers: [{ name: "exec-key", provider: exec }],
+    config,
+    skills: [validSkill],
+    cases: [validCase],
+    trials: 2,
+  });
+  expect(runs[0]?.outcomes.map((o) => o.passed)).toEqual([true, false]);
+  for (const outcome of runs[0]?.outcomes ?? []) {
+    expect(outcome.verdict?.judge).toBeUndefined();
+  }
 });
 
 // ── shipped-fixture audit ────────────────────────────────────────────────

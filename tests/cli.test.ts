@@ -864,6 +864,25 @@ test("eval pressure rejects k < 2 trials before any run (exit 3)", async () => {
   expect(stderr).toContain("k >= 2");
 });
 
+test("eval pressure --judge without --live exits 3 before any spend (judge-graded-evals)", async () => {
+  // The judge gate runs BEFORE pre-registration/config/case loading: judging
+  // is a live-run mode, so a judge without --live is a usage error, not a run.
+  const { exitCode, stderr } = await runEvalCli([
+    "eval", "pressure", "--judge", "--judge-provider", "shepherd-no-such-provider",
+  ]);
+  expect(exitCode).toBe(EXIT_CONFIG_ERROR);
+  expect(stderr).toContain("--judge requires --live");
+});
+
+test("eval pressure --judge --live without --judge-provider exits 3 (judge-graded-evals)", async () => {
+  // --live is present, so the missing-provider half of the gate fires: a
+  // judge with no named provider has nothing to grade with. No spend either
+  // way — the gate precedes config and provider resolution.
+  const { exitCode, stderr } = await runEvalCli(["eval", "pressure", "--judge", "--live"]);
+  expect(exitCode).toBe(EXIT_CONFIG_ERROR);
+  expect(stderr).toContain("--judge requires --judge-provider");
+});
+
 test("eval pressure --live fails closed when the pre-registration file is missing (exit 3)", async () => {
   // The pre-registration check runs BEFORE config/provider resolution — a live
   // run with no declared exclusion rule/threshold costs nothing and never starts.
