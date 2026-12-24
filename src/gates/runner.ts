@@ -18,6 +18,8 @@
  *   precedent) — never a fabricated run.
  */
 
+import { statSync } from "node:fs";
+import { join } from "node:path";
 import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { seatbeltArgv, seatbeltAvailable, seatbeltProfile } from "./seatbelt";
@@ -329,7 +331,7 @@ export async function runCommand(command: string, opts: RunOptions): Promise<Run
   if ((sandbox.network ?? "none") === "none") argv.push("--network", "none");
   // -i keeps stdin open so piped hook JSON reaches the command inside the container.
   if (opts.stdinData !== undefined) argv.push("-i");
-  argv.push("-v", `${cwd}:/workspace`, "-w", "/workspace", image, "sh", "-c", command);
+  argv.push(...mountArgs(cwd), image, "sh", "-c", command);
 
   const result = await spawnTracked(argv, cwd, timeoutMs, opts.stdinData);
   if (result.timedOut) {
@@ -346,4 +348,22 @@ export async function runCommand(command: string, opts: RunOptions): Promise<Run
     }
   }
   return result;
+}
+
+function isDirectory(path: string): boolean {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The workspace mount. The runner's own git reads .git/config, which can name
+ * programs to run, so code inside the sandbox must not be able to write it.
+ */
+export function mountArgs(cwd: string): string[] {
+  const dotGit = join(cwd, ".git");
+  const readOnly = isDirectory(dotGit) ? ["-v", `${dotGit}:/workspace/.git:ro`] : [];
+  return ["-v", `${cwd}:/workspace`, ...readOnly, "-w", "/workspace"];
 }

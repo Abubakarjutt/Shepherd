@@ -14,7 +14,7 @@
 
 import { globMatch } from "../glob";
 import { isTestFile, scriptsOf } from "../proveTest";
-import type { Spec } from "../../specs/parser";
+import { declaredPaths, type Spec } from "../../specs/parser";
 import type { Evidence } from "../../types";
 
 /** Files that decide what the test and typecheck commands actually run. */
@@ -57,13 +57,6 @@ async function git(cwd: string, args: string[]): Promise<{ ok: boolean; out: str
   const proc = Bun.spawn(["git", ...args], { cwd, stdin: "ignore", stdout: "pipe", stderr: "ignore" });
   const out = await new Response(proc.stdout).text();
   return { ok: (await proc.exited) === 0, out };
-}
-
-/** The paths a base spec says this work may change. */
-export function declaredTestChanges(spec: Spec | null | undefined): string[] {
-  return Object.values(spec?.requirements ?? {})
-    .filter((text) => /^\**changes existing tests\b/i.test(text))
-    .flatMap((text) => [...text.matchAll(/`([^`]+)`/g)].map((m) => m[1] ?? ""));
 }
 
 function parseChanges(nameStatus: string): Change[] {
@@ -123,7 +116,7 @@ export async function testIntegrityStage(opts: TestIntegrityOptions): Promise<Ev
     ...parseChanges(tracked.out),
     ...untracked.out.split("\0").filter((p) => p !== "").map((p) => ({ status: "A", from: p, path: p })),
   ];
-  const declared = declaredTestChanges(opts.approvedSpec);
+  const declared = declaredPaths(opts.approvedSpec, "changes existing tests");
   const allowed = (p: string): boolean => declared.some((d) => d === p || globMatch(p, d));
   const held: string[] = [];
   let excused = 0;

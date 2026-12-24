@@ -18,6 +18,9 @@ gates:
     allowlist:
       - "tests/security-fixtures/**"
 
+  testProof:
+    enabled: true
+
 enforcement: report-only
 
 # Provider for the interactive chat surface (and fix loop / AI review if ever
