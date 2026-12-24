@@ -19,6 +19,10 @@ import type { GateVerdict, OverrideRecord, SessionEvent } from "../src/types";
 const repoRoot = join(import.meta.dir, "..");
 const tempDirs: string[] = [];
 
+// Spawned gates inherit this environment. A base ref or spec belonging to the
+// repo under test (the suite itself runs inside a gate) means nothing in a fixture.
+for (const name of ["SHEPHERD_BASE_SHA", "SHEPHERD_BASE_REF", "SHEPHERD_SPEC"]) delete process.env[name];
+
 function makeRepo(configYaml: string): { dir: string; configPath: string } {
   const dir = mkdtempSync(join(tmpdir(), "shepherd-cli-"));
   tempDirs.push(dir);
