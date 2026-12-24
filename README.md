@@ -178,7 +178,7 @@ shepherd gate                   # runs the gates, prints the verdict
   starting with `@` is a mention; a bare `@` or `user@host` is not. Hints enumerate the
   files git would show (ignored files never hint), falling back to a bounded walk outside a
   git repo. Mentions expand on every surface that sends through the session — typed turns,
-  steering, skills, `--print`, and task goals. Text you did not type stays literal: custom
+  steering, `--print`, and task goals. Text you did not type stays literal: skill files, custom
   command templates, MCP prompt replies, and checklist continuation prompts (mentions in the
   command line you typed still attach).
 - **Notifications:** configure `notifications:` (bell + command) and the interactive chat
