@@ -16,7 +16,9 @@ import {
   appendPermissionRule,
   loadPermissionRules,
   permissionsFilePath,
+  ruleForAllCommands,
   ruleForApproval,
+  ruleForFamilyApproval,
 } from "../src/permissions/store";
 import type { ApprovalRequest, PermissionRule } from "../src/types";
 
@@ -129,4 +131,55 @@ test("ruleForApproval: commands persist the full command, file tools the path, e
   const bare: ApprovalRequest = { tool: "mcp_demo_echo", resource: "", reason: "ask rule" };
   expect(ruleForApproval(bare)).toEqual({ action: "mcp_demo_echo", effect: "allow" });
   expect("resource" in ruleForApproval(bare)).toBe(false);
+});
+
+test("ruleForAllCommands: the machine-local marker rule shape", () => {
+  expect(ruleForAllCommands()).toEqual({ action: "run_command", effect: "allow", local: true });
+});
+
+test("ruleForFamilyApproval: the first word of the command; null when there is none", () => {
+  const build: ApprovalRequest = { tool: "run_command", resource: "cargo build --release", reason: "family" };
+  expect(ruleForFamilyApproval(build)).toEqual({ action: "run_command", resource: "cargo", effect: "allow" });
+  const padded: ApprovalRequest = { tool: "run_command", resource: "  git status", reason: "family" };
+  expect(ruleForFamilyApproval(padded)).toEqual({ action: "run_command", resource: "git", effect: "allow" });
+  expect(ruleForFamilyApproval({ tool: "run_command", resource: "", reason: "family" })).toBeNull();
+  expect(ruleForFamilyApproval({ tool: "run_command", resource: "   ", reason: "family" })).toBeNull();
+});
+
+test("marker rules append, dedupe, reload with the marker, and grant arbitrary commands at runtime", () => {
+  const dir = freshDir();
+  expect(appendPermissionRule(dir, ruleForAllCommands())).toBe(true);
+  // Dedupe keys on (action, resource, effect) — the marker rule is an exact dupe.
+  expect(appendPermissionRule(dir, ruleForAllCommands())).toBe(false);
+  const rules = loadPermissionRules(dir);
+  expect(rules).toEqual([{ action: "run_command", effect: "allow", local: true }]);
+  expect(evaluatePermission(rules, "run_command", "curl example.com").effect).toBe("allow");
+  // The banned-wrapper hard rail still holds under the marker rule.
+  expect(evaluatePermission(rules, "run_command", "sudo reboot").effect).toBe("deny");
+  // Family grants persist as scoped rules alongside the marker.
+  const familyRule = ruleForFamilyApproval({ tool: "run_command", resource: "cargo build", reason: "family" });
+  expect(familyRule).not.toBeNull();
+  if (familyRule !== null) expect(appendPermissionRule(dir, familyRule)).toBe(true);
+  const both = loadPermissionRules(dir);
+  expect(both).toHaveLength(2);
+  expect(evaluatePermission(both, "run_command", "cargo test --release").effect).toBe("allow");
+});
+
+test("misplaced or invalid markers fail loudly on persist — nothing is written", () => {
+  const dir = freshDir();
+  // Marker on a scoped rule → invalid placement.
+  expect(() =>
+    appendPermissionRule(dir, malformed({ action: "run_command", resource: "cargo", effect: "allow", local: true })),
+  ).toThrow(/only valid on a resourceless run_command allow/);
+  // Marker-less blanket grant → still rejected, now with the interactive-choice hint.
+  expect(() => appendPermissionRule(dir, { action: "run_command", effect: "allow" })).toThrow(
+    /must carry the local: true marker/,
+  );
+  // A bare-interpreter family ("bash") fails the banned-resource rail loudly.
+  const bashFamily = ruleForFamilyApproval({ tool: "run_command", resource: "bash ls", reason: "family" });
+  expect(bashFamily).not.toBeNull();
+  if (bashFamily !== null) {
+    expect(() => appendPermissionRule(dir, bashFamily)).toThrow(/banned interpreter/);
+  }
+  expect(existsSync(permissionsFilePath(dir))).toBe(false);
 });

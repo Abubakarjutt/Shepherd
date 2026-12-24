@@ -563,13 +563,16 @@ export class ChatSession {
 
   /**
    * Claude Code-style "always allow": add a rule to the live rule set. Validated
-   * through the same rails as config rules (parsePermissionRules) — an invalid
-   * rule fails loudly instead of silently weakening policy. Because the array is
-   * shared by reference, the rule also covers sessions built from the same array.
+   * through the same rails as config rules (parsePermissionRules, localStore
+   * context) — an invalid rule fails loudly instead of silently weakening policy.
+   * The live set may carry the approval-categories marker rule (the interactive
+   * "always allow all bash" choice); misplaced markers still throw. Because the
+   * array is shared by reference, the rule also covers sessions built from the
+   * same array.
    */
   addPermissionRule(rule: PermissionRule): void {
     // parsePermissionRules maps rules one-to-one; the guard satisfies noUncheckedIndexedAccess.
-    const [validated] = parsePermissionRules([rule], "addPermissionRule");
+    const [validated] = parsePermissionRules([rule], "addPermissionRule", { localStore: true });
     if (validated === undefined) throw new ConfigError("addPermissionRule: invalid permission rule");
     this.permissions.push(validated);
   }

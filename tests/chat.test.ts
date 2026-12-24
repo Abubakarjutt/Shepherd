@@ -972,6 +972,39 @@ test("addPermissionRule rejects policy-violating rules (same rails as config)", 
   ).toThrow(ConfigError);
 });
 
+test("addPermissionRule accepts the machine-local marker rule — arbitrary commands skip the prompt", async () => {
+  const approvals: ApprovalRequest[] = [];
+  const provider = new MockProvider();
+  const session = makeSession(provider, {
+    approval: async (req) => {
+      approvals.push(req);
+      return true;
+    },
+  });
+  session.addPermissionRule({ action: "run_command", effect: "allow", local: true });
+  provider.enqueue(
+    mockMessage({
+      stop_reason: "tool_use",
+      content: [toolUseBlock("tu_m", "run_command", { command: "true", timeout_ms: null })],
+    }),
+  );
+  provider.enqueue(mockMessage());
+  const result = await session.send("run true");
+  expect(result.status).toBe("completed");
+  expect(approvals.length).toBe(0); // the marker rule granted without asking
+  expect(String(toolResults(session)[0]?.content)).toContain("exit code: 0");
+});
+
+test("addPermissionRule rejects misplaced markers (localStore rails)", () => {
+  const session = makeSession(new MockProvider());
+  expect(() =>
+    session.addPermissionRule({ action: "run_command", resource: "cargo", effect: "allow", local: true }),
+  ).toThrow(ConfigError);
+  expect(() =>
+    session.addPermissionRule({ action: "write_file", resource: "src/", effect: "allow", local: true }),
+  ).toThrow(ConfigError);
+});
+
 test("sessions sharing one rule array see rules added to any of them (TUI live update)", async () => {
   const shared: PermissionRule[] = [];
   const approvalsA: ApprovalRequest[] = [];

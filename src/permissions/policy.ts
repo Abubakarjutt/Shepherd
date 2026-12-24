@@ -178,12 +178,20 @@ function ruleMatches(rule: PermissionRule, action: string, resource: string): bo
   if (rule.action !== "*" && rule.action !== action) return false;
   // Runtime rail: an allow rule that can grant arbitrary shell must name a
   // resource prefix — config validation rejects these, but enforce here too
-  // (defense in depth; a future config path must not bypass the rail).
+  // (defense in depth; a future config path must not bypass the rail). The ONE
+  // exception (approval-categories): a machine-local rule the user explicitly
+  // chose in an interactive session ("always allow all bash") carries the
+  // local marker and may grant all run_command resources. Config parsing
+  // rejects both the marker and resourceless shell grants, so this branch is
+  // unreachable from any config path; "*" stays rejected. The banned-wrapper
+  // hard rail in evaluatePermission runs BEFORE the rule loop — wrappers stay
+  // hard-denied under a marker rule.
   if (
     rule.effect === "allow" &&
     (rule.action === COMMAND_ACTION || rule.action === "*") &&
     rule.resource === undefined
   ) {
+    if (rule.action === COMMAND_ACTION && rule.local === true) return true;
     return false;
   }
   if (rule.resource === undefined) return true;

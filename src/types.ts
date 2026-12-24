@@ -71,6 +71,16 @@ export interface PermissionRule {
   action: string; // tool name: "read_file" | "write_file" | "edit_file" | "run_command" | "*"
   resource?: string; // prefix: command prefix ("bun test") or path prefix ("src/", "tests/")
   effect: PermissionEffect;
+  /**
+   * approval-categories: marker meaning "machine-local grant explicitly chosen
+   * by the user in an interactive session; only such rules may grant all shell
+   * commands". Valid only on a resourceless run_command allow rule inside the
+   * machine-local store (.shepherd/permissions.json) — config rules can never
+   * carry it (config parsing rejects the field), and the runtime rail honors
+   * it only for run_command. Banned wrapper invocations stay hard-denied under
+   * it regardless.
+   */
+  local?: boolean;
 }
 
 export type PermissionDecision =

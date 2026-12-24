@@ -90,7 +90,7 @@ const FIXLOOP_KEYS = new Set(["enabled", "maxIterations", "loopWindow", "loopMax
 const TASK_KEYS = new Set(["maxTurns", "tokenBudget", "wallClockTimeoutMs", "stallLimit", "verify"]);
 const DOCS_KEYS = new Set(["enabled", "dir", "require"]);
 const FANOUT_KEYS = new Set(["perTurn"]);
-const PERMISSION_KEYS = new Set(["action", "resource", "effect"]);
+const PERMISSION_KEYS = new Set(["action", "resource", "effect", "local"]);
 const PROVIDER_KEYS = new Set(["apiKeyEnv", "baseUrl", "kind", "model", "contextWindow"]);
 /** C8: closed pricing record per model id — USD per million tokens. */
 const PRICING_KEYS = new Set(["inputPerMTok", "outputPerMTok", "cacheReadPerMTok", "cacheWritePerMTok"]);
@@ -399,16 +399,20 @@ function loadConfigFile(p: string, displayPath: string): ShepherdConfig {
 
 /**
  * Validate + normalize an ordered permission rule set (design §6 rails). Shared by the
- * config loader AND the "always allow" rule store (src/permissions/store.ts) so a
- * persisted rule passes exactly the rails a config rule must: allow rules for
- * COMMAND_ACTION / "*" must name a resource prefix (no blanket shell grants), and no
- * ALLOW rule may reference a banned interpreter/shell wrapper. Fails loudly at load —
- * a misconfigured policy must never silently disable gates.
+ * config loader AND the "always allow" rule store (src/permissions/store.ts). Config
+ * rules pass the full rails: allow rules for COMMAND_ACTION / "*" must name a resource
+ * prefix (no blanket shell grants), and no ALLOW rule may reference a banned
+ * interpreter/shell wrapper. The machine-local store (opts.localStore) additionally
+ * accepts `local: true` — the approval-categories marker for a blanket run_command
+ * grant the user explicitly chose in an interactive session — and ONLY on a
+ * resourceless run_command allow rule; a config rule can never carry the marker.
+ * Fails loudly at load — a misconfigured policy must never silently disable gates.
  */
-export function parsePermissionRules(raw: unknown, path: string): PermissionRule[] {
+export function parsePermissionRules(raw: unknown, path: string, opts?: { localStore?: boolean }): PermissionRule[] {
   if (!Array.isArray(raw)) {
     throw new ConfigError(`${path}: expected an array`);
   }
+  const localStore = opts?.localStore === true;
   return raw.map((rule, i) => {
     const p = `${path}[${i}]`;
     const rec = asMapping(rule, p);
@@ -419,10 +423,29 @@ export function parsePermissionRules(raw: unknown, path: string): PermissionRule
       throw new ConfigError(`${p}.effect: expected "allow", "deny", or "ask"`);
     }
     const resource = optString(rec, "resource", p);
-    if ((action === COMMAND_ACTION || action === "*") && effect === "allow" && resource === undefined) {
+    const local = rec.local;
+    if (local !== undefined && local !== true) {
+      throw new ConfigError(`${p}.local: must be true when present`);
+    }
+    // approval-categories: the marker is reserved for the machine-local store —
+    // a config rule can never carry it, so no config path can grant blanket shell.
+    if (!localStore && local !== undefined) {
       throw new ConfigError(
-        `${p}: allow rules for action "${action}" must specify a resource prefix — blanket shell grants are not allowed`,
+        `${p}.local: local grants are only valid in .shepherd/permissions.json — config rules cannot carry them`,
       );
+    }
+    if (localStore && local === true && !(action === COMMAND_ACTION && resource === undefined && effect === "allow")) {
+      throw new ConfigError(
+        `${p}.local: the local marker is only valid on a resourceless run_command allow rule`,
+      );
+    }
+    if ((action === COMMAND_ACTION || action === "*") && effect === "allow" && resource === undefined) {
+      if (!(localStore && local === true)) {
+        throw new ConfigError(
+          `${p}: allow rules for action "${action}" must specify a resource prefix — blanket shell grants are not allowed` +
+            (localStore ? " (an interactive always-allow rule must carry the local: true marker)" : ""),
+        );
+      }
     }
     if (effect === "allow" && resource !== undefined && isBannedRuleResource(resource)) {
       throw new ConfigError(
@@ -431,6 +454,7 @@ export function parsePermissionRules(raw: unknown, path: string): PermissionRule
     }
     const out: PermissionRule = { action, effect };
     if (resource !== undefined) out.resource = resource;
+    if (local === true) out.local = true;
     return out;
   });
 }

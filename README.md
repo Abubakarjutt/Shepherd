@@ -33,7 +33,7 @@ same engine, permission policy, and guards as the gate.
 | M6 | Harness parity: streaming display, `/model` provider switching, context compaction, AGENTS.md discovery, session persistence + `--resume`/`/resume`, skills, MCP servers | **done** |
 | — | Config resolution: project `.shepherd.yaml` → global `~/.shepherd.yaml` fallback (`shepherd init --global`) — `shepherd` works from any directory | **done** |
 | — | TUI redesign: Claude Code-class interface — bottom-rail live context meter, slash hints + Tab completion, braille spinner, safer approval keys | **done** |
-| — | Permissions interface + auto modes: three-option approval with persisted "always allow" rules, `/permissions` view, Shift+Tab auto modes (edits / bypass) | **done** |
+| — | Permissions interface + auto modes: approval with persisted "always allow" rules (plus command-family and all-bash category grants), `/permissions` view, Shift+Tab auto modes (edits / bypass) | **done** |
 | — | Docs-driven development: validated PRD/DESIGN/PLAN docset, write-blocking tool policy, mandated docs-conformance gate stage, `shepherd docs init\|check`, docs-first/test-driven prompt mandates | **done** |
 
 ## Install
@@ -133,12 +133,16 @@ shepherd auth login             # OAuth login for kind: "oauth" providers (see p
   a resumed session starts a fresh ledger. Headless runs never show costs.
 - **Permissions:** safe commands (`ls`, `cat`, `grep`, `git status`, `bun test`, …) run
   without asking. Anything else a config rule marks `ask` — or any command not in the safe
-  list — prompts you with three options: `1`/`y` allow once, `2`/`a` always allow (the rule
-  is saved to `.shepherd/permissions.json` — machine-local, gitignored — and applies to the
-  live session immediately), `3`/`n` or `Esc` deny. Enter never allows — an accidental
-  return can't sign off an action; a declined action is fed back to the model so it finds
-  another way within policy. Shell wrappers (`sh -c`, `bash -c`, `node -e`, `eval`, `sudo`)
-  and config `deny` rules stay hard-denied in every mode.
+  list — prompts you: `1`/`y` allow once, `2`/`a` always allow (the rule is saved to
+  `.shepherd/permissions.json` — machine-local, gitignored — and applies to the live session
+  immediately), `3`/`n` or `Esc` deny. Command prompts add two category options: `f` always
+  allow the command's family (its first word — `cargo` covers every `cargo …` command), `b`
+  always allow all bash commands — saved as a machine-local marker rule that config files can
+  never carry (blanket grants require an interactive choice). Enter never allows — an
+  accidental return can't sign off an action; a declined action is fed back to the model so
+  it finds another way within policy. Shell wrappers (`sh -c`, `bash -c`, `node -e`, `eval`,
+  `sudo`) and config `deny` rules stay hard-denied in every mode — under every rule, marker
+  or not.
 - **Auto modes:** Shift+Tab (or `/mode <name>`) cycles `default → auto-edits → plan →
   bypass`. auto-edits approves file-edit prompts (`write_file` / `edit_file`) without
   asking — commands still prompt; plan restricts the toolset to read-only exploration

@@ -5,10 +5,13 @@
  * and merged into the live session rule set.
  *
  * Reads and writes go through the SAME validation rails as config rules
- * (parsePermissionRules in src/config): a persisted rule must pass exactly what
- * a `.shepherd.yaml` rule must — no blanket shell grants, no banned wrapper
- * resources. Corrupt or policy-violating files fail loudly (ConfigError), never
- * silently: a broken permission store must not quietly disable gates.
+ * (parsePermissionRules in src/config, localStore context): no banned wrapper
+ * resources, and blanket shell grants only via the approval-categories marker —
+ * `local: true` on a resourceless run_command allow rule, valid ONLY here
+ * (a `.shepherd.yaml` rule can never carry the marker, so config stays unable
+ * to grant arbitrary shell). Corrupt or policy-violating files fail loudly
+ * (ConfigError), never silently: a broken permission store must not quietly
+ * disable gates.
  */
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -16,6 +19,7 @@ import { dirname, resolve } from "node:path";
 
 import { ConfigError, parsePermissionRules } from "../config";
 import type { ApprovalRequest, PermissionRule } from "../types";
+import { COMMAND_ACTION } from "./policy";
 
 /** Project-local store path: `<cwd>/.shepherd/permissions.json`. */
 export function permissionsFilePath(cwd: string): string {
@@ -37,7 +41,7 @@ export function loadPermissionRules(cwd: string): PermissionRule[] {
       `invalid JSON in ${path}: ${err instanceof Error ? err.message : String(err)} — fix or delete the file`,
     );
   }
-  return parsePermissionRules(raw, path);
+  return parsePermissionRules(raw, path, { localStore: true });
 }
 
 /**
@@ -48,7 +52,7 @@ export function loadPermissionRules(cwd: string): PermissionRule[] {
 export function appendPermissionRule(cwd: string, rule: PermissionRule): boolean {
   const path = permissionsFilePath(cwd);
   // parsePermissionRules maps rules one-to-one; the guard satisfies noUncheckedIndexedAccess.
-  const [validated] = parsePermissionRules([rule], path);
+  const [validated] = parsePermissionRules([rule], path, { localStore: true });
   if (validated === undefined) throw new ConfigError(`${path}: invalid permission rule`);
   const existing = loadPermissionRules(cwd);
   const dupe = existing.some(
@@ -73,4 +77,32 @@ export function ruleForApproval(request: ApprovalRequest): PermissionRule {
   const rule: PermissionRule = { action: request.tool, effect: "allow" };
   if (request.resource !== "") rule.resource = request.resource;
   return rule;
+}
+
+/**
+ * The rule an "always allow this command family" answer persists
+ * (approval-categories): run_command scoped to the FIRST whitespace-separated
+ * word of the approved command — matchesPrefix word-boundary semantics extend
+ * it to every command starting with that word ("cargo" covers "cargo build
+ * --release" and "cargo test", never "cargox"). Null when the resource carries
+ * no command (empty/whitespace-only) — the TUI never offers the family choice
+ * then. A bare-interpreter family ("bash") still fails the banned-resource
+ * rail on save, loudly — the marker rule (ruleForAllCommands) is the only
+ * blanket-shell grant that persists.
+ */
+export function ruleForFamilyApproval(request: ApprovalRequest): PermissionRule | null {
+  const family = request.resource.trim().split(/\s+/)[0];
+  if (family === undefined || family === "") return null;
+  return { action: COMMAND_ACTION, resource: family, effect: "allow" };
+}
+
+/**
+ * The rule an "always allow all bash" answer persists (approval-categories):
+ * a resourceless run_command allow carrying the local marker — valid only in
+ * this machine-local store, chosen explicitly in an interactive session.
+ * Banned wrapper invocations stay hard-denied under it (evaluatePermission's
+ * first rail); the bare shells it covers are the user's explicit choice.
+ */
+export function ruleForAllCommands(): PermissionRule {
+  return { action: COMMAND_ACTION, effect: "allow", local: true };
 }
