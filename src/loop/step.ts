@@ -152,6 +152,9 @@ const now = (): string => new Date().toISOString();
  */
 const MAX_STOP_CONTINUATIONS = 3;
 
+/** Self-heal backoff for rate-limit re-issues: the n-th retry waits n × this many ms (1s, then 2s). */
+const RATE_LIMIT_BACKOFF_MS = 1000;
+
 export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurnResult> {
   const {
     provider, system, messages, tools, permissions, guards, runId, sessionId, onEvent,
@@ -253,6 +256,14 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
       // Connection drops may be re-issued (cap 2 consecutive); typed errors surface as provider-error.
       if (err instanceof ProviderError && err.kind === "connection" && consecutiveRetries < maxRetries) {
         consecutiveRetries++;
+        continue;
+      }
+      // Self-heal: rate-limit errors are transient — re-issue with linear
+      // backoff (1s, then 2s) under the same consecutive cap. Authentication,
+      // api, and unknown errors stay fail-closed: a bad key does not heal.
+      if (err instanceof ProviderError && err.kind === "rate-limit" && consecutiveRetries < maxRetries) {
+        consecutiveRetries++;
+        await new Promise((resolve) => setTimeout(resolve, RATE_LIMIT_BACKOFF_MS * consecutiveRetries));
         continue;
       }
       const kind = err instanceof ProviderError ? err.kind : "unknown";
@@ -359,7 +370,26 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
 
       case "end_turn":
       case "stop_sequence": {
+        // Self-heal: the model said nothing — no text block anywhere in the
+        // turn, INCLUDING this message (replyParts only accumulates appended
+        // turns). Nudge once (under the same consecutive cap) WITHOUT appending
+        // the empty assistant message; an empty-content turn never enters
+        // history. Cap exhausted → append + settle honestly with the reason.
+        const messageHasText = message.content.some((b) => b.type === "text");
+        if (replyParts.length === 0 && !messageHasText && consecutiveRetries < maxRetries) {
+          consecutiveRetries++;
+          history.appendFeedback(
+            messages,
+            "Your previous response was empty — the turn produced no reply text. Respond now with the actual answer or next step.",
+          );
+          continue;
+        }
         appendAssistant(message);
+        if (replyParts.length === 0) {
+          const emptySettle = await settleCompleted(`model returned an empty response ${maxRetries + 1} times in a row`);
+          if (emptySettle !== undefined) return emptySettle;
+          continue;
+        }
         // C5 Stop event: fires here — a block feeds the reason back and
         // continues the turn (bounded); every continuation is a normal loop
         // iteration, so the token/wall/stuck guards still apply.

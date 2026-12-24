@@ -311,7 +311,58 @@ test("connection drops are re-issued up to the cap, then surface", async () => {
   expect(r2.steps).toBe(3);
 });
 
-test("typed provider errors are not retried", async () => {
+test("self-heal: an empty end_turn response is nudged once, then heals", async () => {
+  const provider = new MockProvider();
+  provider.enqueue(mockMessage({ content: [] }));
+  provider.enqueue(mockMessage({ content: [{ type: "text", text: "the actual answer", citations: null }] }));
+  const messages = userMsg();
+  const result = await runAgentTurn(makeOptions(provider, messages));
+  expect(result.status).toBe("completed");
+  expect(result.steps).toBe(2);
+  expect(result.replyText).toBe("the actual answer");
+  // The empty assistant message never enters history — only the nudge feedback.
+  expect(messages.length).toBe(3);
+  expect(messages[1]?.role).toBe("user");
+  expect(String(messages[1]?.content)).toContain("previous response was empty");
+  expect(messages[2]?.role).toBe("assistant");
+});
+
+test("self-heal: empty responses exhaust the cap and settle honestly", async () => {
+  const provider = new MockProvider();
+  for (let i = 0; i < 3; i++) {
+    provider.enqueue(mockMessage({ content: [] }));
+  }
+  const messages = userMsg();
+  const result = await runAgentTurn(makeOptions(provider, messages));
+  expect(result.status).toBe("completed");
+  expect(result.reason).toBe("model returned an empty response 3 times in a row");
+  expect(result.replyText).toBe("");
+  expect(result.steps).toBe(3);
+});
+
+test("self-heal: a rate-limit error is re-issued with backoff, then heals", async () => {
+  const provider = new MockProvider();
+  provider.enqueueError(new ProviderError("rate-limit", "slow down"));
+  provider.enqueue(mockMessage());
+  const messages = userMsg();
+  const result = await runAgentTurn(makeOptions(provider, messages));
+  expect(result.status).toBe("completed");
+  expect(result.steps).toBe(2);
+  expect(result.replyText).toBe("done");
+});
+
+test("self-heal: rate-limit errors exhaust the cap, then surface as provider-error", async () => {
+  const provider = new MockProvider();
+  for (let i = 0; i < 3; i++) {
+    provider.enqueueError(new ProviderError("rate-limit", "slow down"));
+  }
+  const result = await runAgentTurn(makeOptions(provider, userMsg()));
+  expect(result.status).toBe("provider-error");
+  expect(result.reason).toBe("provider error (rate-limit): slow down");
+  expect(result.steps).toBe(3);
+});
+
+test("authentication provider errors are not retried", async () => {
   const provider = new MockProvider();
   provider.enqueueError(new ProviderError("authentication", "invalid api key"));
   const result = await runAgentTurn(makeOptions(provider, userMsg()));

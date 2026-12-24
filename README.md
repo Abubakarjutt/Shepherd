@@ -118,6 +118,12 @@ shepherd auth login             # OAuth login for kind: "oauth" providers (see p
   marker survives resume and never affects the replayed history. The TUI also surfaces
   a completed turn that produced no reply text ("model returned an empty response")
   instead of ending in silence.
+- **Self-heal retries:** transient settle-deaths heal inside the engine — an `end_turn`
+  turn with no reply text anywhere in it is nudged and re-issued, and `rate-limit`
+  provider errors wait (1s, then 2s) and re-issue, both bounded by the same
+  consecutive-retry cap as the `max_tokens`/`pause_turn` retries. An exhausted heal
+  settles honestly with the reason recorded in the session log; authentication and
+  other typed errors stay fail-closed.
 - **Cost tracking:** `/cost` reports this session's provider token usage — steps,
   input/output/cache tokens per model — with a dollar estimate computed ONLY from the
   `pricing:` config entries (USD per million tokens). No built-in price table ships:
@@ -381,7 +387,8 @@ runs a **bounded agent fix loop** on the same runner:
    fresh evidence — the agent's word is never trusted. A loop that exhausts its iterations, hits
    a guard, or errors never silently passes.
 4. Guards bound every run: max iterations, repeated-tool-call detection, token budget, wall-clock
-   timeout, and `max_tokens`/`pause_turn` retry caps.
+   timeout, and the `max_tokens`/`pause_turn` retry caps — plus the self-heal caps for
+   empty responses and rate-limit errors.
 
 **A re-run pass is never credited on the agent's word alone.** When the gates pass after an
 iteration, the harness checks the pass mechanically, in order: (1) **prove-the-test

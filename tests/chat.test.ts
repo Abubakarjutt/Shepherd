@@ -349,7 +349,10 @@ test("turn-end-events: send() records a turn.end marker for every settled turn",
 
 test("turn-end-events: an empty-reply completion records a completed marker", async () => {
   const provider = new MockProvider();
-  provider.enqueue(mockMessage({ content: [] })); // end_turn with no content blocks
+  // Three empty closings exhaust the self-heal cap → completed with empty replyText.
+  for (let i = 0; i < 3; i++) {
+    provider.enqueue(mockMessage({ content: [] }));
+  }
   const session = makeSession(provider, { persist: true });
   const result = await session.send("hi");
   expect(result.status).toBe("completed");
@@ -652,7 +655,11 @@ test("thinking blocks are stripped from stored history (portable across provider
       ],
     }),
   );
-  provider.enqueue(mockMessage({ content: [{ type: "thinking", thinking: "only thinking", signature: "sig" }] }));
+  // Three thinking-only closings exhaust the self-heal cap; the exhausted heal
+  // appends the thinking-only assistant message (nudges occupy the earlier slots).
+  for (let i = 0; i < 3; i++) {
+    provider.enqueue(mockMessage({ content: [{ type: "thinking", thinking: "only thinking", signature: "sig" }] }));
+  }
   const session = makeSession(provider);
   await session.send("q1");
   await session.send("q2");
@@ -662,7 +669,7 @@ test("thinking blocks are stripped from stored history (portable across provider
   expect(types).not.toContain("thinking");
   expect(types).toContain("text");
   // A thinking-only assistant message falls back to empty-string content.
-  expect(session.messages[3]?.content).toBe("");
+  expect(session.messages[5]?.content).toBe("");
 });
 
 test("setProvider hot-swaps the provider for subsequent sends (/model)", async () => {
