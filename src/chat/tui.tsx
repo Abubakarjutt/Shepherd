@@ -141,6 +141,7 @@ export interface ProviderCatalogEntry {
   name: string;
   provider?: Provider;
   note?: string;
+  contextWindow?: number;
 }
 
 export interface ChatLaunchOptions {
@@ -1016,6 +1017,8 @@ export function ChatApp({
       void runTurn(joined, joined, false);
       return;
     }
+    // Esc during the final model call settles "completed" — it still stops the loop.
+    if (session.wasInterrupted) return;
     const decision = decideContinuation(
       todos,
       lastTurnStatus.current,
@@ -1083,7 +1086,7 @@ export function ChatApp({
         setItems((prev) => [...prev, nextItem("system", `provider "${arg}" unavailable: ${entry.note ?? "resolution failed"}`)]);
       } else {
         const prov = entry.provider;
-        session.setProvider(prov);
+        session.setProvider(prov, entry.contextWindow);
         setCurrentKey(entry.name);
         onProviderSwitch?.(entry);
         setItems((prev) => [...prev, nextItem("system", `switched to ${entry.name} (${prov.model})`)]);
@@ -2049,6 +2052,7 @@ export function launchChat(options: ChatLaunchOptions): Instance {
   patchShiftTabEncoding(process.stdin);
   // /model hot-swaps update this, so resumed sessions inherit the chosen provider.
   let currentProvider = options.provider;
+  let currentWindow = options.contextWindow;
   // Skills are discovered once at launch (builtin + workspace + Claude Code dirs)
   // and shared by the session (catalog + use_skill tool) and the /skills listing.
   const skills = loadSkills(options.cwd);
@@ -2077,7 +2081,7 @@ export function launchChat(options: ChatLaunchOptions): Instance {
       persist: options.persist === true,
       skills,
       ...(resumeFrom !== undefined ? { resumeFrom } : {}),
-      ...(options.contextWindow !== undefined ? { contextWindow: options.contextWindow } : {}),
+      ...(currentWindow !== undefined ? { contextWindow: currentWindow } : {}),
       ...(options.fanOutCap !== undefined ? { fanOutCap: options.fanOutCap } : {}),
       ...(options.extraTools !== undefined ? { extraTools: options.extraTools } : {}),
       ...(options.toolHooks !== undefined ? { toolHooks: options.toolHooks } : {}),
@@ -2112,7 +2116,10 @@ export function launchChat(options: ChatLaunchOptions): Instance {
       theme={options.theme}
       stallLimit={options.stallLimit}
       onProviderSwitch={(entry) => {
-        if (entry.provider !== undefined) currentProvider = entry.provider;
+        if (entry.provider !== undefined) {
+          currentProvider = entry.provider;
+          currentWindow = entry.contextWindow;
+        }
       }}
     />,
   );

@@ -83,7 +83,7 @@ const SKIP_DIRS = new Set([
   "research", // third-party clones under research/repos must never be scanned
 ]);
 
-const MAX_FILE_BYTES = 1_000_000;
+const MAX_FILE_BYTES = 20_000_000;
 const MAX_DEPTH = 12;
 const MAX_FINDINGS = 50;
 
@@ -106,9 +106,33 @@ async function* walkFiles(dir: string, depth = 0): AsyncGenerator<string> {
   }
 }
 
-function isBinary(buf: Uint8Array): boolean {
-  const probe = buf.subarray(0, Math.min(buf.length, 8192));
-  return probe.includes(0);
+/**
+ * The walk skips build-output and vendor directories, but whatever git tracks
+ * ships with the PR — list it so committed files there are scanned too.
+ */
+function trackedFiles(cwd: string): string[] {
+  try {
+    const proc = Bun.spawnSync(["git", "ls-files", "-z"], { cwd, stderr: "ignore" });
+    if (proc.exitCode !== 0) return [];
+    return proc.stdout.toString().split("\0").filter((p) => p !== "");
+  } catch {
+    return [];
+  }
+}
+
+/** Walked files plus tracked files, each once. */
+async function* scanTargets(cwd: string): AsyncGenerator<{ abs: string; tracked: boolean }> {
+  const tracked = new Set(trackedFiles(cwd).map((rel) => join(cwd, rel)));
+  const seen = new Set<string>();
+  for await (const abs of walkFiles(cwd)) {
+    seen.add(abs);
+    yield { abs, tracked: tracked.has(abs) };
+  }
+  for (const abs of tracked) {
+    if (seen.has(abs)) continue;
+    // Deleted-but-tracked paths and submodule directories are not files.
+    if (await Bun.file(abs).exists()) yield { abs, tracked: true };
+  }
 }
 
 /** Outcome of one scanner run (sast / audit) folded into the security verdict. */
@@ -161,22 +185,27 @@ async function runScanner(
 export async function securityStage(opts: SecurityStageOptions): Promise<Evidence> {
   const start = Date.now();
   const findings: SecretFinding[] = [];
+  const unscanned: string[] = [];
   let filesScanned = 0;
   let truncated = false;
   const allowGlobs = (opts.allowlist ?? []).map((p) => new Bun.Glob(p));
 
-  for await (const abs of walkFiles(opts.cwd)) {
+  for await (const { abs, tracked } of scanTargets(opts.cwd)) {
     const rel = relative(opts.cwd, abs);
     if (allowGlobs.some((g) => g.match(rel))) continue;
     const file = Bun.file(abs);
-    if (file.size > MAX_FILE_BYTES) continue;
+    if (file.size > MAX_FILE_BYTES) {
+      unscanned.push(rel);
+      continue;
+    }
     let buf: Uint8Array;
     try {
       buf = new Uint8Array(await file.arrayBuffer());
     } catch {
       continue;
     }
-    if (isBinary(buf)) continue;
+    // Untracked binaries are build output; a tracked one ships with the PR.
+    if (!tracked && buf.subarray(0, 8192).includes(0)) continue;
     filesScanned++;
 
     const text = new TextDecoder().decode(buf);
@@ -208,6 +237,8 @@ export async function securityStage(opts: SecurityStageOptions): Promise<Evidenc
   let status: Evidence["status"];
   if (sast.error !== undefined || audit.error !== undefined) status = "error";
   else if (findings.length > 0 || sast.failed || audit.failed) status = "fail";
+  // A file too large to scan leaves the stage incomplete — never a silent pass.
+  else if (unscanned.length > 0) status = "error";
   else status = "pass";
 
   return {
@@ -215,6 +246,7 @@ export async function securityStage(opts: SecurityStageOptions): Promise<Evidenc
     status,
     durationMs: Date.now() - start,
     details: {
+      ...(unscanned.length > 0 ? { unscanned } : {}),
       filesScanned,
       patternsChecked: SECRET_PATTERNS.length,
       findings,

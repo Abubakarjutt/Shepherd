@@ -1,9 +1,10 @@
 /**
- * web_fetch — the agent's only path to the network. A harness-side HTTP fetch:
- * the chat sandbox never grants network to commands (CHAT_SANDBOX stays
- * local/no-network), so this tool is the single, auditable egress point.
+ * web_fetch — a harness-side HTTP fetch for reading public web content. Note
+ * that local-mode commands are not network-isolated; only the docker and
+ * seatbelt sandboxes enforce `network: none`.
  *
- * Private and local addresses are blocked — localhost, loopback, RFC1918,
+ * Private and local addresses are blocked (by name and literal address; DNS
+ * answers are not inspected) — localhost, loopback, RFC1918,
  * link-local (cloud metadata), IPv4-mapped IPv6 (dotted or Bun's hex form),
  * and local-name suffixes — so the tool cannot be turned into a pivot into
  * the user's LAN or machine. Redirects are re-validated at EVERY hop (a public
@@ -38,6 +39,7 @@ function isPrivateIPv4(host: string): boolean {
   if (a === 169 && b === 254) return true; // link-local (cloud metadata endpoints)
   if (a === 172 && b >= 16 && b <= 31) return true; // RFC1918
   if (a === 192 && b === 168) return true; // RFC1918
+  if (a === 100 && b >= 64 && b <= 127) return true; // carrier-grade NAT (cloud metadata lives here too)
   return false;
 }
 
@@ -66,12 +68,16 @@ function isPrivateIPv6(host: string): boolean {
   if (v === "::1" || v === "::") return true;
   if (/^f[c-d][0-9a-f]{2}:/.test(v)) return true; // fc00::/7 — unique local
   if (/^fe[89ab][0-9a-f]:/.test(v)) return true; // fe80::/10 — link-local
+  // IPv4-compatible (::x:y) and NAT64 (64:ff9b::x:y) forms embed an IPv4 address too.
+  const embedded = /^(?:::|64:ff9b::)([0-9a-f]{1,4}:[0-9a-f]{1,4})$/.exec(v)?.[1];
+  if (embedded !== undefined) return isPrivateMappedIPv6(`::ffff:${embedded}`);
   return isPrivateMappedIPv6(v); // IPv4-mapped private address (dotted or hex form)
 }
 
 /** Hostnames that name the machine or its network, never a public destination. */
 function isPrivateHost(rawHost: string): boolean {
-  const host = rawHost.toLowerCase().replace(/^\[|\]$/g, "");
+  // A trailing dot names the same host.
+  const host = rawHost.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
   if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) {
     return true;
   }

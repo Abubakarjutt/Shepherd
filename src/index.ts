@@ -586,6 +586,10 @@ async function cmdGate(opts: CliOptions): Promise<void> {
   };
   record({ type: "gate.evidence", runId, evidence: ingest, at: now() });
 
+  // Overrides are read before anything from this checkout executes: a hook or
+  // gate command must not be able to write its own pass.
+  const loadedOverrides = loadOverrides(cwd);
+
   // M4: pre-gate hooks (Claude Code-compatible protocol). deny → fail
   // evidence; halt → the pipeline is skipped entirely; error → needs-human
   // ("a policy check that could not run is never a silent pass"). Hooks never
@@ -656,11 +660,16 @@ async function cmdGate(opts: CliOptions): Promise<void> {
   // (needs-human already routes to a human). Malformed override lines are
   // ignored — a corrupted record can never grant a pass.
   if (verdict.verdict === "fail") {
-    const loaded = loadOverrides(cwd);
+    const loaded = loadedOverrides;
     if (loaded.badLines > 0) {
       log(`⚠ ${loaded.badLines} malformed line(s) ignored in ${loaded.path}`);
     }
-    const match = findOverride(loaded.records, headSha);
+    // Only a config-listed approver counts, however the record got on disk.
+    const approvers = config.approvers ?? [];
+    const match = findOverride(
+      loaded.records.filter((r) => approvers.includes(r.approver)),
+      headSha,
+    );
     if (match !== null) {
       verdict.verdict = "pass";
       verdict.override = match;
@@ -836,6 +845,7 @@ async function attemptFix(args: {
   );
   const result = await runFixLoop({
     config,
+    sandbox,
     provider: resolved.provider,
     cwd,
     runId,
@@ -1309,11 +1319,14 @@ function chatStopHooks(config: ShepherdConfig): HookEntry[] | undefined {
 }
 
 /** M6 /model catalog: every configured provider, resolution failures carried as notes. */
-function buildProviderCatalog(config: ShepherdConfig): { name: string; provider?: Provider; note?: string }[] {
-  const catalog: { name: string; provider?: Provider; note?: string }[] = [];
+function buildProviderCatalog(
+  config: ShepherdConfig,
+): { name: string; provider?: Provider; note?: string; contextWindow?: number }[] {
+  const catalog: { name: string; provider?: Provider; note?: string; contextWindow?: number }[] = [];
   for (const name of Object.keys(config.providers)) {
     try {
-      catalog.push({ name, provider: resolveProviderEntry(config, name).provider });
+      const { provider, contextWindow } = resolveProviderEntry(config, name);
+      catalog.push({ name, provider, ...(contextWindow !== undefined ? { contextWindow } : {}) });
     } catch (err) {
       catalog.push({ name, note: err instanceof Error ? err.message : String(err) });
     }

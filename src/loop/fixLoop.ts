@@ -35,11 +35,13 @@
  *  - provider-error → needs-human (the harness couldn't do its job)
  */
 
-import type { Evidence, GateVerdict, SessionEvent, ShepherdConfig } from "../types";
+import type {
+  SandboxConfig, Evidence, GateVerdict, SessionEvent, ShepherdConfig } from "../types";
 import {
   captureSnapshot,
   checkFixAttribution,
   detectVerifierTampering,
+  untrackedFiles,
   gitRunner,
   runRevertProbe,
   type AttributionSnapshot,
@@ -67,6 +69,8 @@ export type FixLoopStatus =
   | "retries-exhausted"; // turn re-issues hit the cap
 
 export interface FixLoopOptions {
+  /** Sandbox the fix agent's commands run in (the gate run's resolved one). */
+  sandbox?: SandboxConfig;
   config: ShepherdConfig;
   provider: Provider;
   cwd: string;
@@ -131,7 +135,8 @@ Fix the remaining root causes and stop. Remember: never weaken tests or gate con
 export async function runFixLoop(options: FixLoopOptions): Promise<FixLoopResult> {
   const { config, provider, cwd, runId, failedEvidence, runGates, onEvent } = options;
   const fixConfig = config.fixLoop;
-  const sandbox = config.sandbox ?? { mode: "local" as const, network: "none" as const };
+  // The run's resolved sandbox (CLI flags included) wins over the config's.
+  const sandbox = options.sandbox ?? config.sandbox ?? { mode: "local" as const, network: "none" as const };
   const guards = new LoopGuards(fixConfig);
   const tools = workspaceTools({ root: cwd, sandbox });
   // Per-tool hooks (config): preToolUse gates every call (fail-closed),
@@ -213,7 +218,7 @@ export async function runFixLoop(options: FixLoopOptions): Promise<FixLoopResult
       // route to a reviewer. Non-git workspaces (startSnapshot null) skip this —
       // attribution "unknown" already fails closed in routeFixVerdict.
       if (startSnapshot !== null) {
-        const tampered = await detectVerifierTampering(git, startSnapshot);
+        const tampered = await detectVerifierTampering(git, startSnapshot, untrackedFiles(cwd));
         if (tampered === null) {
           // Fail closed: the anti-gaming check could not run — do not credit the pass.
           return {

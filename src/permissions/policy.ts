@@ -13,11 +13,14 @@
  *     them — a `bash -c "<anything>"` rule is how a policy silently becomes
  *     no policy.
  *
+ * Both rails judge every command in a chained line, not just the first word.
+ *
  * Interactive auto modes (Claude Code parity, Shift+Tab in the TUI) may downgrade
  * `ask` decisions — "edits" covers file-edit tools, "bypass" covers everything —
  * but only asks, only interactively: hard rails and unattended semantics never bend.
  */
 
+import { posix } from "node:path";
 import type { PermissionDecision, PermissionMode, PermissionRule } from "../types";
 
 /** The tool-name actions the policy understands (must match src/tools names). */
@@ -86,6 +89,8 @@ export const BANNED_COMMAND_PREFIXES: readonly string[] = [
   "node -e",
   "node --eval",
   "node --print",
+  "bun -e",
+  "deno eval",
   "perl -e",
   "ruby -e",
   "php -r",
@@ -133,9 +138,82 @@ function firstWord(command: string): string {
   return space === -1 ? cmd : cmd.slice(0, space);
 }
 
+/**
+ * Split a command line into the simple commands a shell would run: on
+ * `; & | newline ( )` and command substitutions, ignoring operators inside quotes.
+ */
+function commandSegments(command: string): string[] {
+  const out: string[] = [];
+  let cur = "";
+  let quote: string | null = null;
+  const cut = (): void => {
+    if (cur.trim() !== "") out.push(cur.trim());
+    cur = "";
+  };
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i] ?? "";
+    if (c === "\\" && quote !== "'") {
+      cur += c + (command[++i] ?? "");
+    } else if (quote === "'") {
+      if (c === "'") quote = null;
+      cur += c;
+    } else if (c === "`" || (c === "$" && command[i + 1] === "(")) {
+      cut();
+      if (c === "$") i++;
+    } else if (quote === '"') {
+      if (c === '"') quote = null;
+      cur += c;
+    } else if (c === "'" || c === '"') {
+      quote = c;
+      cur += c;
+    } else if (";&|\n\r()".includes(c)) {
+      cut();
+    } else {
+      cur += c;
+    }
+  }
+  cut();
+  return out;
+}
+
+/** Words of one simple command with quoting and backslashes removed. */
+function words(segment: string): string[] {
+  return segment
+    .split(/\s+/)
+    .map((w) => w.replace(/["'\\]/g, ""))
+    .filter((w) => w !== "");
+}
+
+/**
+ * A simple command as the rails see it: leading assignments and pass-through
+ * launchers dropped, the program reduced to its basename, single spaces.
+ */
+function normalizeSegment(segment: string): string {
+  const w = words(segment);
+  while (w.length > 0 && /^(?:[A-Za-z_]\w*=.*|env|command|exec|nohup|time|\{|!|then|do|else)$/.test(w[0] ?? "")) {
+    w.shift();
+  }
+  const head = w[0];
+  if (head !== undefined) w[0] = head.slice(head.lastIndexOf("/") + 1);
+  return w.join(" ");
+}
+
+/** Wrapper forms a prefix list cannot express: clustered flags (`-lc`) and versioned binaries. */
+const WRAPPER_PATTERNS: readonly RegExp[] = [
+  /^(?:sh|bash|zsh|dash|ksh|fish)(?: -\S+)* -[a-zA-Z]*c(?: |$)/,
+  /^python[\d.]*(?: -\S+)* -[a-zA-Z]*c/,
+  /^(?:node|bun)(?: -\S+)* (?:-e|-p|--eval|--print)(?:[ =]|$)/,
+  /^deno eval(?: |$)/,
+];
+
 export function isBannedCommand(command: string): boolean {
-  const cmd = command.trim();
-  return BANNED_COMMAND_PREFIXES.some((prefix) => matchesPrefix(cmd, prefix));
+  return commandSegments(command).some((segment) => {
+    const cmd = normalizeSegment(segment);
+    return (
+      BANNED_COMMAND_PREFIXES.some((prefix) => matchesPrefix(cmd, prefix)) ||
+      WRAPPER_PATTERNS.some((re) => re.test(cmd))
+    );
+  });
 }
 
 // End-anchored trailing output-discarding redirect: whitespace + optional fd
@@ -143,6 +221,43 @@ export function isBannedCommand(command: string): boolean {
 // `cmd 2>/dev/null >/dev/null` qualifies; redirects to real files, fd
 // redirects (2>&1), pipes, and chains never match.
 const _DEV_NULL_REDIRECT = /\s\d*>\s*\/dev\/null$/;
+
+/** Arguments that make an otherwise read-only safe-list command write or execute. */
+function hasMutatingArgs(command: string): boolean {
+  const w = words(command);
+  const [head, sub] = w;
+  const args = w.slice(1);
+  if (head === undefined) return false;
+  const guarded = ["find", "sort", "rg", "date", "uniq", "git"].includes(head);
+  // Brace expansion can synthesize a flag the checks below never see.
+  if (guarded && /\{[^}]*(?:,|\.\.)[^}]*\}/.test(command)) return true;
+  if (head === "find") return args.some((a) => /^-(?:delete|exec|execdir|ok|okdir|fprint0?|fprintf|fls)$/.test(a));
+  if (head === "sort") return args.some((a) => /^(?:-[a-zA-Z]*o|--o|--compress-program)/.test(a));
+  if (head === "rg") return args.some((a) => /^--(?:pre(?:=|$)|hostname-bin)/.test(a));
+  if (head === "date") return args.some((a) => /^(?:-s|--s)/.test(a) || /^\d/.test(a));
+  if (head === "uniq") return args.filter((a) => !a.startsWith("-")).length > 1;
+  if (head !== "git") return false;
+  const rest = w.slice(2);
+  if (rest.some((a) => /^--(?:out|ext-diff)/.test(a))) return true;
+  if (sub === "branch") {
+    const listing = /^(?:-a|-r|-v|-vv|--all|--remotes|--verbose|--list|--show-current|--contains|--merged|--no-merged|--sort=.*)$/;
+    const takesPattern = rest.some((a) => /^(?:--list|--contains|--merged|--no-merged)$/.test(a));
+    return rest.some((a) => (a.startsWith("-") ? !listing.test(a) : !takesPattern));
+  }
+  if (sub === "remote") {
+    const verb = rest.find((a) => !a.startsWith("-"));
+    return verb !== undefined && verb !== "show" && verb !== "get-url";
+  }
+  return false;
+}
+
+/** Drop redirects that write nothing to disk, so they don't count as shell control. */
+function stripHarmlessRedirects(command: string): string {
+  let cmd = command.trim();
+  const harmless = /\s(?:\d*>\s*\/dev\/null|2>&1)$/;
+  while (harmless.test(cmd)) cmd = cmd.replace(harmless, "").trimEnd();
+  return cmd;
+}
 
 export function isSafeCommand(command: string): boolean {
   let cmd = command.trim();
@@ -156,7 +271,7 @@ export function isSafeCommand(command: string): boolean {
   // program, so a multi-line command is a multi-line program, never safe-list
   // material (`git status \nevil` must not auto-approve the second line).
   if (/[|;&<>\n\r`$]/.test(cmd)) return false;
-  return SAFE_COMMANDS.some((prefix) => matchesPrefix(cmd, prefix));
+  return SAFE_COMMANDS.some((prefix) => matchesPrefix(cmd, prefix)) && !hasMutatingArgs(cmd);
 }
 
 /** True when a config rule resource would grant a banned interpreter/wrapper form. */
@@ -195,8 +310,49 @@ function ruleMatches(rule: PermissionRule, action: string, resource: string): bo
     return false;
   }
   if (rule.resource === undefined) return true;
-  if (action === COMMAND_ACTION) return matchesPrefix(resource, rule.resource);
-  return resourceMatches(rule.resource, resource);
+  if (action === COMMAND_ACTION) return commandRuleMatches(rule.effect, rule.resource, resource);
+  if (!PATH_ACTIONS.includes(action)) return resourceMatches(rule.resource, resource);
+  const path = posix.normalize(resource);
+  const scope = posix.normalize(rule.resource);
+  // Restrictive rules ignore case: the default macOS filesystem does too.
+  return rule.effect === "allow"
+    ? resourceMatches(scope, path)
+    : resourceMatches(scope.toLowerCase(), path.toLowerCase());
+}
+
+/**
+ * A prefix grant covers one command, never a chain riding behind it (an exact
+ * match still covers a chain the rule spells out). Deny and ask rules look at
+ * every command in the line.
+ */
+function commandRuleMatches(effect: PermissionRule["effect"], scope: string, command: string): boolean {
+  if (effect === "allow") {
+    if (command.trim() === scope.trim()) return true;
+    if (/[|;&<>\n\r`$]/.test(stripHarmlessRedirects(command))) return false;
+    return matchesPrefix(command, scope);
+  }
+  const wanted = scope.trim().replace(/\s+/g, " ");
+  return (
+    matchesPrefix(command, scope) ||
+    commandSegments(command).some((segment) => matchesPrefix(normalizeSegment(segment), wanted))
+  );
+}
+
+/** Actions whose resource is a workspace path. */
+const PATH_ACTIONS: readonly string[] = ["read_file", "write_file", "edit_file"];
+
+/**
+ * Harness state a tool call must never write: the grant and override stores
+ * (an agent could approve itself) and git internals (hooks execute).
+ */
+function isProtectedPath(resource: string): boolean {
+  const path = posix.normalize(resource).toLowerCase();
+  return (
+    path === ".shepherd/permissions.json" ||
+    path === ".shepherd/overrides.jsonl" ||
+    path === ".git" ||
+    path.startsWith(".git/")
+  );
 }
 
 /** Actions the "edits" auto mode approves without prompting (file-edit tools). */
@@ -280,6 +436,17 @@ export function evaluatePermission(
     };
   }
 
+  const writes = EDIT_ACTIONS.includes(action);
+  if (writes && isProtectedPath(resource)) {
+    return {
+      effect: "deny",
+      rule: { action, effect: "deny" },
+      feedback:
+        "this path holds harness permissions, override records or git internals — tool calls never write it. " +
+        "Ask the user to make the change themselves.",
+    };
+  }
+
   let decision: PermissionDecision | null = null;
   for (const rule of rules) {
     if (ruleMatches(rule, action, resource)) decision = applyRule(rule, ctx);
@@ -318,6 +485,13 @@ export function evaluatePermission(
         "command is not in the safe-command list (read-only inspection and repo test/typecheck commands) " +
         "and no config permission rule matched. Add an explicit allow rule in .shepherd.yaml to permit it.",
     };
+  }
+  // The config declares hooks, plugins and permission rules: changing it needs a yes.
+  if (writes && posix.normalize(resource).toLowerCase() === ".shepherd.yaml") {
+    if (ctx?.interactive !== true) {
+      return { effect: "ask", degradedTo: "deny", reason: "unattended" };
+    }
+    if (!modeAutoApproves(ctx.mode, action)) return { effect: "ask" };
   }
   // File tools default-allow; workspace confinement is enforced by src/tools path resolution.
   return { effect: "allow", rule: { action, effect: "allow" } };

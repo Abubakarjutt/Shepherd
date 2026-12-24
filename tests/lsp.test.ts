@@ -59,7 +59,6 @@ afterAll(() => rmSync(dir, { recursive: true, force: true }));
  * exit) is appended to the JSONL log named by SHEPHERD_LSP_LOG.
  */
 const FIXTURE_SOURCE = `
-import * as readline from "node:readline";
 import * as fs from "node:fs";
 
 const mode = process.argv[2] || "error";
@@ -72,7 +71,8 @@ function logEvent(obj) {
 }
 
 function send(obj) {
-  process.stdout.write(JSON.stringify(obj) + "\\n");
+  const body = JSON.stringify(obj);
+  process.stdout.write("Content-Length: " + Buffer.byteLength(body) + "\\r\\n\\r\\n" + body);
 }
 
 function pushDiagnostics(uri, diagnostics) {
@@ -118,8 +118,20 @@ function diagnosticsFor(uri) {
 
 logEvent({ event: "spawn", pid: process.pid, mode: mode, cwd: process.cwd() });
 
-const rl = readline.createInterface({ input: process.stdin, terminal: false });
-rl.on("line", (line) => {
+let inbox = Buffer.alloc(0);
+process.stdin.on("data", (chunk) => {
+  inbox = Buffer.concat([inbox, chunk]);
+  for (;;) {
+    const at = inbox.indexOf("\\r\\n\\r\\n");
+    if (at === -1) return;
+    const end = at + 4 + Number(/Content-Length: (\\d+)/.exec(inbox.subarray(0, at).toString())[1]);
+    if (inbox.length < end) return;
+    const body = inbox.subarray(at + 4, end).toString("utf8");
+    inbox = inbox.subarray(end);
+    handle(body);
+  }
+});
+function handle(line) {
   const trimmed = line.trim();
   if (trimmed === "") return;
   let msg;
@@ -158,7 +170,7 @@ rl.on("line", (line) => {
     logEvent({ event: "exit" });
     process.exit(0);
   }
-});
+}
 `;
 
 const fixturePath = join(dir, "fixture-lsp.mjs");

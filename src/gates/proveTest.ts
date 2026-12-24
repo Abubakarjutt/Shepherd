@@ -282,6 +282,7 @@ function isGateConfigFile(path: string): boolean {
   return (
     path === ".shepherd.yaml" ||
     path === ".shepherd.example.yaml" ||
+    path === "bunfig.toml" ||
     path.startsWith(".github/workflows/")
   );
 }
@@ -310,14 +311,41 @@ function parseTamperedFiles(nameStatus: string): string[] {
     if (trimmed === "") continue;
     const parts = trimmed.split("\t");
     const status = parts[0]?.charAt(0) ?? "";
-    const path = parts[parts.length - 1] ?? "";
-    if (isGateConfigFile(path)) {
-      tampered.push(path);
-      continue;
+    // A rename carries both names: moving a test out of the suite counts.
+    for (const path of parts.slice(1)) {
+      if (isGateConfigFile(path) || (isTestFile(path) && status !== "A")) {
+        tampered.push(path);
+        break;
+      }
     }
-    if (isTestFile(path) && status !== "A") tampered.push(path);
   }
   return tampered;
+}
+
+/** Rebuild a file's new side from a full-context diff. */
+function newSide(diff: string): string {
+  const body = diff.slice(diff.indexOf("\n@@"));
+  return body
+    .split("\n")
+    .filter((l) => l.startsWith(" ") || l.startsWith("+"))
+    .map((l) => l.slice(1))
+    .join("\n");
+}
+
+/** Canonical form of package.json's scripts; unparseable text never equals a parsed one. */
+function scriptsOf(text: string): string {
+  try {
+    const parsed = JSON.parse(text) as { scripts?: unknown };
+    return JSON.stringify(parsed.scripts ?? {});
+  } catch {
+    return `unparseable:${text}`;
+  }
+}
+
+/** Untracked, unignored files; empty outside a git repository. */
+export function untrackedFiles(cwd: string): string[] {
+  const proc = Bun.spawnSync(["git", "ls-files", "--others", "--exclude-standard"], { cwd, stderr: "ignore" });
+  return proc.exitCode === 0 ? proc.stdout.toString().split("\n").filter((p) => p !== "") : [];
 }
 
 /**
@@ -334,8 +362,20 @@ function parseTamperedFiles(nameStatus: string): string[] {
 export async function detectVerifierTampering(
   git: GitRunner,
   start: AttributionSnapshot,
+  untracked: readonly string[] = [],
 ): Promise<string[] | null> {
-  const diff = await git(["diff", "--name-status", start.headSha]);
+  const diff = await git(["diff", "--name-status", "-M", start.headSha]);
   if (diff.code !== 0) return null;
-  return parseTamperedFiles(diff.stdout);
+  const tampered = parseTamperedFiles(diff.stdout);
+  // Untracked files never appear in the diff: a new workflow or bunfig still counts.
+  tampered.push(...untracked.filter((path) => isGateConfigFile(path)));
+  // package.json scripts are what the gate commands run.
+  if (diff.stdout.split("\n").some((l) => l.endsWith("\tpackage.json"))) {
+    const before = await git(["show", `${start.headSha}:package.json`]);
+    const after = await git(["diff", "--unified=100000", start.headSha, "--", "package.json"]);
+    if (after.code !== 0 || (before.code === 0 && scriptsOf(before.stdout) !== scriptsOf(newSide(after.stdout)))) {
+      tampered.push("package.json");
+    }
+  }
+  return tampered;
 }

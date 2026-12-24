@@ -66,6 +66,8 @@ async function makeDiffRepo(): Promise<{ dir: string; baseSha: string }> {
   await git(dir, "config", "commit.gpgsign", "false");
 
   writeFileSync(join(dir, "a.txt"), "L1\nL2\nL3\nL4\nL5\n");
+  // Reports are build output: a committed one is rejected as author-supplied.
+  writeFileSync(join(dir, ".gitignore"), "coverage/\n");
   mkdirSync(join(dir, "coverage"), { recursive: true });
   writeFileSync(
     join(dir, "coverage", "lcov.info"),
@@ -204,6 +206,7 @@ test("zero coverable changed lines → vacuous pass, noted in details", async ()
   await git(dir, "config", "user.name", "Shepherd Test");
   await git(dir, "config", "commit.gpgsign", "false");
   writeFileSync(join(dir, "a.txt"), "L1\nL2\nL3\n");
+  writeFileSync(join(dir, ".gitignore"), "coverage/\n");
   mkdirSync(join(dir, "coverage"), { recursive: true });
   writeFileSync(
     join(dir, "coverage", "lcov.info"),
@@ -233,4 +236,25 @@ test("docker-style absolute lcov paths normalize to repo-relative", async () => 
   const ev = await stage(dir, "true", { minDiff: 40, baseRef: baseSha });
   expect(ev.status).toBe("pass");
   expect(ev.details?.diffPct).toBe(50);
+});
+test("a committed report the run did not rewrite is ignored", async () => {
+  const dir = makeDir("shepherd-cov-committed-");
+  await git(dir, "init", "-b", "main");
+  await git(dir, "config", "user.email", "shepherd@test.local");
+  await git(dir, "config", "user.name", "Shepherd Test");
+  await git(dir, "config", "commit.gpgsign", "false");
+  mkdirSync(join(dir, "coverage"), { recursive: true });
+  writeFileSync(join(dir, "coverage", "coverage-summary.json"), '{"total":{"lines":{"pct":100}}}');
+  await git(dir, "add", ".");
+  await git(dir, "commit", "-m", "forged");
+  await Bun.sleep(20);
+  const ev = await stage(dir, "true", { minOverall: 90 });
+  expect(ev.status).toBe("error");
+});
+
+test("a coverage table is read from its % Lines column, not the first one", async () => {
+  const dir = makeDir("shepherd-cov-table-");
+  const ev = await stage(dir, "printf 'File | %% Funcs | %% Lines |\\nAll files | 100.00 | 12.00 |\\n'", { minOverall: 90 });
+  expect(ev.status).toBe("fail");
+  expect(ev.details?.overall).toBe(12);
 });

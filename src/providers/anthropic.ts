@@ -51,7 +51,7 @@ export class AnthropicProvider implements Provider {
       options.client ??
       new Anthropic({
         ...(options.apiKey !== undefined ? { apiKey: options.apiKey } : {}),
-        ...(options.baseUrl !== undefined ? { baseUrl: options.baseUrl } : {}),
+        ...(options.baseUrl !== undefined ? { baseURL: options.baseUrl } : {}),
       });
   }
 

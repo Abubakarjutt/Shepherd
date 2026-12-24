@@ -252,7 +252,9 @@ async function verifyCompletion(
   }
   options.log("▶ verifying completion: running the configured gates");
   const run = await options.verifyGates();
-  if (run.configuredGates === 0) {
+  // The mandated stages (docs-conformance, spec-conformance) run even with no
+  // command gates configured, and their failures still count.
+  if (run.configuredGates === 0 && run.evidence.every((e) => e.status === "pass" || e.status === "skip")) {
     // Stated, not hidden: with no gates configured there is nothing to verify
     // against, and the output says so plainly instead of implying verification.
     options.log("verification: no gates configured — completion rests on the checklist alone (stated, not hidden)");
