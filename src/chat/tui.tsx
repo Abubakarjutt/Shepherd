@@ -96,7 +96,7 @@ import type { TurnStatus } from "../loop/step";
 import { ChatSession } from "./session";
 import type { BackgroundJobRegistry } from "./jobs";
 import type { NotifyFn } from "./notify";
-import { loadSkills, buildSkillMessage } from "./skills";
+import { loadSkills, buildSkillMessage, filterSkills } from "./skills";
 import type { Skill } from "./skills";
 import { loadCustomCommands, renderCustomCommand, resolveSlashInvocation } from "./commands";
 import type { CustomCommand } from "./commands";
@@ -275,7 +275,7 @@ const BUILTIN_HINTS: ReadonlyArray<[string, string]> = [
   ["/checkpoints", "list rewind checkpoints"],
   ["/rewind", "restore an earlier state"],
   ["/cost", "token usage + cost estimate"],
-  ["/skills", "list available skills"],
+  ["/skills", "search and choose a skill"],
   ["/remember", "remember a workspace fact"],
   ["/permissions", "show mode + rules"],
   ["/mode", "cycle or set permission mode"],
@@ -299,7 +299,7 @@ const HELP_TEXT =
   "  /checkpoints     list rewind checkpoints (captured before every turn)\n" +
   "  /rewind <n>      restore checkpoint n — history returns to that point\n" +
   "  /cost            token usage per model + dollar estimate (from the pricing: config — no built-in price table)\n" +
-  "  /skills          list skills (builtin, workspace, Claude Code ~/.claude/skills)\n" +
+  "  /skills [text]   search the skills and choose one\n" +
   "  /remember        show workspace memory (.shepherd/memory.md)\n" +
   "  /remember <fact> append a dated fact — injected into every session\n" +
   "  /permissions     show permission mode + active rules\n" +
@@ -697,6 +697,33 @@ export interface ChatAppProps {
   stallLimit?: number;
 }
 
+function SkillPicker({ query, index, skills, color }: { query: string; index: number; skills: Skill[]; color: string | undefined }) {
+  const matches = filterSkills(skills, query);
+  const { start, end } = pickerWindow(index, matches.length);
+  return (
+    <Decision color={color}>
+      <Text bold>
+        Search skills: {query}
+        <Text dimColor>
+          {"   "}
+          {matches.length} of {skills.length}
+        </Text>
+      </Text>
+      <Box flexDirection="column" marginTop={1}>
+        {matches.length === 0 && <Text dimColor>No skill matches.</Text>}
+        {matches.slice(start, end).map((s, i) => (
+          <Text key={s.name} wrap="truncate-end" bold={start + i === index} dimColor={start + i !== index}>
+            {start + i === index ? "❯" : " "} {`/${s.name}`.padEnd(28)} {s.description.replace(/\s+/g, " ")}
+          </Text>
+        ))}
+      </Box>
+      <Box marginTop={1}>
+        <Text dimColor>Type to filter, ↑↓ to move, Enter to choose, Esc to close.</Text>
+      </Box>
+    </Decision>
+  );
+}
+
 /** One line of the work log: what ran, and whether it verified anything. */
 function ToolRow({ item, palette, width }: { item: ViewItem; palette: ThemePalette; width: number }) {
   const mark = item.ok === undefined ? "ran" : toolMark(item.tool ?? "", item.text, item.ok);
@@ -903,6 +930,8 @@ export function ChatApp({
 
   // The open /model picker; null when closed.
   const [picker, setPicker] = useState<{ choices: ModelChoice[]; index: number } | null>(null);
+  // The open /skills picker; null when closed.
+  const [skillPick, setSkillPick] = useState<{ query: string; index: number } | null>(null);
   // A chosen model that needs a server restart, awaiting yes or no.
   const [restart, setRestart] = useState<ModelChoice | null>(null);
   // The model a server is loading right now; no turns until it is up.
@@ -1569,25 +1598,14 @@ export function ChatApp({
       return;
     }
 
-    // /skills — list skills from every source (builtin, workspace, Claude Code)
-    if (text === "/skills") {
+    // /skills — a searchable picker over every source; choosing one fills the input
+    if (text === "/skills" || text.startsWith("/skills ")) {
       if (skills.length === 0) {
         setItems((prev) => [
           ...prev,
           nextItem("system", "no skills found — add markdown to .shepherd/skills/ or install Claude Code skills"),
         ]);
-      } else {
-        const lines = skills.map(
-          (s) => `  ${`/${s.name}`.padEnd(16)}[${s.source}] ${truncate(s.description, 52)}`,
-        );
-        setItems((prev) => [
-          ...prev,
-          nextItem(
-            "system",
-            `${skills.length} skills — invoke with /<name> args, or the agent loads relevant ones via use_skill:\n${lines.join("\n")}`,
-          ),
-        ]);
-      }
+      } else setSkillPick({ query: text.slice("/skills".length).trim(), index: 0 });
       return;
     }
 
@@ -1982,6 +2000,25 @@ export function ChatApp({
       } else if (input === "n" || input === "N" || key.escape) setRestart(null);
       return;
     }
+    // The skill picker: typing filters, Enter puts the command in the input.
+    if (skillPick !== null) {
+      const typed = key.ctrl || key.meta || key.tab || key.return ? "" : input.replace(/[\r\n\t]+/g, "");
+      const query = key.backspace || key.delete ? skillPick.query.slice(0, -1) : `${skillPick.query}${key.upArrow || key.downArrow || key.escape ? "" : typed}`;
+      const matches = filterSkills(skills, query);
+      const index = query === skillPick.query ? skillPick.index : 0;
+      if (key.escape) setSkillPick(null);
+      else if (key.return || /[\r\n]/.test(input)) {
+        const chosen = matches[index];
+        if (chosen !== undefined) {
+          setSkillPick(null);
+          setValue(`/${chosen.name} `);
+        }
+      } else if (key.upArrow || key.downArrow) {
+        const step = key.upArrow ? -1 : 1;
+        if (matches.length > 0) setSkillPick({ query, index: (index + step + matches.length) % matches.length });
+      } else setSkillPick({ query, index });
+      return;
+    }
     // The model picker takes every key until a model is chosen or it is closed.
     if (picker !== null) {
       const { choices, index } = picker;
@@ -2166,7 +2203,7 @@ export function ChatApp({
   // restores the shell cursor automatically on unmount). Otherwise the caret
   // accounts for everything drawn above the input: the busy block, the C2
   // checklist, the C3 attachment indicator, a pending question and the rule.
-  if (pending === null && picker === null && restart === null) {
+  if (pending === null && picker === null && restart === null && skillPick === null) {
     let above = 1; // the rule over the input; the status line sits below it
     above += todoPanelLines(todos); // C2: checklist panel rows — visible idle or busy
     above += attachmentIndicatorLines(attachments.length); // C3: indicator rows — idle or busy
@@ -2317,6 +2354,9 @@ export function ChatApp({
           </Box>
         </Decision>
       )}
+      {skillPick !== null && pending === null && (
+        <SkillPicker query={skillPick.query} index={skillPick.index} skills={skills} color={palette.accent} />
+      )}
       {restart !== null && pending === null && (
         <Decision color={palette.warn}>
           <Text bold>Restart {restart.provider} with {restart.model}?</Text>
@@ -2384,7 +2424,7 @@ export function ChatApp({
       {/* C1: the input stays visible during a turn — Esc interrupts, typed text steers.
           It also stays visible during a question (the user types an answer). Only an
           approval prompt hides it. */}
-      {pending === null && picker === null && restart === null && (
+      {pending === null && picker === null && restart === null && skillPick === null && (
         <Box paddingX={1}>
           <Text bold>
             {PROMPT}
@@ -2397,7 +2437,7 @@ export function ChatApp({
           </Box>
         </Box>
       )}
-      {pending === null && picker === null && restart === null && (
+      {pending === null && picker === null && restart === null && skillPick === null && (
         <Box paddingX={1}>
           <Text dimColor>{ruleLine}</Text>
         </Box>

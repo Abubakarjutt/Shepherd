@@ -4,7 +4,7 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { loadSkills } from "../src/chat/skills";
+import { filterSkills, loadSkills } from "../src/chat/skills";
 
 const put = (file: string, text: string): void => {
   mkdirSync(dirname(file), { recursive: true });
@@ -40,4 +40,13 @@ test("loads Codex and enabled plugin skills without replacing your own", () => {
   for (const absent of ["from-disabled", "old-version", "quiet-skill"]) expect(names).not.toContain(absent);
   expect(skills.find((s) => s.name === "mine")?.content).toBe("my copy");
   expect(skills.find((s) => s.name === "review")?.source).toBe("builtin");
+});
+
+test("the skill search needs every word, and ranks name matches first", () => {
+  const make = (name: string, description: string) => ({ name, description, content: "c", path: name, source: "builtin" as const });
+  const all = [make("review", "look at a diff"), make("pdf", "read and review PDF files"), make("plan", "plan work")];
+  expect(filterSkills(all, "review").map((s) => s.name)).toEqual(["review", "pdf"]);
+  expect(filterSkills(all, "PDF read").map((s) => s.name)).toEqual(["pdf"]);
+  expect(filterSkills(all, "").length).toBe(3);
+  expect(filterSkills(all, "zzz")).toEqual([]);
 });
