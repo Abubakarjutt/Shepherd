@@ -123,14 +123,14 @@ Machine-readable: exit codes + structured JSON stdout, posted as GitHub check `s
 - Gate failure evidence is injected as `feedback_message` / `additional_contexts` (Codex/Crush pattern) → model fixes code in the sandbox → gates re-run.
 - Bounded: `max_fix_iterations` (default 3) + StopWhen-style guards: repeated-identical-tool-call detection (window 10 / repeats 5), token budget, wall-clock timeout.
 - The authoritative terminal event is `GateVerdict`, not RunComplete. Child sessions per fix run are **not built**.
-- The loop edits the runner's workspace and does **not** commit or push: in CI a credited fix is not yet part of the PR head.
+- The loop edits the runner's workspace and does **not** commit or push, so a successful fix ends `needs-human`, never `pass`.
 - Permission denials feed back as `CorrectedError`-style typed feedback instead of killing the turn.
 - Exhausted fix loop → verdict `fail` with full evidence. Never silently passes.
 
 ## 6. Permissions & sandbox (untrusted PR code)
 
 - **CI:** the Actions runner is an ephemeral VM; with `sandbox: docker` gate commands run with the network off (a registry allowlist is **not built**) and agent commands follow the config's permission rules, never interactive approval.
-- **Config trust:** change specs load from the base ref, but `.shepherd.yaml` is read from the PR checkout, so a PR can change its own gates. Loading config from the base ref is **not built**.
+- **Config trust:** change specs and `.shepherd.yaml` load from the base ref, so a PR cannot change its own gate config. Its tests, scripts and workflow file are still its own.
 - **Local/dev:** Docker container sandbox or Seatbelt (macOS). bubblewrap+seccomp (Linux) is **not built**; `local` mode does not isolate the network.
 - **Unattended degradation:** `ask` → `deny` (OpenCode). No interactive approval exists in CI by design.
 - **Banned-prefix rails:** no blanket interpreter rules (`bash -c`, `sh`, `deno eval`, …) — Codex `BANNED_PREFIX_SUGGESTIONS`.

@@ -19,6 +19,10 @@ import type { GateVerdict, OverrideRecord, SessionEvent } from "../src/types";
 const repoRoot = join(import.meta.dir, "..");
 const tempDirs: string[] = [];
 
+// Spawned gates inherit this environment. A base ref or spec belonging to the
+// repo under test (the suite itself runs inside a gate) means nothing in a fixture.
+for (const name of ["SHEPHERD_BASE_SHA", "SHEPHERD_BASE_REF", "SHEPHERD_SPEC"]) delete process.env[name];
+
 function makeRepo(configYaml: string): { dir: string; configPath: string } {
   const dir = mkdtempSync(join(tmpdir(), "shepherd-cli-"));
   tempDirs.push(dir);
@@ -736,6 +740,9 @@ test("override records a valid downgrade: JSON on stdout, JSONL record on disk",
 test("fail verdict + recorded override → gate exits 0, override surfaced on the verdict", async () => {
   const { dir, configPath } = await makeGitRepo();
   writeFileSync(configPath, APPROVERS_CONFIG);
+  // The gate reads the config from the base ref, so the approvers must be committed.
+  await git(dir, "add", ".shepherd.yaml");
+  await git(dir, "commit", "-qm", "approvers");
   const failed = await runGate(dir, configPath);
   expect(failed.exitCode).toBe(EXIT_CODES.fail);
 

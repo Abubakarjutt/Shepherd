@@ -638,10 +638,10 @@ function verdictStub(verdict: GateVerdict["verdict"] = "pass"): GateVerdict {
   };
 }
 
-test("routeFixVerdict: fixed with attribution changed stays pass", () => {
+test("routeFixVerdict: a fix is never a pass — the edits are not committed", () => {
   const routed = routeFixVerdict(verdictStub(), { status: "fixed", iterations: 1, attribution: "changed", finalEvidence: [] });
-  expect(routed.verdict).toBe("pass");
-  expect(routed.reason).toBeUndefined();
+  expect(routed.verdict).toBe("needs-human");
+  expect(routed.reason).toContain("commit them");
 });
 
 test("routeFixVerdict: fixed with attribution unknown fails closed to needs-human", () => {
