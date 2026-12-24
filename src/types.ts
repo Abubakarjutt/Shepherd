@@ -328,7 +328,12 @@ export interface ProviderEntryConfig {
   kind?: "anthropic" | "openai";
   model?: string;
   contextWindow?: number;
+  /** How hard a reasoning model thinks (openai kind); unset = the server's default. */
+  reasoningEffort?: ReasoningEffort;
 }
+
+export const REASONING_EFFORTS = ["low", "medium", "high", "xhigh"] as const;
+export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
 
 /**
  * C8: one `pricing` entry — USD per million tokens for ONE model id, the ONLY

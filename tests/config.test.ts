@@ -485,7 +485,7 @@ test("dogfood .shepherd.yaml loads with the local Splash provider (chat surface;
   const c = loadConfig(join(import.meta.dir, "..", ".shepherd.yaml"));
   expect(c.defaultProvider).toBe("splash");
   expect(c.defaultModel).toBe("local/glimmer");
-  expect(c.providers.splash).toEqual({ kind: "openai", baseUrl: "http://localhost:8001/v1" });
+  expect(c.providers.splash).toEqual({ kind: "openai", baseUrl: "http://localhost:8001/v1", reasoningEffort: "medium" });
   expect(c.enforcement).toBe("report-only");
 });
 

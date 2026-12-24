@@ -26,6 +26,7 @@ providers:
   splash:
     kind: openai
     baseUrl: "http://localhost:8001/v1"
+    reasoningEffort: medium
   ollama:
     kind: openai
     baseUrl: "http://localhost:11434/v1"

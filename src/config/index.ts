@@ -1,3 +1,4 @@
+import { REASONING_EFFORTS } from "../types";
 /**
  * Shepherd config loader — `.shepherd.yaml`, parsed with Bun's native YAML
  * and validated STRICTLY: a gate tool must not let a typo silently disable
@@ -92,7 +93,7 @@ const TASK_KEYS = new Set(["maxTurns", "tokenBudget", "wallClockTimeoutMs", "sta
 const DOCS_KEYS = new Set(["enabled", "dir", "require"]);
 const FANOUT_KEYS = new Set(["perTurn"]);
 const PERMISSION_KEYS = new Set(["action", "resource", "effect", "local"]);
-const PROVIDER_KEYS = new Set(["apiKeyEnv", "baseUrl", "kind", "model", "contextWindow"]);
+const PROVIDER_KEYS = new Set(["apiKeyEnv", "baseUrl", "kind", "model", "contextWindow", "reasoningEffort"]);
 /** C8: closed pricing record per model id — USD per million tokens. */
 const PRICING_KEYS = new Set(["inputPerMTok", "outputPerMTok", "cacheReadPerMTok", "cacheWritePerMTok"]);
 const MCP_SERVER_KEYS = new Set(["command", "args", "env", "timeoutMs", "enabled"]);
@@ -902,7 +903,13 @@ export function validateConfig(raw: Record<string, unknown>, path = "<config>"):
       if (contextWindow !== undefined && !Number.isInteger(contextWindow)) {
         throw new ConfigError(`${p}: contextWindow must be an integer token count (got ${contextWindow})`);
       }
+      const effortText = optString(rec, "reasoningEffort", p);
+      const reasoningEffort = REASONING_EFFORTS.find((e) => e === effortText);
+      if (effortText !== undefined && reasoningEffort === undefined) {
+        throw new ConfigError(`${p}: reasoningEffort must be one of ${REASONING_EFFORTS.join(", ")} (got "${effortText}")`);
+      }
       out[name] = {};
+      if (reasoningEffort !== undefined) out[name].reasoningEffort = reasoningEffort;
       if (apiKeyEnv !== undefined) out[name].apiKeyEnv = apiKeyEnv;
       if (baseUrl !== undefined) out[name].baseUrl = baseUrl;
       if (kind !== undefined) out[name].kind = kind as "anthropic" | "openai";

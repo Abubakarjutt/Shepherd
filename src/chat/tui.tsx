@@ -127,6 +127,7 @@ import { MARK_GLYPHS, statusLine as fitStatusLine, toolLine, toolMark, truncateE
 import pkg from "../../package.json";
 import { modelListing, pickModel, type ProviderModels } from "./models";
 import type { ServedModel } from "../providers/discovery";
+import { REASONING_EFFORTS, type ReasoningEffort } from "../types";
 import { handleThemeCommand, resolveTheme, DEFAULT_THEME } from "./theme";
 import type { ThemeName, ThemePalette } from "./theme";
 
@@ -151,7 +152,9 @@ export interface ProviderCatalogEntry {
   /** Asks the server what it serves (OpenAI-compatible providers only). */
   listModels?: () => Promise<ServedModel[]>;
   /** A provider for any served model (OpenAI-compatible providers only). */
-  withModel?: (model: string) => Provider;
+  withModel?: (model: string, effort?: ReasoningEffort) => Provider;
+  /** The configured reasoning effort, when there is one. */
+  reasoningEffort?: ReasoningEffort;
 }
 
 export interface ChatLaunchOptions {
@@ -261,6 +264,8 @@ const BUILTIN_HINTS: ReadonlyArray<[string, string]> = [
   ["/help", "show commands"],
   ["/attach", "queue an image for the next message"],
   ["/model", "list or switch models"],
+  ["/think", "show or set how hard the model thinks"],
+  ["/context", "show or set the context window"],
   ["/resume", "list saved sessions"],
   ["/fork", "branch this conversation"],
   ["/checkpoints", "list rewind checkpoints"],
@@ -282,6 +287,8 @@ const HELP_TEXT =
   "  /attach <path>   queue an image (png/jpg/jpeg/gif/webp, ≤5 MiB) for the next message\n" +
   "  /model           list the models each provider serves right now\n" +
   "  /model <n|name>  switch model or provider mid-conversation\n" +
+  "  /think [level]   show or set reasoning effort: low, medium, high, xhigh, default\n" +
+  "  /context [n]     show or set the context window in tokens (e.g. 128k)\n" +
   "  /resume          list saved sessions\n" +
   "  /resume <n|id>   resume a saved session (number from /resume, or session id)\n" +
   "  /fork            branch the conversation into a new session (history copied; the parent stays untouched)\n" +
@@ -431,6 +438,14 @@ export function busyBlockLines(parts: readonly string[], cols: number): number {
     total += wrapAnsi(part, innerWidth, { trim: false, hard: true }).split("\n").length;
   }
   return total;
+}
+
+/** `131072` or `128k`; undefined when it is not a usable window size. */
+export function parseTokenCount(text: string): number | undefined {
+  const match = /^(\d+)(k?)$/i.exec(text);
+  if (match === null) return undefined;
+  const tokens = Number(match[1]) * (match[2] === "" ? 1 : 1000);
+  return tokens >= 1000 && Number.isSafeInteger(tokens) ? tokens : undefined;
 }
 
 export function questionHint(question: { options?: readonly string[] | undefined }): string {
@@ -812,7 +827,7 @@ export function ChatApp({
   const [elapsed, setElapsed] = useState(0);
   const pendingResolve = useRef<((ok: boolean) => void) | null>(null);
   const pendingQuestionResolve = useRef<((answer: string) => void) | null>(null);
-  const turnEvents = useRef<SessionEvent[]>([]);
+  const openTool = useRef<ViewItem | null>(null);
   const resumeList = useRef<SessionSummary[]>([]);
   const busyStart = useRef(0);
   // chat-auto-continue: the settled status of the most recent turn — null until
@@ -872,6 +887,16 @@ export function ChatApp({
     });
   }, [value, busy, pendingQuestion, cwd]);
 
+  // /think's override for this run; undefined = each provider's configured effort.
+  const effortRef = useRef<ReasoningEffort | undefined>(undefined);
+  const [windowVersion, setWindowVersion] = useState(0);
+  /** Applies a provider and window to this session and the ones made after it. */
+  const useProvider = (entry: ProviderCatalogEntry, provider: Provider, contextWindow: number | undefined): void => {
+    session.setProvider(provider, contextWindow);
+    setWindowVersion((v) => v + 1);
+    onProviderSwitch?.({ ...entry, provider, ...(contextWindow !== undefined ? { contextWindow } : {}) });
+  };
+
   // A configured model the server no longer serves would only fail at the first
   // message, as a bare 404: say so up front.
   useEffect(() => {
@@ -879,6 +904,11 @@ export function ChatApp({
     const model = initialSession.model;
     void entry?.listModels?.().then(
       (served) => {
+        // The server knows the model's real window; a configured one still wins.
+        const window = served.find((m) => m.id === model)?.contextWindow;
+        if (window !== undefined && entry?.provider !== undefined && entry.contextWindow === undefined) {
+          useProvider(entry, entry.provider, window);
+        }
         if (served.length === 0 || served.some((m) => m.id === model)) return;
         setItems((prev) => [
           ...prev,
@@ -905,11 +935,25 @@ export function ChatApp({
         setPendingQuestion(request);
       });
     bridge.onEvent = (event) => {
-      turnEvents.current.push(event);
-      if (event.type === "model.step") setStatus("thinking…");
-      else if (event.type === "tool.call") {
+      if (event.type === "model.step") {
+        setStatus("thinking…");
+        setThinkingText("");
+      } else if (event.type === "tool.call") {
+        openTool.current = { ...nextItem("tool", event.inputSummary ?? ""), tool: event.tool };
         setStatus(toolLine(event.tool, event.inputSummary ?? "", 60));
-      } else if (event.type === "tool.result") setStatus(`${event.tool} ${event.ok ? "done" : "failed"}`);
+      } else if (event.type === "tool.result") {
+        setStatus(`${event.tool} ${event.ok ? "done" : "failed"}`);
+        // Printed as it finishes. No open call = rejected before it started.
+        const call = openTool.current;
+        const row =
+          call !== null
+            ? { ...call, ok: event.ok }
+            : event.ok
+              ? null
+              : { ...nextItem("tool", "rejected"), tool: event.tool, ok: false };
+        openTool.current = null;
+        if (row !== null) setItems((prev) => [...prev, row]);
+      }
       else if (event.type === "session.compact") {
         setStatus(
           event.mode === "clear"
@@ -1032,7 +1076,7 @@ export function ChatApp({
 
   // Live context usage for the rail. Streaming deltas don't touch history, so
   // keying the memo on the history length keeps per-frame renders cheap.
-  const usage = useMemo(() => session.contextUsage(), [session, session.messages.length]);
+  const usage = useMemo(() => session.contextUsage(), [session, session.messages.length, windowVersion]);
 
   // C2: the session's todo checklist for the live panel — same memo pattern as
   // the rail's context usage, so no event seam is needed: /clear empties the
@@ -1061,7 +1105,7 @@ export function ChatApp({
       setStreamText("");
       setThinkingText("");
       setInterruptPending(false);
-      turnEvents.current = [];
+        openTool.current = null;
       if (echo) {
         // The person's own turn starts a fresh stall allowance.
         continueStalls.current = 0;
@@ -1073,7 +1117,7 @@ export function ChatApp({
           sendText,
           (t) => setStreamText((prev) => prev + t),
           // C1: live thinking display — deltas accumulate for the dim, capped busy-area render.
-          (t) => setThinkingText((prev) => prev + t),
+          (t) => setThinkingText((prev) => (prev + t).slice(-4000)),
           // C3: queued image attachments ride ahead of the send text (undefined → plain string).
           attachmentsToSend,
           mentionSource,
@@ -1083,19 +1127,9 @@ export function ChatApp({
         // busy flips false in the finally below) always sees the fresh status.
         lastTurnStatus.current = result.status;
         const additions: ViewItem[] = [];
-        // Tool attempts made during the turn (call + result pairs), separated by blank lines.
-        let openTool: ViewItem | null = null;
-        for (const event of turnEvents.current) {
-          if (event.type === "tool.call") {
-            openTool = { ...nextItem("tool", event.inputSummary ?? ""), tool: event.tool };
-            additions.push(openTool);
-          } else if (event.type === "tool.result") {
-            if (openTool !== null) openTool.ok = event.ok;
-            // Rejected before it started (bad input, unknown tool): still logged.
-            else if (!event.ok) additions.push({ ...nextItem("tool", "rejected"), tool: event.tool, ok: false });
-            openTool = null;
-          }
-        }
+        // A call that never reported a result (interrupted) is still logged.
+        if (openTool.current !== null) additions.push(openTool.current);
+        openTool.current = null;
         const reply = result.replyText; // compaction-immune — history indices may have shifted mid-turn
         if (reply !== "") additions.push(nextItem("assistant", reply));
         else {
@@ -1218,7 +1252,7 @@ export function ChatApp({
     }
     if (text === "/clear") {
       session.reset();
-      turnEvents.current = [];
+        openTool.current = null;
       setAttachments([]); // C3: a new conversation carries no queued images
       setItems([nextItem("system", "conversation cleared")]);
       return;
@@ -1240,17 +1274,64 @@ export function ChatApp({
         }
         const { choice } = picked;
         const entry = catalog.find((e) => e.name === choice.provider);
-        const provider = entry?.withModel?.(choice.model) ?? entry?.provider;
+        const provider = entry?.withModel?.(choice.model, effortRef.current) ?? entry?.provider;
         if (entry === undefined || provider === undefined) {
           note(`provider "${choice.provider}" unavailable: ${entry?.note ?? "resolution failed"}`);
           return;
         }
-        const contextWindow = choice.contextWindow ?? entry.contextWindow;
-        session.setProvider(provider, contextWindow);
+        // The configured window describes the configured model; others use the server's.
+        const configured = choice.model === entry.model ? entry.contextWindow : undefined;
+        useProvider(entry, provider, configured ?? choice.contextWindow ?? entry.contextWindow);
         setCurrentKey(entry.name);
-        onProviderSwitch?.({ ...entry, provider, ...(contextWindow !== undefined ? { contextWindow } : {}) });
         note(`switched to ${entry.name} (${provider.model})`);
       });
+      return;
+    }
+
+    // /think — how hard a reasoning model thinks, for this run
+    if (text === "/think" || text.startsWith("/think ")) {
+      const arg = text.slice("/think".length).trim();
+      const note = (message: string): void => setItems((prev) => [...prev, nextItem("system", message)]);
+      const entry = catalog.find((e) => e.name === currentKey);
+      if (entry?.withModel === undefined) {
+        note(`/think is not available for ${currentKey} — only OpenAI-compatible providers take a level`);
+        return;
+      }
+      const effort = REASONING_EFFORTS.find((e) => e === arg);
+      if (arg !== "" && arg !== "default" && effort === undefined) {
+        note(`usage: /think ${REASONING_EFFORTS.join("|")}|default`);
+        return;
+      }
+      if (arg !== "") {
+        effortRef.current = effort;
+        const { window } = session.contextUsage();
+        useProvider(entry, entry.withModel(session.model, effort), window);
+      }
+      const active = effortRef.current ?? entry.reasoningEffort;
+      note(`thinking: ${active ?? "the server's default"}`);
+      return;
+    }
+
+    // /context — the window the meter and compaction are measured against
+    if (text === "/context" || text.startsWith("/context ")) {
+      const arg = text.slice("/context".length).trim();
+      const note = (message: string): void => setItems((prev) => [...prev, nextItem("system", message)]);
+      if (arg !== "") {
+        const tokens = parseTokenCount(arg);
+        const entry = catalog.find((e) => e.name === currentKey);
+        if (tokens === undefined) {
+          note("usage: /context <tokens>, for example /context 131072 or /context 128k");
+          return;
+        }
+        session.setContextWindow(tokens);
+        setWindowVersion((v) => v + 1);
+        if (entry?.provider !== undefined) {
+          const provider = entry.withModel?.(session.model, effortRef.current) ?? entry.provider;
+          onProviderSwitch?.({ ...entry, provider, contextWindow: tokens });
+        }
+      }
+      const usage = session.contextUsage();
+      note(`context window: ${usage.window} tokens, ${Math.round(usage.fraction * 100)}% used`);
       return;
     }
 
@@ -1966,6 +2047,11 @@ export function ChatApp({
   // C1 busy-block content — computed ONCE so the caret-height math and the
   // render below use identical strings (identical wrap model, identical rows).
   const statusLine = waiting ? "" : `${SPINNER[spin] ?? "⠋"} ${status ?? "working…"}${elapsed > 0 ? ` ${elapsed}s` : ""}`;
+  // The last few ROWS of reasoning: one long paragraph must not fill the screen.
+  const thinkingTail =
+    thinkingText === ""
+      ? ""
+      : tailLines(wrapAnsi(thinkingText.trimEnd(), Math.max(1, cols - 4), { trim: false, hard: true }), THINKING_MAX_LINES);
   const queuedCount = session.queuedSteering;
   const controlIndicator =
     interruptPending || queuedCount > 0
@@ -1992,7 +2078,7 @@ export function ChatApp({
     if (pendingQuestion !== null) above += questionPanelRows(pendingQuestion, cols);
     if (busy) {
       above += busyBlockLines(
-        [thinkingText !== "" ? tailLines(thinkingText, THINKING_MAX_LINES) : "", streamText, statusLine, controlIndicator],
+        [thinkingTail, streamText, statusLine, controlIndicator],
         cols - 2,
       );
     }
@@ -2054,7 +2140,7 @@ export function ChatApp({
       {busy && (
         <Box flexDirection="column" paddingLeft={3} paddingRight={1}>
           {/* C1: live thinking display — dim, capped to the last THINKING_MAX_LINES lines. */}
-          {thinkingText !== "" && <Text dimColor>{tailLines(thinkingText, THINKING_MAX_LINES)}</Text>}
+          {thinkingTail !== "" && <Text dimColor>{thinkingTail}</Text>}
           {streamText !== "" && <Text>{streamText}</Text>}
           {!waiting && (
             <Text>
