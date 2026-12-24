@@ -138,11 +138,24 @@ export function isBannedCommand(command: string): boolean {
   return BANNED_COMMAND_PREFIXES.some((prefix) => matchesPrefix(cmd, prefix));
 }
 
+// End-anchored trailing output-discarding redirect: whitespace + optional fd
+// digit + > + the exact /dev/null target. Repeatedly stripped so
+// `cmd 2>/dev/null >/dev/null` qualifies; redirects to real files, fd
+// redirects (2>&1), pipes, and chains never match.
+const _DEV_NULL_REDIRECT = /\s\d*>\s*\/dev\/null$/;
+
 export function isSafeCommand(command: string): boolean {
-  const cmd = command.trim();
+  let cmd = command.trim();
+  // Output-discarding redirects to /dev/null write nothing anywhere and pipe
+  // nothing: strip them so harmless forms like `git status 2>/dev/null` stay
+  // safe-list material. The stripped remainder still faces every check below.
+  while (_DEV_NULL_REDIRECT.test(cmd)) cmd = cmd.replace(_DEV_NULL_REDIRECT, "").trimEnd();
   // Shell metacharacters turn a "safe" head word into an arbitrary pipeline —
-  // conservative denial keeps the auto-approval list trustworthy.
-  if (/[|;&<>`$]/.test(cmd)) return false;
+  // conservative denial keeps the auto-approval list trustworthy. Newline and
+  // carriage return join the set: run_command executes the string as a shell
+  // program, so a multi-line command is a multi-line program, never safe-list
+  // material (`git status \nevil` must not auto-approve the second line).
+  if (/[|;&<>\n\r`$]/.test(cmd)) return false;
   return SAFE_COMMANDS.some((prefix) => matchesPrefix(cmd, prefix));
 }
 
