@@ -167,7 +167,7 @@ shepherd gate                   # runs the gates, prints the verdict
   row (`·` ran, `✓` verified, `✗` failed or rejected), and approvals and questions sit behind a
   left bar just above the input, ring the terminal bell and stop the spinner while they wait. The input sits between two rules with one status line under it: context use (amber,
   then red as compaction nears), tokens sent (↑) and received (↓) this session, permission mode, provider and model, working directory. Turns
-  animate a braille spinner with elapsed seconds. Typing a slash command surfaces matching hints, and Tab completes
+  animate a braille spinner with elapsed seconds. Tool rows print as each call finishes, and the model's reasoning shows dim while it thinks. Typing a slash command surfaces matching hints, and Tab completes
   the first one; typing `@` surfaces file-path hints, and Tab completes the path. The typing
   caret is drawn at the insertion point — like a real terminal — so
   you always see where the next character lands, even as a long line wraps or hints stack up.
@@ -198,7 +198,9 @@ shepherd gate                   # runs the gates, prints the verdict
 Slash commands: `/help`, `/model` (lists the models each provider serves right now, numbered —
 OpenAI-compatible servers such as Ollama, Splash and oMLX are asked via `GET {baseUrl}/models`;
 `/model <number|model|provider>` hot-swaps mid-session, and chat warns at startup when the
-configured model is not served), `/resume` (list saved sessions; `/resume <n|id>`
+configured model is not served), `/think low|medium|high|xhigh|default` (reasoning effort for OpenAI-compatible providers;
+`reasoningEffort:` under a provider sets it permanently), `/context <tokens>` (override the
+context window, otherwise `contextWindow:` or what the server reports), `/resume` (list saved sessions; `/resume <n|id>`
 continues one), `/fork` (branch the conversation into a new session — history copied,
 parent untouched), `/checkpoints` (list rewind checkpoints), `/rewind <n>` (restore
 checkpoint n), `/cost` (this session's token usage + estimate), `/skills`,

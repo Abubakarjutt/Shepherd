@@ -44,8 +44,8 @@ export interface ProviderStepOptions {
    * C1 live thinking display: providers emit THINKING deltas as they stream
    * (Anthropic `contentBlockDelta.thinking_delta`). Display-only — the TUI
    * renders them dim in the busy area; thinking is never persisted (the
-   * session strips thinking blocks from history). The OpenAI wire protocol
-   * has no equivalent, so that adapter never calls this. Optional: providers
+   * session strips thinking blocks from history). The OpenAI adapter calls it
+   * for `reasoning_content` / `reasoning` deltas. Optional: providers
    * must behave identically without it.
    */
   onThinking?: (text: string) => void;

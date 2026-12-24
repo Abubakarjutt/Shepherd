@@ -560,6 +560,11 @@ export class ChatSession {
     this.contextWindow = contextWindow ?? DEFAULT_CONTEXT_WINDOW;
   }
 
+  /** The window the context meter and compaction are measured against. */
+  setContextWindow(tokens: number): void {
+    this.contextWindow = tokens;
+  }
+
   /** Shift+Tab auto mode: hot-swap the permission mode (TUI cycles default → edits → plan → bypass). */
   setMode(mode: PermissionMode): void {
     this.currentMode = mode;

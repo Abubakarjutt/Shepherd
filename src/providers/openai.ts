@@ -32,6 +32,8 @@ export const DEFAULT_MAX_TOKENS = 16_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 600_000;
 
 export interface OpenAICompatProviderOptions {
+  /** Sent as `reasoning_effort`; unset leaves the server\'s default. */
+  reasoningEffort?: string;
   /** Model id exactly as the server lists it (GET {baseUrl}/models) — e.g.
    *  "Qwen4-35B-A3B-oQ3e-mtp". Required: there is no universal default. */
   model: string;
@@ -382,7 +384,12 @@ interface StreamAccumulator {
  * Malformed data lines fail loudly — a silently-skipped chunk would corrupt
  * the synthesized message.
  */
-function ingestSseLine(line: string, acc: StreamAccumulator, onDelta: (text: string) => void): void {
+function ingestSseLine(
+  line: string,
+  acc: StreamAccumulator,
+  onDelta: (text: string) => void,
+  onThinking?: (text: string) => void,
+): void {
   const trimmed = line.trimEnd();
   if (!trimmed.startsWith("data:")) return;
   const data = trimmed.slice("data:".length).trimStart();
@@ -409,6 +416,10 @@ function ingestSseLine(line: string, acc: StreamAccumulator, onDelta: (text: str
       const delta = choice["delta"];
       if (typeof delta === "object" && delta !== null) {
         const d = delta as Record<string, unknown>;
+        // Reasoning text: `reasoning_content` (Splash, vLLM) or `reasoning`
+        // (Ollama). Display only — never part of the message.
+        const thought = d["reasoning_content"] ?? d["reasoning"];
+        if (typeof thought === "string" && thought !== "") onThinking?.(thought);
         if (typeof d["content"] === "string" && d["content"] !== "") {
           onDelta(d["content"] as string);
           acc.text += d["content"];
@@ -575,6 +586,7 @@ export class OpenAICompatProvider implements Provider {
   private readonly baseUrl: string;
   private readonly apiKey: string | undefined;
   private readonly maxTokens: number;
+  private readonly reasoningEffort: string | undefined;
   private readonly requestTimeoutMs: number;
   private readonly fetchImpl: typeof fetch;
 
@@ -591,6 +603,7 @@ export class OpenAICompatProvider implements Provider {
     this.maxTokens = options.maxTokens ?? DEFAULT_MAX_TOKENS;
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
+    this.reasoningEffort = options.reasoningEffort;
   }
 
   async step(options: ProviderStepOptions): Promise<ProviderStepResult> {
@@ -606,6 +619,7 @@ export class OpenAICompatProvider implements Provider {
       model: this.model,
       messages: toOpenAIMessages(options.system, options.messages),
       max_tokens: this.maxTokens,
+      ...(this.reasoningEffort !== undefined ? { reasoning_effort: this.reasoningEffort } : {}),
       ...(options.tools.length > 0 ? { tools: toOpenAITools(options.tools) } : {}),
       ...(streaming ? { stream: true, stream_options: { include_usage: true } } : {}),
     };
@@ -675,13 +689,13 @@ export class OpenAICompatProvider implements Provider {
       buffer += decoder.decode(chunk, { stream: true });
       let newline = buffer.indexOf("\n");
       while (newline !== -1) {
-        ingestSseLine(buffer.slice(0, newline), acc, onDelta);
+        ingestSseLine(buffer.slice(0, newline), acc, onDelta, options.onThinking);
         buffer = buffer.slice(newline + 1);
         newline = buffer.indexOf("\n");
       }
     }
     buffer += decoder.decode();
-    if (buffer.trimEnd() !== "") ingestSseLine(buffer, acc, onDelta); // final line without trailing newline
+    if (buffer.trimEnd() !== "") ingestSseLine(buffer, acc, onDelta, options.onThinking); // final line without trailing newline
 
     // Fallback usage estimate when the server sent no token counts (~4 chars/token).
     const estimatedInput = Math.ceil(JSON.stringify(toOpenAIMessages(options.system, options.messages)).length / 4);

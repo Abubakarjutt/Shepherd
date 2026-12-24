@@ -13,7 +13,7 @@
  *   as "no fix attempted").
  */
 
-import type { ShepherdConfig } from "../types";
+import type { ReasoningEffort, ShepherdConfig } from "../types";
 import { listServedModels, type ServedModel } from "./discovery";
 import { AnthropicProvider, DEFAULT_MODEL } from "./anthropic";
 import { OpenAICompatProvider } from "./openai";
@@ -77,6 +77,7 @@ export function resolveProviderEntry(config: ShepherdConfig, name: string): Reso
       model,
       baseUrl: entry.baseUrl,
       ...(apiKey !== undefined ? { apiKey } : {}),
+      ...(entry.reasoningEffort !== undefined ? { reasoningEffort: entry.reasoningEffort } : {}),
     });
     return { name, provider, ...withWindow };
   }
@@ -129,7 +130,12 @@ export type { ProviderStepOptions, ProviderStepResult, StreamMessagesClient } fr
 export function providerModels(
   config: ShepherdConfig,
   name: string,
-): { model?: string; listModels?: () => Promise<ServedModel[]>; withModel?: (model: string) => Provider } {
+): {
+  model?: string;
+  reasoningEffort?: ReasoningEffort;
+  listModels?: () => Promise<ServedModel[]>;
+  withModel?: (model: string, effort?: ReasoningEffort) => Provider;
+} {
   const entry = config.providers[name];
   if (entry === undefined) return {};
   const model = entry.model ?? config.defaultModel;
@@ -139,9 +145,17 @@ export function providerModels(
   const apiKey = entry.apiKeyEnv !== undefined ? process.env[entry.apiKeyEnv] : undefined;
   // A configured but missing key fails resolution; do not call without it.
   if (entry.apiKeyEnv !== undefined && (apiKey === undefined || apiKey === "")) return known;
+  const configured = entry.reasoningEffort;
   return {
     ...known,
+    ...(configured !== undefined ? { reasoningEffort: configured } : {}),
     listModels: () => listServedModels(baseUrl, apiKey),
-    withModel: (id) => new OpenAICompatProvider({ model: id, baseUrl, ...(apiKey !== undefined ? { apiKey } : {}) }),
+    withModel: (id, effort = configured) =>
+      new OpenAICompatProvider({
+        model: id,
+        baseUrl,
+        ...(apiKey !== undefined ? { apiKey } : {}),
+        ...(effort !== undefined ? { reasoningEffort: effort } : {}),
+      }),
   };
 }
