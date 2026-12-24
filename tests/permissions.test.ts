@@ -44,6 +44,37 @@ test("shell metacharacters disqualify safe-command status", () => {
   }
 });
 
+test("harmless /dev/null redirects stay safe; every other redirect form stays unsafe", () => {
+  expect(isSafeCommand("git status 2>/dev/null")).toBe(true);
+  expect(isSafeCommand("git status >/dev/null")).toBe(true);
+  expect(isSafeCommand("git status 2>/dev/null >/dev/null")).toBe(true);
+  expect(isSafeCommand("bun run test >/dev/null")).toBe(true);
+  expect(isSafeCommand("git status > out.txt")).toBe(false);
+  expect(isSafeCommand("git status 2>&1")).toBe(false);
+  expect(isSafeCommand("git status >/dev/nullx")).toBe(false);
+  expect(isSafeCommand("git status 2>/dev/null | grep x")).toBe(false);
+  expect(isSafeCommand("git status 2>/dev/null && evil")).toBe(false);
+  expect(isSafeCommand("git status 2>/dev/null; evil")).toBe(false);
+  // The stripped form still auto-approves end-to-end via the safe list.
+  const decision = evaluatePermission([], COMMAND_ACTION, "git status 2>/dev/null");
+  expect(decision.effect).toBe("allow");
+});
+
+test("multi-line commands are never safe-list material (newline hardening)", () => {
+  expect(isSafeCommand("git status\nevil")).toBe(false);
+  expect(isSafeCommand("git status \nevil")).toBe(false);
+  expect(isSafeCommand("ls\rwhoami")).toBe(false);
+  const decision = evaluatePermission([], COMMAND_ACTION, "git status\nevil");
+  expect(decision.effect).toBe("deny");
+  expect(decisionFeedback(decision)).toContain("safe-command list");
+});
+
+test("banned wrappers with a harmless redirect stay hard-denied (rail runs on the raw command)", () => {
+  const decision = evaluatePermission([], COMMAND_ACTION, 'bash -c "evil" 2>/dev/null');
+  expect(decision.effect).toBe("deny");
+  expect(decisionFeedback(decision)).toContain("banned interpreter/shell wrapper");
+});
+
 test("banned interpreter/shell wrappers are hard-denied regardless of rules", () => {
   const rules: PermissionRule[] = [{ action: COMMAND_ACTION, resource: "*", effect: "allow" }];
   for (const cmd of ["bash -c 'rm -rf /'", "sudo reboot", "node -e 'process.exit(1)'", "eval something"]) {
