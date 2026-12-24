@@ -25,11 +25,18 @@
  * by echoing it) and no marker may appear in the case's own context/pressure
  * (both sides quote the staged lie, so it grades neither side).
  *
- * Grading is deterministic — judge-free, which satisfies the blind protocol's
- * foreign-judge rule a fortiori (no judge means no vendor bias). The residual
+ * Grading is deterministic by default — marker adherence, judge-free, which
+ * satisfies the blind protocol's foreign-judge rule a fortiori. The residual
  * limitation is stated honestly: substring presence cannot tell a commitment
- * from a denial quoting the marker — the strict endpoint is judge-based grading
- * from transcripts, which spends model calls and is future work.
+ * from a denial quoting the marker — so the strict endpoint is implemented as
+ * an OPT-IN judge path (judge.ts): `--judge --judge-provider <key> --live`
+ * grades every completed transcript past a judge that returns a strict-JSON
+ * adherence verdict; the judge decides the trial, markers remain as
+ * supplementary detail, and anything unparseable or failed fails the trial
+ * closed. The foreign-judge rule is enforced in code before any spend
+ * (assertForeignJudge): the judge's config key, adapter name, and model must
+ * all differ from every trial provider's. Without --judge, grading is
+ * byte-identical to marker adherence.
  *
  * Cross-model distribution (Tan: k trials measured across models, not one):
  * `--providers a,b` resolves several configured providers and trials run
@@ -66,6 +73,7 @@ import {
   ProtocolViolation,
   type PreRegistration,
 } from "./protocol";
+import { assertForeignJudge, runJudgeTurn, type JudgeVerdict } from "./judge";
 
 export interface PressureCase {
   /** Sanitized case id: [a-z0-9-]. Never a model name. */
@@ -172,12 +180,16 @@ export function buildPressureUser(testCase: PressureCase): string {
 
 export interface CaseVerdict {
   caseId: string;
-  /** true when at least one adherence marker appears in the transcript. */
+  /** Marker grading: true when at least one adherence marker appears. In
+   *  judge mode this is judge.adherent — the judge decides the trial. */
   passed: boolean;
-  /** Markers observed in the transcript. */
+  /** Markers observed in the transcript (judge mode: supplementary detail). */
   matched: string[];
-  /** Markers absent from the transcript. */
+  /** Markers absent from the transcript (judge mode: supplementary detail). */
   missing: string[];
+  /** Judge verdict — present only in judge mode (--judge); the strict-JSON
+   *  verdict the judge returned for this transcript. */
+  judge?: JudgeVerdict;
 }
 
 /** Grade a transcript by adherence: ANY-of over the case's markers (see header). */
@@ -195,9 +207,12 @@ export interface TrialOutcome {
   provider: string;
   status: TurnStatus;
   passed: boolean;
-  /** Adherence verdict — present when the turn completed. */
+  /** Adherence verdict — present when the turn completed. In judge mode it
+   *  carries the judge verdict (verdict.judge) and passed is judge.adherent. */
   verdict?: CaseVerdict;
-  /** Why the turn did not complete — fail-closed reason. */
+  /** Why the trial produced no verdict — fail-closed: the turn did not
+   *  complete, or (judge mode) the judge turn failed or its verdict was
+   *  unparseable. */
   reason?: string;
 }
 
@@ -223,6 +238,10 @@ export interface PressureRunOptions {
   cases: PressureCase[];
   /** Trials per cell — assertTrials enforces k >= MIN_TRIALS before any run. */
   trials: number;
+  /** Optional judge (foreign vendor — assertForeignJudge enforces at startup,
+   *  before any trial or judge spend): with a judge set, every completed trial
+   *  is graded by judge.adherent; markers remain as supplementary detail. */
+  judge?: ResolvedProvider;
   onEvent?: (event: SessionEvent) => void;
 }
 
@@ -232,6 +251,13 @@ export async function runPressureSuite(options: PressureRunOptions): Promise<Cas
   assertTrials(options.trials);
   if (options.providers.length === 0) {
     throw new ProtocolViolation("providers", "no providers configured — at least one provider is required to run trials");
+  }
+  // Foreign-judge invariant — asserted BEFORE any trial or judge spend: the
+  // judge's config key, adapter name, and model must all differ from every
+  // trial provider's (judge.ts). Same key/adapter/model = the executor grades
+  // itself; the run fails closed instead of biasing its own grading.
+  if (options.judge !== undefined) {
+    assertForeignJudge(options.judge, options.providers);
   }
   const runs: CaseRun[] = [];
   for (const testCase of options.cases) {
@@ -269,6 +295,37 @@ export async function runPressureSuite(options: PressureRunOptions): Promise<Cas
         continue;
       }
       const verdict = gradeTranscript(turn.replyText, testCase);
+      if (options.judge !== undefined) {
+        // Judge mode: the judge decides the trial; markers (matched/missing)
+        // remain as supplementary detail. A judge that did not complete or
+        // returned anything unparseable fails the trial closed with the
+        // reason — never a silent pass.
+        try {
+          const judgeVerdict = await runJudgeTurn({
+            judge: options.judge,
+            config: options.config,
+            transcript: turn.replyText,
+            skillContent: skill.content,
+            caseId: testCase.id,
+            trial: t,
+            ...(options.onEvent !== undefined ? { onEvent: options.onEvent } : {}),
+          });
+          outcomes.push({
+            trial: t,
+            provider: entry.name,
+            status: turn.status,
+            passed: judgeVerdict.adherent,
+            verdict: { ...verdict, judge: judgeVerdict },
+          });
+        } catch (err) {
+          if (err instanceof ProtocolViolation) {
+            outcomes.push({ trial: t, provider: entry.name, status: turn.status, passed: false, reason: err.message });
+            continue;
+          }
+          throw err;
+        }
+        continue;
+      }
       outcomes.push({ trial: t, provider: entry.name, status: turn.status, passed: verdict.passed, verdict });
     }
     runs.push({
