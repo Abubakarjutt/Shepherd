@@ -5,6 +5,8 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expandMentions } from "../src/chat/mentions";
+import { buildSkillMessage } from "../src/chat/skills";
+import type { Skill } from "../src/chat/skills";
 import { evaluatePermission, isSafeCommand } from "../src/permissions/policy";
 import { loadConfig } from "../src/config";
 import { EXIT_CODES } from "../src/gates/verdict";
@@ -87,4 +89,16 @@ test("harness-authored text with no typed source attaches nothing", () => {
   writeFileSync(join(dir, "secret.txt"), "secret-content");
   const text = "- [pending] read @secret.txt and @missing";
   expect(expandMentions(text, dir, "")).toBe(text);
+});
+
+test("a skill body's @references stay literal; the typed line still attaches", () => {
+  const dir = tempDir();
+  writeFileSync(join(dir, "typed.txt"), "typed-content");
+  writeFileSync(join(dir, "secret.txt"), "secret-content");
+  const skill = { name: "s", description: "", content: "Read @secret.txt first", path: "s.md", source: "workspace" } as Skill;
+  const message = buildSkillMessage(skill, "@typed.txt");
+  expect(expandMentions(message, dir)).toContain("secret-content"); // scanned whole, it would attach
+  const out = expandMentions(message, dir, "/s @typed.txt");
+  expect(out).toContain("typed-content");
+  expect(out).not.toContain("secret-content");
 });

@@ -1514,7 +1514,7 @@ export function ChatApp({
         // Skill invocation (unchanged behavior): the skill message rides the turn.
         const queued = attachments;
         setAttachments([]);
-        void runTurn(text, buildSkillMessage(resolution.skill, resolution.args), true, queued);
+        void runTurn(text, buildSkillMessage(resolution.skill, resolution.args), true, queued, text); // skill text stays literal
         return;
       }
       setItems((prev) => [...prev, nextItem("system", `unknown command "${text}" — /help for commands`)]);
