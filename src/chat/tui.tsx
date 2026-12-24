@@ -401,7 +401,7 @@ function tildePath(path: string): string {
 const PROMPT_WIDTH = stringWidth(PROMPT);
 
 /** C1: the live thinking display is capped to this many lines (a reasoning flood must not push the stream/status off screen). */
-export const THINKING_MAX_LINES = 10;
+export const LIVE_MAX_LINES = 4;
 
 /**
  * C1: keep only the LAST `max` lines of a streaming text — the thinking
@@ -835,12 +835,7 @@ export function ChatApp({
     const out: ViewItem[] = [
       nextItem(
         "brand",
-        [
-          `workspace  ${tildePath(cwd)}`,
-          `model      ${initialSession.model} via ${providerName}`,
-          `session    ${initialSession.sessionId}`,
-          `history    ${persisted ? "saved in .shepherd/sessions/" : "not saved"}`,
-        ].join("\n"),
+        `${initialSession.model} via ${providerName}   ${tildePath(cwd)}${persisted ? "" : "   history not saved"}`,
       ),
       nextItem("system", "Type a request, or /help for commands."),
     ];
@@ -851,9 +846,6 @@ export function ChatApp({
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
   const [streamText, setStreamText] = useState("");
-  // C1: live thinking display (display-only — never persisted) + the
-  // "interrupt requested" marker shown while the turn hasn't reached a boundary yet.
-  const [thinkingText, setThinkingText] = useState("");
   const [interruptPending, setInterruptPending] = useState(false);
   // C3: queued image attachments — /attach validates and enqueues Anthropic
   // image blocks; the next user message carries them ahead of its text. The
@@ -986,7 +978,7 @@ export function ChatApp({
     bridge.onEvent = (event) => {
       if (event.type === "model.step") {
         setStatus("thinking…");
-        setThinkingText("");
+        setStreamText("");
       } else if (event.type === "tool.call") {
         openTool.current = { ...nextItem("tool", event.inputSummary ?? ""), tool: event.tool };
         setStatus(toolLine(event.tool, event.inputSummary ?? "", 60));
@@ -1075,7 +1067,7 @@ export function ChatApp({
               nextItem(
                 "system",
                 saved
-                  ? `always-allow rule saved: ${label} (.shepherd/permissions.json)`
+                  ? truncateEnd(`rule saved: ${label}`, 72)
                   : `rule already saved — allowed`,
               ),
             ]);
@@ -1152,7 +1144,6 @@ export function ChatApp({
       setBusy(true);
       setStatus("thinking…");
       setStreamText("");
-      setThinkingText("");
       setInterruptPending(false);
         openTool.current = null;
       if (echo) {
@@ -1165,8 +1156,8 @@ export function ChatApp({
         const result = await session.send(
           sendText,
           (t) => setStreamText((prev) => prev + t),
-          // C1: live thinking display — deltas accumulate for the dim, capped busy-area render.
-          (t) => setThinkingText((prev) => (prev + t).slice(-4000)),
+          // Reasoning is not shown: the status line already says the model is thinking.
+          undefined,
           // C3: queued image attachments ride ahead of the send text (undefined → plain string).
           attachmentsToSend,
           mentionSource,
@@ -1210,7 +1201,6 @@ export function ChatApp({
         setBusy(false);
         setStatus(null);
         setStreamText("");
-        setThinkingText("");
         setInterruptPending(false);
       }
     },
@@ -2179,11 +2169,11 @@ export function ChatApp({
   // C1 busy-block content — computed ONCE so the caret-height math and the
   // render below use identical strings (identical wrap model, identical rows).
   const statusLine = waiting ? "" : `${SPINNER[spin] ?? "⠋"} ${status ?? "working…"}${elapsed > 0 ? ` ${elapsed}s` : ""}`;
-  // The last few ROWS of reasoning: one long paragraph must not fill the screen.
-  const thinkingTail =
-    thinkingText === ""
+  // Only the last few ROWS of what is streaming: the finished reply is printed whole.
+  const streamTail =
+    streamText === ""
       ? ""
-      : tailLines(wrapAnsi(thinkingText.trimEnd(), Math.max(1, cols - 4), { trim: false, hard: true }), THINKING_MAX_LINES);
+      : tailLines(wrapAnsi(streamText.trimEnd(), Math.max(1, cols - 4), { trim: false, hard: true }), LIVE_MAX_LINES);
   const queuedCount = session.queuedSteering;
   const controlIndicator =
     interruptPending || queuedCount > 0
@@ -2210,7 +2200,7 @@ export function ChatApp({
     if (pendingQuestion !== null) above += questionPanelRows(pendingQuestion, cols);
     if (busy) {
       above += busyBlockLines(
-        [thinkingTail, streamText, statusLine, controlIndicator],
+        [streamTail,  statusLine, controlIndicator],
         cols - 2,
       );
     }
@@ -2238,10 +2228,7 @@ export function ChatApp({
                   <Text bold>shepherd</Text>
                   <Text dimColor> {pkg.version}</Text>
                 </Text>
-                <Text dimColor>The model proposes, the verifier decides.</Text>
-                <Box marginTop={1}>
-                  <Text dimColor>{item.text}</Text>
-                </Box>
+                <Text dimColor>{item.text}</Text>
               </Box>
             )}
             {item.kind === "user" && (
@@ -2271,9 +2258,7 @@ export function ChatApp({
       </Static>
       {busy && (
         <Box flexDirection="column" paddingLeft={3} paddingRight={1}>
-          {/* C1: live thinking display — dim, capped to the last THINKING_MAX_LINES lines. */}
-          {thinkingTail !== "" && <Text dimColor>{thinkingTail}</Text>}
-          {streamText !== "" && <Text>{streamText}</Text>}
+          {streamTail !== "" && <Text dimColor>{streamTail}</Text>}
           {!waiting && (
             <Text>
               <Text>{SPINNER[spin] ?? "⠋"}</Text>

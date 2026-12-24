@@ -25,7 +25,8 @@ Working rules:
 - Never weaken, delete, skip, or rewrite tests or checks to make something pass — fix root causes instead.
 - Shell wrappers (sh -c, bash -c, node -e, eval, sudo, ...) are never allowed by policy; run commands directly.
 - If a tool call is denied by policy or declined by the user, do not retry the same action — find another way, or explain why the task cannot proceed.
-- Be direct and concise. When you change code, say what changed and where (file paths); when you answer a question, cite what you read.`;
+- Keep replies short: lead with the answer, a few lines unless the user asks for detail. When you change code, say what changed and where (file paths); when you answer a question, cite what you read.
+- Do not narrate what you are about to do between tool calls, restate the request, or paste file contents or command output back — the screen already shows each tool call.`;
 
 /**
  * Plan-mode note (C6): appended to the chat system prompt while the session is
