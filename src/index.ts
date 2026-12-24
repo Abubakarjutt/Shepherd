@@ -65,6 +65,7 @@ import { runRetro, meditateRetros, pruneMeditateDebt, applySkillProposals } from
 import { loadPermissionRules } from "./permissions/store";
 import { ProviderResolutionError, resolveProvider, resolveProviderEntry } from "./providers";
 import type { Provider, ResolvedProvider } from "./providers";
+import { cmdAuthLogin, cmdAuthStatus, cmdAuthLogout } from "./auth/login";
 import type { McpServerClient } from "./mcp/client";
 import type { McpPromptCommand } from "./mcp/prompts";
 import type { LspRegistry } from "./lsp/registry";
@@ -90,7 +91,7 @@ import type {
 /** Every command the CLI dispatches — the single source of truth: the CliOptions
  * cmd union, parseArgs, and the runner table all key off this list, so adding a
  * command is one edit here (the `Command` type then forces the runner entry). */
-const COMMANDS = ["gate", "init", "override", "audit", "chat", "task", "index", "docs", "lint-skills", "retro", "ablate", "eval"] as const;
+const COMMANDS = ["gate", "init", "override", "audit", "chat", "task", "index", "docs", "lint-skills", "retro", "ablate", "eval", "auth"] as const;
 type Command = (typeof COMMANDS)[number];
 
 interface CliOptions {
@@ -261,6 +262,16 @@ Usage:
                              the criteria is not load-bearing and must be
                              pruned. Exit 1 on any structural violation or
                              measured prose debt.
+  shepherd auth <login|status|logout>
+                             OAuth provider authentication (D6): login runs the
+                             interactive OAuth flow for every provider with
+                             \`kind: "oauth"\` (local callback server on a random
+                             port + browser; tokens stored in the macOS keychain
+                             or the workspace-bound encrypted file, refreshed 5
+                             minutes before expiry); status prints stored tokens'
+                             expiry and scopes — never the token itself; logout
+                             removes stored tokens. Exit 3 on config/usage error
+                             or a failed/interrupted flow.
 
 config resolution (without --config): the project's .shepherd.yaml, falling back
 to the global ~/.shepherd.yaml — so \`shepherd chat\` works from any directory.
@@ -2200,6 +2211,29 @@ async function cmdEvalAblation(opts: CliOptions): Promise<void> {
   process.exit(debtCount > 0 ? 1 : 0);
 }
 
+/** D6 (provider-oauth): `shepherd auth login|status|logout` (spec R6). The
+ * COMMANDS/RUNNERS/HELP registration is the only edit in this file — the
+ * wire-protocol paths the spec keeps unchanged (provider resolution, chat,
+ * task) stay untouched: OAuth rides the existing AnthropicProvider wire
+ * protocol, and resolution stays synchronous (the token is consulted when
+ * the provider steps, not when it resolves). */
+async function cmdAuth(opts: CliOptions): Promise<void> {
+  const cwd = resolve(opts.cwd ?? process.cwd());
+  const config = loadConfig(opts.config, cwd);
+  const subcommand = opts.positional?.[0] ?? "";
+  try {
+    if (subcommand === "login") await cmdAuthLogin(config, cwd);
+    else if (subcommand === "status") await cmdAuthStatus(config, cwd);
+    else if (subcommand === "logout") await cmdAuthLogout(config, cwd);
+    else throw new Error(`unknown auth subcommand "${subcommand}" — expected login, status, or logout`);
+  } catch (err) {
+    // Commands throw on failure (R6: loud, never silent); the wrapper turns
+    // the throw into a logged message plus the config-error exit code.
+    log(err instanceof Error ? err.message : String(err));
+    process.exit(EXIT_CONFIG_ERROR);
+  }
+}
+
 // ── main ─────────────────────────────────────────────────────────────────
 
 /** Command → runner. Record<Command, …> is exhaustively typed: a command in
@@ -2218,6 +2252,7 @@ const RUNNERS: Record<Command, (opts: CliOptions) => Promise<void> | void> = {
   eval: cmdEval,
   chat: (opts) => (opts.print !== undefined ? cmdChatPrint(opts) : cmdChat(opts)),
   task: cmdTask,
+  auth: cmdAuth,
 };
 
 async function main(): Promise<void> {
