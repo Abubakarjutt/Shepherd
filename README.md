@@ -60,6 +60,7 @@ shepherd init                   # writes .shepherd.yaml  (from source: bun run s
 shepherd init --global          # writes ~/.shepherd.yaml — global fallback, so chat works from any directory
 shepherd chat                   # interactive TUI — needs a configured provider (see below)
 shepherd gate                   # runs the gates, prints the verdict
+shepherd auth login             # OAuth login for kind: "oauth" providers (see provider notes below)
 ```
 
 ## Interactive chat (M5/M6)
@@ -398,6 +399,29 @@ providers:
     baseUrl: "http://localhost:8000/v1"
 defaultProvider: omlx
 defaultModel: "Qwen4-35B-A3B-oQ3e-mtp"
+```
+
+**OAuth-authenticated Anthropic (`kind: "oauth"`).** A provider entry marked `kind: "oauth"`
+authenticates via Anthropic's OAuth flow instead of an API key — no `apiKeyEnv` (it is ignored
+for this kind). `shepherd auth login` runs the interactive flow for every `kind: "oauth"`
+provider: a local callback server on a random port, browser approval at Anthropic's OAuth
+endpoint (PKCE S256), and a token exchange. Tokens are stored in the platform keychain — macOS
+uses the `security` CLI keychain; other platforms use an AES-256-GCM-encrypted file at
+`.shepherd/oauth-tokens.json` keyed to the workspace path — and are refreshed automatically 5
+minutes before expiry. `shepherd auth status` prints stored tokens' expiry and scopes (never
+the token itself); `shepherd auth logout` removes stored tokens. The wire protocol is the
+existing Anthropic Messages path (the same streaming call), so streaming, thinking, and
+server-side fallback behave identically; `model` and `contextWindow` behave exactly as for
+`kind: "anthropic"`. OAuth is interactive-only: print mode (`--print`), `shepherd task`, and
+subagents fail loudly with a typed `ProviderError` (kind `"authentication"`) pointing at
+`shepherd auth login`. Anthropic-specific — OpenAI-compatible servers keep Bearer auth via
+`apiKeyEnv`. No other config keys — the OAuth flow is built-in.
+
+```yaml
+providers:
+  claude:
+    kind: oauth
+defaultProvider: claude
 ```
 
 **Cost estimates (`pricing:`).** `/cost` renders dollar estimates only from a `pricing:`
