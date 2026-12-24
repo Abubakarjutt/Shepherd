@@ -106,6 +106,9 @@ export interface JudgeTurnOptions {
   onEvent?: (event: SessionEvent) => void;
 }
 
+/** The judge never answered: an infrastructure failure, not a verdict. */
+export class JudgeUnavailable extends ProtocolViolation {}
+
 /**
  * One judged grading: a single runAgentTurn (the same no-tools seam trials
  * use — guards, fail-closed status) whose reply is parsed as strict JSON.
@@ -126,7 +129,7 @@ export async function runJudgeTurn(options: JudgeTurnOptions): Promise<JudgeVerd
     ...(options.onEvent !== undefined ? { onEvent: options.onEvent } : {}),
   });
   if (turn.status !== "completed") {
-    throw new ProtocolViolation(
+    throw new JudgeUnavailable(
       "judge-verdict",
       `judge turn did not complete (${turn.status}${turn.reason !== undefined ? `: ${turn.reason}` : ""}) — the trial fails closed`,
     );

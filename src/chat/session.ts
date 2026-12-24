@@ -1082,14 +1082,16 @@ export class ChatSession {
 
   /** Strip thinking/redacted_thinking blocks from every assistant message. */
   private stripThinking(): void {
-    for (const m of this.messages) {
-      if (m.role !== "assistant") continue;
+    for (let i = this.messages.length - 1; i >= 0; i--) {
+      const m = this.messages[i];
+      if (m?.role !== "assistant") continue;
       const content = m.content;
       if (typeof content === "string") continue;
       if (!content.some(isThinkingBlock)) continue;
       const filtered = content.filter((b) => !isThinkingBlock(b));
-      // An assistant message must keep non-empty content; text-only fallback.
-      m.content = filtered.length > 0 ? filtered : "";
+      // The API rejects an empty assistant message, so one with nothing left goes.
+      if (filtered.length > 0) m.content = filtered;
+      else this.messages.splice(i, 1);
     }
   }
 }

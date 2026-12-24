@@ -7,8 +7,8 @@
  * server's publishDiagnostics push; stop() tears the child down (idempotent,
  * never throws).
  *
- * Wire protocol: LSP over stdio is JSON-RPC 2.0 with NDJSON framing — every
- * message is a single JSON object followed by "\n". Handshake: initialize
+ * Wire protocol: LSP over stdio is JSON-RPC 2.0 with the LSP base protocol —
+ * a `Content-Length` header, a blank line, then the JSON body. Handshake: initialize
  * request → response, then an `initialized` notification (no id, no reply).
  * Document sync is push-based from the client's side: `textDocument/didOpen`
  * on first sight of a uri (version 1, full text), `textDocument/didChange`
@@ -26,9 +26,8 @@
  *    reason, never a fabricated "clean" result.
  *
  * Robustness notes (same as src/mcp/client.ts):
- *  - NDJSON messages can split across stdout chunks, so reads accumulate in a
- *    buffer and only complete lines (up to each "\n") are parsed; unparseable
- *    lines are ignored (they are not ours to interpret).
+ *  - Frames can split across stdout chunks, so reads accumulate in a buffer and
+ *    only complete bodies are parsed; anything unparseable is ignored.
  *  - Diagnostics waiters are registered BEFORE the sync notification is sent,
  *    so a fast server's push can never arrive before its waiter exists. The
  *    FIRST push for a uri wins; later pushes find no waiter and are ignored.
@@ -160,7 +159,7 @@ export class LspClient {
   /** uri → last document version sent (didOpen is v1; later requests bump). */
   private readonly versions = new Map<string, number>();
   private nextId = 1;
-  /** Partial NDJSON line(s) not yet terminated by "\n" — split across chunks. */
+  /** Bytes of a frame not yet complete — split across chunks. */
   private stdoutBuffer: Buffer = Buffer.alloc(0);
   private stderrData = "";
   private exited = false;

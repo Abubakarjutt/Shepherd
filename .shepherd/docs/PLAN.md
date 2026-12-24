@@ -202,7 +202,7 @@
     .shepherd/docs/DESIGN.md + .shepherd/docs/PLAN.md (D1 blocks). No new config
     keys, no SessionEvent/persistence changes, plan-mode allowlist unchanged, no
     tool schemas — print/task/subagents never load commands.
-18. **D2 lsp diagnostics** — src/lsp/client.ts (`LspClient` NDJSON JSON-RPC
+18. **D2 lsp diagnostics** — src/lsp/client.ts (`LspClient` `Content-Length`-framed JSON-RPC
     stdio client: initialize → initialized handshake, didOpen v1 / didChange
     version bumps, `requestDiagnostics` never throws — timeout/death/
     malformed/superseded/stopped/not-running are honest results;
@@ -480,7 +480,7 @@
   is unset). MockProvider only; zero live API calls; no loadSkills surface,
   so no isolated homeDir needed.
 - tests/mcp-resources-prompts.test.ts — three deterministic fixture MCP
-  servers (bun child processes, NDJSON over stdio — zero live API calls):
+  servers (bun child processes, `Content-Length` framing over stdio — zero live API calls):
   discovery parsing on the full fixture (invalid entries skipped, defensive
   copies), an advertised-but-degraded fixture (resources/list JSON-RPC error +
   prompts/list malformed → empty lists, tools intact, resource tool absent), a

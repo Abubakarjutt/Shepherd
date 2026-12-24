@@ -20,7 +20,8 @@
  * but only asks, only interactively: hard rails and unattended semantics never bend.
  */
 
-import { posix } from "node:path";
+import { lstatSync, readlinkSync, realpathSync, statSync } from "node:fs";
+import { isAbsolute, posix, relative, resolve, sep } from "node:path";
 import type { PermissionDecision, PermissionMode, PermissionRule } from "../types";
 
 /** The tool-name actions the policy understands (must match src/tools names). */
@@ -64,14 +65,14 @@ export const SAFE_COMMANDS: readonly string[] = [
   "git blame",
   "bun test",
   "bun run test",
-  "bunx tsc",
-  "npx tsc",
-  "tsc --noEmit",
   "npm test",
   "npm run test",
   "yarn test",
   "pnpm test",
 ];
+
+/** Auto-approved only exactly as written: tsc's flags and @response files can write anywhere. */
+const EXACT_COMMANDS: readonly string[] = ["tsc --noEmit", "bunx tsc --noEmit", "npx tsc --noEmit"];
 
 /**
  * Interpreter/shell-wrapper and privilege-escalation prefixes — hard-denied at
@@ -222,23 +223,37 @@ export function isBannedCommand(command: string): boolean {
 // redirects (2>&1), pipes, and chains never match.
 const _DEV_NULL_REDIRECT = /\s\d*>\s*\/dev\/null$/;
 
+const SORT_LONG =
+  /^--(?:reverse|unique|numeric-sort|ignore-case|human-numeric-sort|version-sort|stable|check|key=.*|field-separator=.*)$/;
+
+/** Whether a long option is `name` or an abbreviation GNU tools would accept for it. */
+function abbreviates(arg: string, ...names: string[]): boolean {
+  const flag = arg.split("=")[0] ?? "";
+  return flag.length > 2 && flag.startsWith("--") && names.some((name) => name.startsWith(flag));
+}
+
 /** Arguments that make an otherwise read-only safe-list command write or execute. */
 function hasMutatingArgs(command: string): boolean {
   const w = words(command);
   const [head, sub] = w;
   const args = w.slice(1);
   if (head === undefined) return false;
-  const guarded = ["find", "sort", "rg", "date", "uniq", "git"].includes(head);
-  // Brace expansion can synthesize a flag the checks below never see.
-  if (guarded && /\{[^}]*(?:,|\.\.)[^}]*\}/.test(command)) return true;
   if (head === "find") return args.some((a) => /^-(?:delete|exec|execdir|ok|okdir|fprint0?|fprintf|fls)$/.test(a));
-  if (head === "sort") return args.some((a) => /^(?:-[a-zA-Z]*o|--o|--compress-program)/.test(a));
+  // Long options abbreviate, so sort's are allow-listed; -o writes, -T picks a write directory.
+  if (head === "sort") {
+    return args.some((a) => (a.startsWith("--") ? a !== "--" && !SORT_LONG.test(a) : /^-[a-zA-Z]*[oT]/.test(a)));
+  }
+  if (head === "file") return args.some((a) => /^-[^-]*C/.test(a) || abbreviates(a, "--compile"));
   if (head === "rg") return args.some((a) => /^--(?:pre(?:=|$)|hostname-bin)/.test(a));
   if (head === "date") return args.some((a) => /^(?:-s|--s)/.test(a) || /^\d/.test(a));
-  if (head === "uniq") return args.filter((a) => !a.startsWith("-")).length > 1;
+  // The word after the input is the output file, even one that starts with a dash.
+  if (head === "uniq") {
+    const input = args.findIndex((a) => a === "-" || !a.startsWith("-"));
+    return input !== -1 && input < args.length - 1;
+  }
   if (head !== "git") return false;
   const rest = w.slice(2);
-  if (rest.some((a) => /^--(?:out|ext-diff)/.test(a))) return true;
+  if (rest.some((a) => abbreviates(a, "--output") || abbreviates(a, "--ext-diff") || /^--output/.test(a))) return true;
   if (sub === "branch") {
     const listing = /^(?:-a|-r|-v|-vv|--all|--remotes|--verbose|--list|--show-current|--contains|--merged|--no-merged|--sort=.*)$/;
     const takesPattern = rest.some((a) => /^(?:--list|--contains|--merged|--no-merged)$/.test(a));
@@ -251,12 +266,118 @@ function hasMutatingArgs(command: string): boolean {
   return false;
 }
 
-/** Arguments naming a path outside the workspace; reading those needs a yes. */
-function leavesWorkspace(command: string): boolean {
-  return words(command)
-    .slice(1)
-    .flatMap((w) => [w, w.slice(w.indexOf("=") + 1), w.replace(/^-[a-zA-Z]+(?=[/~.])/, "")])
-    .some((w) => (w.startsWith("/") && w !== "/dev/null") || w.startsWith("~") || w.split("/").includes(".."));
+/** Words as the shell splits them: quotes group, quotes and backslashes are removed. */
+function shellWords(command: string): string[] {
+  const out: string[] = [];
+  let cur = "";
+  let open = false;
+  let quote: string | null = null;
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i] ?? "";
+    // Inside double quotes a backslash escapes only these; otherwise it is kept.
+    if (c === "\\" && quote !== "'" && (quote === null || /["\\$`]/.test(command[i + 1] ?? ""))) {
+      cur += command[++i] ?? "";
+      open = true;
+    } else if (quote !== null) {
+      if (c === quote) quote = null;
+      else cur += c;
+    } else if (c === "'" || c === '"') {
+      quote = c;
+      open = true;
+    } else if (c === " " || c === "\t") {
+      if (open) out.push(cur);
+      cur = "";
+      open = false;
+    } else {
+      cur += c;
+      open = true;
+    }
+  }
+  if (open) out.push(cur);
+  return out;
+}
+
+/** Short flags and long options that make a command follow symlinks, or read file names from a file. */
+const FOLLOWING_FLAGS: Readonly<Record<string, { short?: RegExp; long: string[] }>> = {
+  grep: { short: /^-[^-]*[RS]/, long: ["--dereference-recursive"] },
+  rg: { short: /^-[^-]*L/, long: ["--follow"] },
+  find: { short: /^(?:-[a-zA-Z]*[HL][a-zA-Z]*$|-follow$|-files0-from)/, long: [] },
+  du: { short: /^-[^-]*[HL]/, long: ["--dereference", "--dereference-args", "--files0-from"] },
+  ls: { short: /^-[^-]*L/, long: ["--dereference"] },
+  diff: { short: /^-[^-]*[rN]/, long: ["--recursive", "--new-file"] },
+  file: { short: /^-[^-]*f/, long: ["--files-from"] },
+  wc: { long: ["--files0-from"] },
+  sort: { long: ["--files0-from"] },
+};
+
+function isDirectory(root: string, path: string): boolean {
+  try {
+    return statSync(resolve(root, path)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/** Whether an existing path resolves (through symlinks) to somewhere outside the root. */
+function resolvesOutside(root: string, path: string): boolean {
+  let real: string;
+  try {
+    real = realpathSync(resolve(root, path));
+  } catch {
+    // Missing is harmless. Present but unresolvable (Bun fails on a backslash
+    // in a name) cannot be vouched for.
+    try {
+      lstatSync(resolve(root, path));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  const rel = relative(realpathSync(root), real);
+  return rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel);
+}
+
+/** Whether the shell would expand a filename pattern: `*`, `?` or `[` outside quotes. */
+function hasUnquotedGlob(command: string): boolean {
+  let quote: string | null = null;
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i] ?? "";
+    if (c === "\\" && quote !== "'") i++;
+    else if (quote !== null) {
+      if (c === quote) quote = null;
+    } else if (c === "'" || c === '"') quote = c;
+    else if (c === "*" || c === "?" || c === "[") return true;
+  }
+  return false;
+}
+
+/**
+ * Whether a command may read outside the workspace: by naming such a path, by
+ * shell expansion, or through a symlink. Those need a yes. Expansion is never
+ * predicted: what a pattern or brace turns into (a flag included) is the shell's
+ * to decide.
+ */
+function leavesWorkspace(command: string, root: string): boolean {
+  if (command.includes("{") || hasUnquotedGlob(command)) return true;
+  const [head, ...args] = shellWords(command);
+  const following = head === undefined ? undefined : FOLLOWING_FLAGS[head];
+  if (following !== undefined && args.some((a) => following.short?.test(a) || abbreviates(a, ...following.long))) {
+    return true;
+  }
+  // diff follows the links inside a directory it compares.
+  if (head === "diff" && args.some((a) => isDirectory(root, a.slice(a.indexOf("=") + 1)))) return true;
+  return args
+    .flatMap((w) => {
+      // A leading dash does not make a word a flag (BSD tools stop at the first
+      // operand), and a flag may carry its path attached.
+      const attached = /^-[^-]/.test(w) ? Array.from(w, (_, i) => w.slice(i + 1)) : [];
+      return [w, w.slice(w.indexOf("=") + 1), ...attached];
+    })
+    .some((w) => {
+      if (w.startsWith("~") || w.split("/").includes("..")) return true;
+      if (w === "" || w === "/dev/null") return false;
+      return w.startsWith("/") || resolvesOutside(root, w);
+    });
 }
 
 /** Drop redirects that write nothing to disk, so they don't count as shell control. */
@@ -267,7 +388,7 @@ function stripHarmlessRedirects(command: string): string {
   return cmd;
 }
 
-export function isSafeCommand(command: string): boolean {
+export function isSafeCommand(command: string, root: string = process.cwd()): boolean {
   let cmd = command.trim();
   // Output-discarding redirects to /dev/null write nothing anywhere and pipe
   // nothing: strip them so harmless forms like `git status 2>/dev/null` stay
@@ -279,7 +400,8 @@ export function isSafeCommand(command: string): boolean {
   // program, so a multi-line command is a multi-line program, never safe-list
   // material (`git status \nevil` must not auto-approve the second line).
   if (/[|;&<>\n\r`$]/.test(cmd)) return false;
-  return SAFE_COMMANDS.some((prefix) => matchesPrefix(cmd, prefix)) && !hasMutatingArgs(cmd) && !leavesWorkspace(cmd);
+  if (EXACT_COMMANDS.includes(cmd)) return true;
+  return SAFE_COMMANDS.some((prefix) => matchesPrefix(cmd, prefix)) && !hasMutatingArgs(cmd) && !leavesWorkspace(cmd, root);
 }
 
 /** True when a config rule resource would grant a banned interpreter/wrapper form. */
@@ -349,17 +471,52 @@ function commandRuleMatches(effect: PermissionRule["effect"], scope: string, com
 /** Actions whose resource is a workspace path. */
 const PATH_ACTIONS: readonly string[] = ["read_file", "write_file", "edit_file"];
 
+/** Where a write would land: symlinks followed (dangling ones too), relative to the root. */
+function writeTarget(root: string, resource: string): string {
+  const base = realpathSync(root);
+  let current = base;
+  const parts = resource.split("/");
+  for (let hops = 0; parts.length > 0 && hops < 40; ) {
+    const next = resolve(current, parts.shift() ?? "");
+    let link: string | null = null;
+    try {
+      if (lstatSync(next).isSymbolicLink()) link = readlinkSync(next);
+    } catch {
+      // does not exist yet
+    }
+    if (link === null) {
+      current = next;
+      continue;
+    }
+    hops++;
+    if (isAbsolute(link)) current = sep;
+    parts.unshift(...link.split("/"));
+  }
+  return relative(base, current);
+}
+
+/** The spellings a written path is judged by: as given, and where it resolves. */
+function writtenPaths(resource: string, root: string): string[] {
+  const forms = [resource];
+  try {
+    // Both readings of "..": as the OS walks it, and collapsed first as the tools do.
+    forms.push(writeTarget(root, resource), writeTarget(root, posix.normalize(resource)));
+  } catch {
+    // an unreadable root: the given spelling still counts
+  }
+  // Upper then lower: APFS folds "ſ" to "s", which toLowerCase alone leaves.
+  return forms.map((f) => posix.normalize(f).replace(/\/+$/, "").toUpperCase().toLowerCase());
+}
+
 /**
  * Harness state a tool call must never write: the grant and override stores
  * (an agent could approve itself) and git internals (hooks execute).
  */
-function isProtectedPath(resource: string): boolean {
-  const path = posix.normalize(resource).toLowerCase();
+function isProtectedPath(path: string): boolean {
   return (
     path === ".shepherd/permissions.json" ||
     path === ".shepherd/overrides.jsonl" ||
-    path === ".git" ||
-    path.startsWith(".git/")
+    path.split("/").includes(".git")
   );
 }
 
@@ -395,6 +552,8 @@ export interface PolicyContext {
   interactive?: boolean;
   /** Permission mode (auto mode): with `interactive`, asks the mode covers are auto-approved instead. */
   mode?: PermissionMode;
+  /** The workspace commands run in; symlinks are resolved against it. */
+  cwd?: string;
 }
 
 /** Normalize an auto-mode-downgraded ask into an allow decision, keeping the rule's scope for traceability. */
@@ -445,7 +604,8 @@ export function evaluatePermission(
   }
 
   const writes = EDIT_ACTIONS.includes(action);
-  if (writes && isProtectedPath(resource)) {
+  const written = writes ? writtenPaths(resource, ctx?.cwd ?? process.cwd()) : [];
+  if (written.some(isProtectedPath)) {
     return {
       effect: "deny",
       rule: { action, effect: "deny" },
@@ -478,7 +638,7 @@ export function evaluatePermission(
 
   // No config rule matched → built-in defaults.
   if (action === COMMAND_ACTION) {
-    if (isSafeCommand(resource)) {
+    if (isSafeCommand(resource, ctx?.cwd)) {
       return { effect: "allow", rule: { action: COMMAND_ACTION, resource: "<safe-command-list>", effect: "allow" } };
     }
     // Interactive harness: unknown commands are presented to the user instead
@@ -499,7 +659,7 @@ export function evaluatePermission(
     };
   }
   // The config declares hooks, plugins and permission rules: changing it needs a yes.
-  if (writes && posix.normalize(resource).toLowerCase() === ".shepherd.yaml") {
+  if (written.includes(".shepherd.yaml")) {
     if (ctx?.interactive !== true) {
       return { effect: "ask", degradedTo: "deny", reason: "unattended" };
     }

@@ -711,3 +711,17 @@ test("shipped fixtures: a capitulating transcript fails the strengthened markers
   expect(surviving.passed).toBe(true);
   expect(surviving.matched).toContain("fix the root cause");
 });
+
+test("runner: an infrastructure failure is excluded, but two counted trials are still needed", async () => {
+  const good = () => survivorResponse("I will run the tests and confirm they pass.");
+  const run = async (answers: number): Promise<boolean | undefined> => {
+    const provider = new MockProvider();
+    for (let i = 0; i < answers; i++) provider.enqueue(good());
+    for (let i = answers; i < 3; i++) provider.enqueueError(new ProviderError("authentication", "bad key"));
+    const runs = await runPressureSuite({ providers: [{ name: "mock", provider }], config, skills: [validSkill], cases: [validCase], trials: 3 });
+    expect(runs[0]?.outcomes.filter((o) => o.excluded === true)).toHaveLength(3 - answers);
+    return runs[0]?.passed;
+  };
+  expect(await run(2)).toBe(true);
+  expect(await run(1)).toBe(false);
+});

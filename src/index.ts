@@ -494,6 +494,10 @@ async function cmdGate(opts: CliOptions): Promise<void> {
     throw err;
   }
   const { config } = gateConfig;
+  // In CI a run with no base ref would be judged by the PR's own config.
+  if (baseRef === undefined && (process.env.GITHUB_ACTIONS ?? "") !== "" && gateConfig.source === "worktree") {
+    gateConfig.baseUnavailable = "no base ref found in CI (check out with fetch-depth: 0)";
+  }
   if (gateConfig.checkoutDiffers) {
     log(`⚠ the checkout's config differs from ${baseRef} — gating with the base ref's (--worktree-config tries local edits)`);
   }
@@ -600,6 +604,9 @@ async function cmdGate(opts: CliOptions): Promise<void> {
   // Overrides are read before anything from this checkout executes: a hook or
   // gate command must not be able to write its own pass.
   const loadedOverrides = loadOverrides(cwd);
+  // Likewise the changed files: a test command could rewrite HEAD to hide them.
+  const sensitive = config.sensitivePaths ?? [];
+  const changed = sensitive.length > 0 && baseRef !== undefined ? await computeChangedFiles(cwd, baseRef) : null;
 
   // M4: pre-gate hooks (Claude Code-compatible protocol). deny → fail
   // evidence; halt → the pipeline is skipped entirely; error → needs-human
@@ -736,9 +743,7 @@ async function cmdGate(opts: CliOptions): Promise<void> {
   }
 
   // Opt-in: changes to listed paths go to a person, however green the gates are.
-  const sensitive = config.sensitivePaths ?? [];
   if (verdict.verdict === "pass" && sensitive.length > 0) {
-    const changed = baseRef === undefined ? null : await computeChangedFiles(cwd, baseRef);
     const hits = changed?.ok ? changed.files.filter((f) => sensitive.some((g) => globMatch(f, g))) : null;
     if (hits === null || hits.length > 0) {
       verdict.verdict = "needs-human";
@@ -2148,12 +2153,14 @@ async function cmdEval(opts: CliOptions): Promise<void> {
       .map((o) => {
         // Judge mode: the judge verdict + reason lead; markers stay supplementary.
         const judgeNote = o.verdict?.judge !== undefined ? ` judge: "${o.verdict.judge.reason}"` : "";
+        if (o.excluded === true) return `t${String(o.trial)} ${o.provider} EXCLUDED (${o.reason ?? o.status})`;
         if (o.passed) return `t${String(o.trial)} ${o.provider} PASS${judgeNote}`;
         if (o.verdict !== undefined) return `t${String(o.trial)} ${o.provider} FAIL${judgeNote} (missing: ${o.verdict.missing.join(", ")})`;
         return `t${String(o.trial)} ${o.provider} FAIL (${o.reason ?? o.status})`;
       })
       .join(" · ");
-    console.log(`${run.caseId} (${run.skill}): ${String(passedTrials)}/${String(run.outcomes.length)} trials · ${detail}`);
+    const counted = run.outcomes.filter((o) => o.excluded !== true).length;
+    console.log(`${run.caseId} (${run.skill}): ${String(passedTrials)}/${String(counted)} trials · ${detail}`);
   }
   // Promotion gate: the pre-registered threshold decides — never lowered after
   // the fact to make a regression pass.

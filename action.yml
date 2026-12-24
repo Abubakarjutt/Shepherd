@@ -49,6 +49,7 @@ runs:
       id: gate
       shell: bash
       env:
+        PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         CONFIG_PATH: ${{ inputs.config-path }}
         SANDBOX_MODE: ${{ inputs.sandbox }}
         GATE_IMAGE: ${{ inputs.image }}
@@ -73,6 +74,8 @@ runs:
         # tamper with the spec it is judged by) and the spec-conformance gate
         # judges the changed files against it mechanically.
       run: |
+        # A pull request is always judged against its base, whether or not the workflow passed it in.
+        if [ -z "${SHEPHERD_BASE_SHA:-}" ] && [ -n "$PR_BASE_SHA" ]; then export SHEPHERD_BASE_SHA="$PR_BASE_SHA"; fi
         args=(gate --cwd "$GITHUB_WORKSPACE" --config "$CONFIG_PATH" --sandbox "$SANDBOX_MODE" --json-out "$RUNNER_TEMP/shepherd-verdict.json")
         if [ -n "$GATE_IMAGE" ]; then args+=(--image "$GATE_IMAGE"); fi
         if [ "$FIX" = "false" ]; then args+=(--no-fix); fi
