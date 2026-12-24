@@ -67,6 +67,7 @@ import { runRetro, meditateRetros, pruneMeditateDebt, applySkillProposals } from
 import { loadPermissionRules } from "./permissions/store";
 import { ProviderResolutionError, providerModels, resolveProvider, resolveProviderEntry } from "./providers";
 import type { ProviderCatalogEntry } from "./chat/tui";
+import { loadLocalModels, type LocalModel } from "./providers/localModels";
 import type { Provider, ResolvedProvider } from "./providers";
 import type { McpServerClient } from "./mcp/client";
 import type { McpPromptCommand } from "./mcp/prompts";
@@ -1362,6 +1363,16 @@ function chatStopHooks(config: ShepherdConfig): HookEntry[] | undefined {
   return stop.length > 0 ? stop : undefined;
 }
 
+/** A broken ~/.shepherd.yaml must not stop chat: say so and offer no restarts. */
+function localModelsOrNote(notes: string[]): LocalModel[] {
+  try {
+    return loadLocalModels();
+  } catch (err) {
+    notes.push(`localModels unavailable: ${err instanceof Error ? err.message : String(err)}`);
+    return [];
+  }
+}
+
 /** M6 /model catalog: every configured provider, resolution failures carried as notes. */
 function buildProviderCatalog(config: ShepherdConfig): ProviderCatalogEntry[] {
   return Object.keys(config.providers).map((name) => {
@@ -1593,6 +1604,7 @@ async function cmdChat(opts: CliOptions): Promise<void> {
     // enabled lspServers / plugins entry exists. Precedence: workspace > MCP > LSP > plugins.
     extraTools: [...mcp.extraTools, ...(lsp !== undefined ? [lsp.tool] : []), ...plugins.extraTools],
     catalog: buildProviderCatalog(config),
+    localModels: localModelsOrNote(mcp.notes),
     mcpNotes: [...mcp.notes, ...plugins.notes],
     // C9: server prompts become /mcp_<server>_<prompt> slash commands — the
     // interactive chat is the only surface that gets them (print/task never).

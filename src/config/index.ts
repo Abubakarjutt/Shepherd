@@ -70,6 +70,7 @@ const TOP_LEVEL_KEYS = new Set([
   "lspServers",
   "plugins",
   "notifications",
+  "localModels",
 ]);
 const GATE_KEYS = new Set(["tests", "lint", "typecheck", "build", "advanced", "security", "coverage", "aiReview", "runtime"]);
 const COMMAND_GATE_KEYS = new Set(["command", "timeoutMs"]);
@@ -963,6 +964,20 @@ export function validateConfig(raw: Record<string, unknown>, path = "<config>"):
       out[name] = entry;
     }
     config.mcpServers = out;
+  }
+
+  if (raw.localModels !== undefined) {
+    const out: NonNullable<ShepherdConfig["localModels"]> = {};
+    for (const [model, spec] of Object.entries(asMapping(raw.localModels, `${path}:localModels`))) {
+      const p = `${path}:localModels.${model}`;
+      const rec = asMapping(spec, p);
+      assertKeys(rec, new Set(["provider", "command"]), p);
+      const provider = optString(rec, "provider", p);
+      const command = optString(rec, "command", p);
+      if (!provider || !command) throw new ConfigError(`${p}: provider and command are required`);
+      out[model] = { provider, command };
+    }
+    config.localModels = out;
   }
 
   // lspServers (D2) — stdio language servers powering the lsp_diagnostics tool

@@ -162,6 +162,18 @@ shepherd gate                   # runs the gates, prints the verdict
   on the bottom rail (`auto-edits ·` / `plan ·` in magenta / `bypass ·`). Hard rails never
   bend: banned wrappers and deny rules stay denied, and unattended runs (CI, `--print`)
   ignore modes entirely — an `ask` there still degrades to deny.
+- **Switching models on a one-model server:** servers like Splash hold one model at a time. List
+  how to start each under `localModels:` in `~/.shepherd.yaml` and `/model` offers them all;
+  picking one that is not loaded asks first, restarts the local server and switches.
+  `localModels` is read only from your home config, never from a project's, and Shepherd stops
+  only a server whose model is in that list. Server output goes to `~/.shepherd/logs/`.
+
+  ```yaml
+  localModels:
+    local/qwen4:
+      provider: splash
+      command: splash serve --model local/qwen4 --model-dir ~/models/qwen4 --port 8001
+  ```
 - **Interface:** colour reports state and nothing else: green means a test or typecheck command
   passed, amber means you are needed, red means something failed. Tool calls are logged one per
   row (`·` ran, `✓` verified, `✗` failed or rejected), and approvals and questions sit behind a

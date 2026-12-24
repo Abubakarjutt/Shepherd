@@ -132,6 +132,7 @@ export function providerModels(
   name: string,
 ): {
   model?: string;
+  baseUrl?: string;
   reasoningEffort?: ReasoningEffort;
   listModels?: () => Promise<ServedModel[]>;
   withModel?: (model: string, effort?: ReasoningEffort) => Provider;
@@ -148,6 +149,7 @@ export function providerModels(
   const configured = entry.reasoningEffort;
   return {
     ...known,
+    baseUrl,
     ...(configured !== undefined ? { reasoningEffort: configured } : {}),
     listModels: () => listServedModels(baseUrl, apiKey),
     withModel: (id, effort = configured) =>
