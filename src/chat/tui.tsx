@@ -1915,7 +1915,14 @@ export function ChatApp({
   // (getWindowSize treats 0 as "unknown") so the separator stays aligned.
   const rawCols = process.stdout.columns ?? 0;
   const cols = rawCols > 0 ? rawCols : 80;
+  // Read on every render: the ledger grows during a turn and holds a few rows.
+  const used = { input: 0, output: 0 };
+  for (const { tokens } of session.costUsage()) {
+    used.input += tokens.input + tokens.cacheRead + tokens.cacheWrite;
+    used.output += tokens.output;
+  }
   const rail = fitStatusLine({
+    used,
     width: Math.max(0, cols - 2),
     fraction: usage.fraction,
     mode: mode === "default" ? "" : mode === "edits" ? "auto-edits" : mode,
@@ -2167,6 +2174,7 @@ export function ChatApp({
               {rail.mode}
             </Text>
           )}
+          {rail.tokens !== "" && <Text dimColor>{`   ${rail.tokens}`}</Text>}
           {rail.model !== "" && <Text dimColor>{`   ${rail.model}`}</Text>}
           {rail.path !== "" && <Text dimColor>{`   ${rail.path}`}</Text>}
         </Text>

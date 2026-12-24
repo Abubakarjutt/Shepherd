@@ -27,9 +27,9 @@ describe("toolLine", () => {
 });
 
 describe("statusLine — always one row", () => {
-  const input = { fraction: 0.42, mode: "bypass", model: "claude claude-opus-5-5", path: "~/projects/a/very/long/path/to/Shepherd" };
+  const input = { fraction: 0.42, mode: "bypass", model: "claude claude-opus-5-5", path: "~/projects/a/very/long/path/to/Shepherd", used: { input: 12_400, output: 1_200 } };
   const widthOf = (s: ReturnType<typeof statusLine>): number =>
-    stringWidth(s.percent) + [s.mode, s.model, s.path].filter((p) => p !== "").reduce((a, p) => a + stringWidth(p) + 3, 0);
+    stringWidth(s.percent) + [s.tokens, s.mode, s.model, s.path].filter((p) => p !== "").reduce((a, p) => a + stringWidth(p) + 3, 0);
 
   test("never exceeds the width, from tiny to wide", () => {
     for (let width = 0; width <= 160; width++) expect(widthOf(statusLine({ ...input, width }))).toBeLessThanOrEqual(width);
@@ -40,5 +40,6 @@ describe("statusLine — always one row", () => {
     expect(s.mode).toBe("bypass");
     expect(s.path.endsWith("Shepherd")).toBe(true);
     expect(s.percent).toBe("context 42%");
+    expect(s.tokens).toBe("↑12.4k ↓1.2k tokens");
   });
 });

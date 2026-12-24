@@ -7,6 +7,7 @@
  */
 
 import stringWidth from "string-width";
+import { formatTokenCount } from "./cost";
 
 /** Short column labels for the built-in tools; other tools keep their own name. */
 const TOOL_LABELS: Readonly<Record<string, string>> = {
@@ -67,6 +68,7 @@ function truncateStart(text: string, width: number): string {
 
 export interface StatusLine {
   percent: string;
+  tokens: string;
   mode: string;
   model: string;
   path: string;
@@ -76,7 +78,8 @@ const GAP = 3;
 
 /**
  * The status line under the input, fitted to ONE row at any width: context use
- * and mode are kept, then the model, and the path gets what is left.
+ * and mode are kept, then the token totals, the model, and the path gets what
+ * is left.
  */
 export function statusLine(input: {
   width: number;
@@ -84,6 +87,8 @@ export function statusLine(input: {
   mode: string;
   model: string;
   path: string;
+  /** Session totals: everything sent to the model, and everything it wrote. */
+  used: { input: number; output: number };
 }): StatusLine {
   let room = input.width;
   const take = (text: string, gap = GAP): string => {
@@ -93,7 +98,8 @@ export function statusLine(input: {
   };
   const percent = take(`context ${String(Math.round(input.fraction * 100))}%`, 0);
   const mode = input.mode === "" ? "" : take(input.mode);
+  const tokens = take(`↑${formatTokenCount(input.used.input)} ↓${formatTokenCount(input.used.output)} tokens`);
   const model = take(input.model);
   const path = room > GAP + 8 ? truncateStart(input.path, room - GAP) : "";
-  return { percent, mode, model, path };
+  return { percent, tokens, mode, model, path };
 }
