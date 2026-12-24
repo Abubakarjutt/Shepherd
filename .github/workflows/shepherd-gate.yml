@@ -100,3 +100,4 @@ jobs:
           sandbox: docker
           image: "shepherd-gate:ci"
           mode: report-only
+# probe
