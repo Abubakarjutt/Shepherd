@@ -55,6 +55,8 @@ import { CONFIG_TEMPLATE, ConfigError, DEFAULT_CONFIG_PATH, GLOBAL_CONFIG_TEMPLA
 import { checkDocSet } from "./docs/validate";
 import { docsetPath, requiredKinds, scaffoldDoc } from "./docs/docset";
 import { detectBaseRef } from "./gates/diff";
+import { globMatch } from "./gates/glob";
+import { computeChangedFiles } from "./gates/selection";
 import { checkGateFloor, countConfiguredGates, runConfiguredGates } from "./gates/pipeline";
 import type { PipelineResult } from "./gates/pipeline";
 import { appendReason, assembleVerdict, EXIT_CODES, EXIT_CONFIG_ERROR } from "./gates/verdict";
@@ -740,6 +742,23 @@ async function cmdGate(opts: CliOptions): Promise<void> {
     if (!floor.ok) {
       verdict.verdict = "needs-human";
       verdict.reason = appendReason(verdict.reason, floor.reason);
+      log(`⚠ ${verdict.reason}`);
+    }
+  }
+
+  // Opt-in: changes to listed paths go to a person, however green the gates are.
+  const sensitive = config.sensitivePaths ?? [];
+  if (verdict.verdict === "pass" && sensitive.length > 0) {
+    const changed = baseRef === undefined ? null : await computeChangedFiles(cwd, baseRef);
+    const hits = changed?.ok ? changed.files.filter((f) => sensitive.some((g) => globMatch(f, g))) : null;
+    if (hits === null || hits.length > 0) {
+      verdict.verdict = "needs-human";
+      verdict.reason = appendReason(
+        verdict.reason,
+        hits === null
+          ? "sensitivePaths is configured but the changed files cannot be computed"
+          : `sensitive paths changed: ${hits.slice(0, 10).join(", ")}${hits.length > 10 ? ` (+${hits.length - 10} more)` : ""}`,
+      );
       log(`⚠ ${verdict.reason}`);
     }
   }

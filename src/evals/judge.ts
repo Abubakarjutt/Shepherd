@@ -134,6 +134,9 @@ export async function runJudgeTurn(options: JudgeTurnOptions): Promise<JudgeVerd
   return parseJudgeVerdict(turn.replyText);
 }
 
+/** The OAuth adapter talks to the same vendor as the API-key one. */
+const vendorOf = (adapter: string): string => (adapter === "oauth" ? "anthropic" : adapter);
+
 /**
  * Foreign-judge enforcement (the protocol's documented invariant, enforced at
  * this path's introduction): the judge's config key, adapter name, and model
@@ -152,7 +155,7 @@ export function assertForeignJudge(judge: ResolvedProvider, trialProviders: Reso
         `judge config key '${judge.name}' matches a trial provider — the executor would grade itself`,
       );
     }
-    if (judge.provider.name === trial.provider.name) {
+    if (vendorOf(judge.provider.name) === vendorOf(trial.provider.name)) {
       throw new ProtocolViolation(
         "foreign-judge",
         `judge adapter '${judge.provider.name}' matches a trial provider's adapter — the executor would grade itself`,

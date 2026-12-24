@@ -141,10 +141,12 @@ export function resolveMention(token: string, cwd: string): MentionResolution {
  * blank lines — first-occurrence order, deduplicated by resolved path. No
  * mentions → the text comes back byte-identical (every existing call site and
  * test unchanged). The first unresolvable token throws MentionError — session
- * callers sit before any mutation, so nothing is touched on failure.
+ * callers sit before any mutation, so nothing is touched on failure. `source`
+ * limits which text is scanned: a custom command's template stays literal, so
+ * only the line the user typed is read.
  */
-export function expandMentions(text: string, cwd: string): string {
-  const tokens = parseMentions(text);
+export function expandMentions(text: string, cwd: string, source: string = text): string {
+  const tokens = parseMentions(source);
   if (tokens.length === 0) return text;
   const sections: string[] = [];
   const seen = new Set<string>();

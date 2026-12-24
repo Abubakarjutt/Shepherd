@@ -59,6 +59,7 @@ const TOP_LEVEL_KEYS = new Set([
   "task",
   "fanOut",
   "approvers",
+  "sensitivePaths",
   "providers",
   "defaultProvider",
   "defaultModel",
@@ -876,6 +877,10 @@ export function validateConfig(raw: Record<string, unknown>, path = "<config>"):
   // approvers
   if (raw.approvers !== undefined) {
     config.approvers = reqStringArray(raw, "approvers", path);
+  }
+
+  if (raw.sensitivePaths !== undefined) {
+    config.sensitivePaths = reqStringArray(raw, "sensitivePaths", path);
   }
 
   // providers (BYOK / OpenAI-compatible servers)

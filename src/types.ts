@@ -544,6 +544,8 @@ export interface ShepherdConfig {
    */
   fanOut?: { perTurn?: number };
   approvers: string[]; // override approvers (PRGate pattern)
+  /** Globs; a change to a matching file sends an otherwise passing run to a person. */
+  sensitivePaths?: string[];
   providers: Record<string, ProviderEntryConfig>; // BYOK / OpenAI-compatible servers
   defaultProvider?: string;
   defaultModel?: string;

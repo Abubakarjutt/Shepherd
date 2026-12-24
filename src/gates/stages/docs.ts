@@ -124,7 +124,8 @@ export async function docsConformanceStage(opts: DocsConformanceOptions): Promis
     const kind = classifyFile(f);
     return kind === "source" || kind === "tests";
   });
-  const hasSpec = opts.spec !== null && opts.spec !== undefined;
+  // A spec marked `status: done` no longer licenses code changes.
+  const hasSpec = opts.spec !== null && opts.spec !== undefined && !opts.spec.closed;
   const status = specDrivenStatus(codeFiles.length, hasSpec);
 
   if (status === "fail") {
