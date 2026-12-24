@@ -176,6 +176,7 @@ interactive chat only),
 `/mcp_<server>_<prompt>` `key=value ...` (invoke an MCP server prompt — rendered into
 your message; interactive chat only),
 `/permissions` (current mode + the effective rules, tagged `[config]` or `[local]`),
+`/theme` (show or switch the color theme — see **Color themes**),
 `/clear` (reset the conversation), `/exit`. Ctrl+C quits.
 
 **Sessions are saved** to `.shepherd/sessions/<id>.jsonl` (gitignored — machine-local
@@ -190,6 +191,17 @@ log (resumable standalone, like any session), and the parent stays untouched; bo
 branches then diverge independently. The fork's checkpoint store starts at the fork point
 (the parent's rewind points stay with the parent); with saving off, the fork is in memory
 only. Branching a saved conversation: `/resume <id>` then `/fork`.
+
+**Color themes (`theme:`):** `.shepherd.yaml` accepts `theme: default | colorblind` — a
+closed set, display-only (the interactive TUI; print mode, the task runner, sessions, and
+the Provider seam never see a color choice). `default` is the historical palette — cyan
+accent, green success, red error, yellow warn, magenta highlight; `colorblind` swaps the
+one color-vision-confused pair (success → blue, error → bright red) and is an ANSI-16
+best effort, not a full simulation. `/theme` (no argument) shows the active theme;
+`/theme default|colorblind` switches it — **for the session only**; the `theme:` config
+key is the persistence mechanism. `NO_COLOR` in the environment (any non-empty value, per
+no-color.org) overrides both and renders the TUI monochrome. Colors are semantic ANSI
+names only — never a forced background, so the UI adapts to your terminal theme.
 
 **Context compaction:** past 85% of the provider's context window (default 200k tokens;
 override per provider with `contextWindow`), the history is summarized in place by the model

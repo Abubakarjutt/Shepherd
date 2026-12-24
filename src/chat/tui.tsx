@@ -71,6 +71,12 @@
  * independently and the parent stays untouched. The fork's checkpoint store
  * starts at the fork point (the parent's rewind points stay with the parent).
  *
+ * D7 color themes: every semantic color site reads the resolved palette
+ * (./theme — "default" | "colorblind" from the config `theme:` key, /theme
+ * switching session-locally). NO_COLOR in the environment wins over any
+ * theme and forces monochrome. Display-only: sessions, print mode, and the
+ * task runner never see a color choice.
+ *
  * The ChatSession is built BEFORE render by a factory the TUI can call again
  * for /resume; both the approval and event seams delegate into a mutable
  * bridge that ChatApp installs on mount and nulls on unmount. Before mount
@@ -106,6 +112,8 @@ import { loadImageAttachment, formatBytes } from "./images";
 import { lastAtToken, replaceTrailingToken, listMentionCandidates } from "./mentions";
 import { parsePromptArgs, renderPromptText } from "../mcp/prompts";
 import type { McpPromptCommand } from "../mcp/prompts";
+import { handleThemeCommand, resolveTheme, DEFAULT_THEME } from "./theme";
+import type { ThemeName, ThemePalette } from "./theme";
 
 /** Mutable bridge: the TUI installs approval/event/question handlers on mount; ChatSession delegates to them. */
 export interface ChatBridge {
@@ -129,6 +137,12 @@ export interface ChatLaunchOptions {
   providerName: string;
   model: string;
   cwd: string;
+  /**
+   * D7: TUI color theme (config `theme:`) — display-only; print mode and the
+   * task runner pass none (the "default" palette applies by absence). /theme
+   * switches the session's theme; NO_COLOR overrides everything.
+   */
+  theme?: ThemeName;
   /**
    * Effective rule set (config + saved local rules) — shared BY REFERENCE with
    * every session the TUI builds, so "always allow" rules added mid-session
@@ -225,6 +239,7 @@ const BUILTIN_HINTS: ReadonlyArray<[string, string]> = [
   ["/remember", "remember a workspace fact"],
   ["/permissions", "show mode + rules"],
   ["/mode", "cycle or set permission mode"],
+  ["/theme", "show or switch color theme"],
   ["/compact", "summarize + compact context"],
   ["/clear", "start a new conversation"],
   ["/exit", "leave shepherd"],
@@ -248,6 +263,8 @@ const HELP_TEXT =
   "  /permissions     show permission mode + active rules\n" +
   "  /mode            cycle permission mode (same as shift+tab)\n" +
   "  /mode <name>      set directly: default, edits, plan, or bypass\n" +
+  "  /theme           show the color theme (NO_COLOR env overrides every theme — monochrome)\n" +
+  "  /theme <name>     switch for this session: default or colorblind (persist with theme: in .shepherd.yaml)\n" +
   "  /compact         preview a compaction summary, confirm to apply\n" +
   "  /<skill> [args]  invoke a skill with your request\n" +
   "  /<command> [args] run a custom command template (.shepherd/commands/, .claude/commands/ — $ARGUMENTS/$1-$9 substitution)\n" +
@@ -319,11 +336,16 @@ function truncate(text: string, max: number): string {
   return oneLine.length > max ? `${oneLine.slice(0, max - 1)}…` : oneLine;
 }
 
-/** Meter hue by context pressure — yellow when stale tool-output clearing starts, red at the summarization threshold (compaction.ts). */
-function meterColor(fraction: number): "green" | "yellow" | "red" {
-  if (fraction >= SUMMARIZE_THRESHOLD_FRACTION) return "red";
-  if (fraction >= CLEAR_START_FRACTION) return "yellow";
-  return "green";
+/**
+ * Meter hue by context pressure — semantic ROLE, not a raw color (D7): the
+ * palette maps success/warn/error, so the meter follows the theme (and goes
+ * monochrome under NO_COLOR). yellow-equivalent when stale tool-output
+ * clearing starts, red-equivalent at the summarization threshold (compaction.ts).
+ */
+function meterColor(fraction: number): "success" | "warn" | "error" {
+  if (fraction >= SUMMARIZE_THRESHOLD_FRACTION) return "error";
+  if (fraction >= CLEAR_START_FRACTION) return "warn";
+  return "success";
 }
 
 /** The input prompt — width is measured at runtime; the caret math must use the same value. */
@@ -526,6 +548,8 @@ export interface ChatAppProps {
   customCommands?: CustomCommand[];
   /** Notifies the launcher when /model hot-swaps, so resumed sessions inherit the choice. */
   onProviderSwitch?: (entry: ProviderCatalogEntry) => void;
+  /** D7: initial color theme (config `theme:`); /theme switches it for the session. */
+  theme?: ThemeName;
 }
 
 export function ChatApp({
@@ -542,10 +566,16 @@ export function ChatApp({
   mcpPrompts,
   customCommands = [],
   onProviderSwitch,
+  theme,
 }: ChatAppProps) {
   const { exit } = useApp();
   const { setCursorPosition } = useCursor();
   const [session, setSession] = useState(initialSession);
+  // D7: session-local color theme — /theme switches it, config seeds it.
+  // Display-only: the palette resolves per render (NO_COLOR is read live),
+  // and nothing outside this component ever sees a color choice.
+  const [themeName, setThemeName] = useState<ThemeName>(theme ?? DEFAULT_THEME);
+  const palette: ThemePalette = resolveTheme(themeName, process.env);
   // Permission mode (auto mode) — Shift+Tab cycles; bridge.mode keeps resumed sessions in sync.
   const [mode, setMode] = useState<PermissionMode>(bridge.mode);
   // Synchronous mirror of `mode`: a coalesced input chunk can cycle the mode
@@ -1151,6 +1181,18 @@ export function ChatApp({
       return;
     }
 
+    // /theme (D7) — session-local color theme: status (no arg) or switch
+    // (default | colorblind). Display-only — handleThemeCommand is pure; the
+    // TUI applies the result. Nothing persists, and NO_COLOR wins over any
+    // theme at render time (resolveTheme reads the env live).
+    if (text === "/theme" || text.startsWith("/theme ")) {
+      const arg = text.slice("/theme".length).trim();
+      const result = handleThemeCommand(arg, themeName);
+      if (result.kind === "switch") setThemeName(result.theme);
+      setItems((prev) => [...prev, nextItem("system", result.note)]);
+      return;
+    }
+
     // /compact — manual compaction: preview the summary, then confirm BEFORE
     // replacing history (Claude Code SummarizePreview pattern). Anything other
     // than an explicit "apply compaction" answer discards — the safe direction.
@@ -1593,7 +1635,7 @@ export function ChatApp({
           <Box key={item.id} paddingX={1}>
             {item.kind === "brand" && (
               <Text>
-                <Text bold color="cyan">
+                <Text bold color={palette.accent}>
                   shepherd
                 </Text>
                 <Text dimColor> · {item.text}</Text>
@@ -1601,7 +1643,7 @@ export function ChatApp({
             )}
             {item.kind === "user" && (
               <Text>
-                <Text color="cyan" bold>
+                <Text color={palette.accent} bold>
                   ❯{" "}
                 </Text>
                 <Text>{item.text}</Text>
@@ -1611,12 +1653,12 @@ export function ChatApp({
             {item.kind === "tool" && (
               <Text dimColor>
                 ▸ {item.text}
-                {item.ok === true && <Text color="green"> ✓</Text>}
-                {item.ok === false && <Text color="red"> ✗</Text>}
+                {item.ok === true && <Text color={palette.success}> ✓</Text>}
+                {item.ok === false && <Text color={palette.error}> ✗</Text>}
               </Text>
             )}
             {item.kind === "system" && <Text dimColor>{item.text}</Text>}
-            {item.kind === "error" && <Text color="red">{item.text}</Text>}
+            {item.kind === "error" && <Text color={palette.error}>{item.text}</Text>}
           </Box>
         )}
       </Static>
@@ -1624,11 +1666,11 @@ export function ChatApp({
         <Box
           flexDirection="column"
           borderStyle="round"
-          borderColor={pending.tool === "exit_plan_mode" ? "magenta" : "yellow"}
+          borderColor={pending.tool === "exit_plan_mode" ? palette.highlight : palette.warn}
           margin={1}
           paddingX={1}
         >
-          <Text bold color={pending.tool === "exit_plan_mode" ? "magenta" : "yellow"}>
+          <Text bold color={pending.tool === "exit_plan_mode" ? palette.highlight : palette.warn}>
             {pending.tool === "exit_plan_mode" ? "plan approval" : "approval"}
           </Text>
           {pending.tool === "exit_plan_mode" ? (
@@ -1646,22 +1688,22 @@ export function ChatApp({
             {pending.tool === "exit_plan_mode" ? (
               <>
                 <Text>
-                  <Text color="green" bold>1</Text>/y  approve — begin execution with full tools
+                  <Text color={palette.success} bold>1</Text>/y  approve — begin execution with full tools
                 </Text>
                 <Text>
-                  <Text color="red" bold>3</Text>/n  reject — revise the plan (esc also rejects — enter never allows)
+                  <Text color={palette.error} bold>3</Text>/n  reject — revise the plan (esc also rejects — enter never allows)
                 </Text>
               </>
             ) : (
               <>
                 <Text>
-                  <Text color="green" bold>1</Text>/y  allow once
+                  <Text color={palette.success} bold>1</Text>/y  allow once
                 </Text>
                 <Text>
-                  <Text color="green" bold>2</Text>/a  always allow — save rule (.shepherd/permissions.json)
+                  <Text color={palette.success} bold>2</Text>/a  always allow — save rule (.shepherd/permissions.json)
                 </Text>
                 <Text>
-                  <Text color="red" bold>3</Text>/n  deny (esc also denies — enter never allows)
+                  <Text color={palette.error} bold>3</Text>/n  deny (esc also denies — enter never allows)
                 </Text>
               </>
             )}
@@ -1669,8 +1711,8 @@ export function ChatApp({
         </Box>
       )}
       {pendingQuestion !== null && (
-        <Box flexDirection="column" borderStyle="round" borderColor="cyan" margin={1} paddingX={1}>
-          <Text bold color="cyan">
+        <Box flexDirection="column" borderStyle="round" borderColor={palette.accent} margin={1} paddingX={1}>
+          <Text bold color={palette.accent}>
             question
           </Text>
           <Text>{pendingQuestion.question}</Text>
@@ -1678,7 +1720,7 @@ export function ChatApp({
             <Box flexDirection="column" marginTop={1}>
               {pendingQuestion.options.map((o, i) => (
                 <Text key={i}>
-                  <Text color="green" bold>
+                  <Text color={palette.success} bold>
                     {i + 1}
                   </Text>
                   {`. ${o}`}
@@ -1699,7 +1741,7 @@ export function ChatApp({
           {thinkingText !== "" && <Text dimColor>{tailLines(thinkingText, THINKING_MAX_LINES)}</Text>}
           {streamText !== "" && <Text>{streamText}</Text>}
           <Text>
-            <Text color="cyan">{SPINNER[spin] ?? "⠋"}</Text>
+            <Text color={palette.accent}>{SPINNER[spin] ?? "⠋"}</Text>
             <Text dimColor>
               {" "}
               {status ?? "working…"}
@@ -1717,7 +1759,7 @@ export function ChatApp({
           {todoRows.map((row, i) => (
             <Text key={i}>
               <Text
-                color={row.status === "completed" ? "green" : row.status === "in_progress" ? "cyan" : undefined}
+                color={row.status === "completed" ? palette.success : row.status === "in_progress" ? palette.accent : undefined}
                 dimColor={row.status === "pending"}
                 bold={row.status === "in_progress"}
               >
@@ -1740,14 +1782,14 @@ export function ChatApp({
       <Box paddingX={1} justifyContent="space-between">
         <Text>
           <Text dimColor>ctx </Text>
-          <Text color={meterColor(usage.fraction)}>{"█".repeat(filled)}</Text>
+          <Text color={palette[meterColor(usage.fraction)]}>{"█".repeat(filled)}</Text>
           <Text dimColor>
             {"░".repeat(10 - filled)} {pct}%
           </Text>
         </Text>
         <Text dimColor>
           {mode !== "default" && (
-            <Text color={mode === "bypass" ? "red" : mode === "plan" ? "magenta" : "yellow"} bold>
+            <Text color={mode === "bypass" ? palette.error : mode === "plan" ? palette.highlight : palette.warn} bold>
               {mode === "bypass" ? "bypass" : mode === "plan" ? "plan" : "auto-edits"} ·{" "}
             </Text>
           )}
@@ -1770,7 +1812,7 @@ export function ChatApp({
           approval prompt hides it. */}
       {pending === null && (
         <Box paddingX={1}>
-          <Text color="cyan" bold>
+          <Text color={palette.accent} bold>
             {PROMPT}
           </Text>
           {/* Fixed width makes the wrap point deterministic: prompt + this Box
@@ -1857,6 +1899,7 @@ export function launchChat(options: ChatLaunchOptions): Instance {
       mcpNotes={options.mcpNotes ?? []}
       mcpPrompts={options.mcpPrompts ?? []}
       customCommands={commands}
+      theme={options.theme}
       onProviderSwitch={(entry) => {
         if (entry.provider !== undefined) currentProvider = entry.provider;
       }}
