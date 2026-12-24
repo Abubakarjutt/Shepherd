@@ -1,19 +1,14 @@
 /**
  * M6 interactive TUI (ink) — the conversation surface over ChatSession.
  *
- * Layout: <Static> transcript on top (scrolls away permanently), a dynamic
- * activity area (streaming deltas, status with a braille spinner, the approval
- * prompt), then a persistent bottom rail — live context meter, provider/model,
- * cwd — and the input line last, with the hardware caret placed at the
- * insertion point (useCursor), so typing behaves like every terminal prompt.
- * Slash hints render between rail and input while typing a single-token
- * command (tab completes the first match).
+ * Layout, after Claude Code's: <Static> transcript on top (scrolls away
+ * permanently), then what is live (streaming reply, spinner, checklist, a
+ * decision box), then the input between two rules with the hardware caret at
+ * the insertion point (useCursor), command hints and a one-row footer below it.
  *
  * Design: semantic ANSI colors only, never a forced background — the UI adapts
- * to the user's terminal theme instead of hardcoding dark. One memorable
- * element: the rail's context meter, green → yellow → red as the window
- * approaches the compaction threshold. Motion is activity-only: the spinner and
- * elapsed seconds run while a turn is in flight, nothing ambient.
+ * to the user's terminal theme instead of hardcoding dark. Motion is
+ * activity-only: the spinner and elapsed seconds run while a turn is in flight.
  *
  * M6 commands: /model (list + hot-swap via resolveProviderEntry catalog),
  * /resume (list saved sessions + resume by number or id), /compact (manual
@@ -36,7 +31,7 @@
  * the next turn automatically.
  *
  * C2 todo visibility (Claude Code parity): a live checklist panel — one row
- * per todo (pending ○, in_progress ▶, completed ✓) plus a done counter —
+ * per todo (pending ☐, in_progress ◼, completed ☒) plus a done counter —
  * renders between the activity area and the bottom rail whenever the session
  * has todos. It's a host-side view of session.getTodos(): no model-visible or
  * persistence changes. Rows are width-truncated to exactly one terminal line
@@ -123,7 +118,9 @@ import { loadImageAttachment, formatBytes } from "./images";
 import { lastAtToken, replaceTrailingToken, listMentionCandidates, MentionError, expandMentions } from "./mentions";
 import { parsePromptArgs, renderPromptText } from "../mcp/prompts";
 import type { McpPromptCommand } from "../mcp/prompts";
-import { MARK_GLYPHS, statusLine as fitStatusLine, toolLine, toolMark, truncateEnd } from "./view";
+import { footer as fitFooter, isQuiet, MARK_GLYPHS, quietSummary, toolLine, toolMark, truncateEnd } from "./view";
+import { renderMarkdown } from "./markdown";
+import { formatTokenCount } from "./cost";
 import pkg from "../../package.json";
 import { logTail, serverLog, switchServer, type LocalModel } from "../providers/localModels";
 import { modelChoices, modelListing, pickerWindow, pickModel, type ModelChoice, type ProviderModels } from "./models";
@@ -255,13 +252,17 @@ type ViewItem = {
   tool?: string;
   /** Tool verdict — set when the result arrives; rendered as a colored ✓/✗. */
   ok?: boolean;
+  /** A run of look-only calls shown as one row: their tool names. */
+  quiet?: string[];
+  /** Refused before it started: there is no call to describe. */
+  rejected?: boolean;
 };
 
 let itemCounter = 0;
 const nextItem = (kind: ViewItem["kind"], text: string): ViewItem => ({ id: ++itemCounter, kind, text });
 
-/** Braille spinner frames — the only ambient motion, and only while busy. */
-const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+/** Spinner frames — the only ambient motion, and only while busy. */
+const SPINNER = ["·", "✢", "✳", "✶", "✻", "✽", "✻", "✶", "✳", "✢"];
 
 /** Built-in slash commands for the typing hints (discovered skills are appended live). */
 const BUILTIN_HINTS: ReadonlyArray<[string, string]> = [
@@ -324,14 +325,6 @@ const HELP_TEXT =
   "shift+tab cycles permission mode: default → auto-edits (file edits auto-approved) → plan (read-only exploration — the agent proposes a plan for your approval) → bypass (all prompts auto-approved).\n" +
   "read-only commands and the repo's own test/typecheck commands are auto-approved; everything else asks.\n" +
   "hard rails never bend: banned interpreter/shell wrappers are denied, deny rules win, unattended runs ignore modes.";
-
-/** System note shown when the permission mode changes (Shift+Tab cycle or /mode). */
-const MODE_NOTES: Record<PermissionMode, string> = {
-  default: "permission mode: default — asks route to you",
-  edits: "permission mode: auto-edits — file edits are approved automatically; commands still ask",
-  plan: "permission mode: plan — read-only exploration; the agent proposes a plan via exit_plan_mode for your approval before any changes",
-  bypass: "permission mode: bypass — ALL prompts are approved automatically; deny rules and banned wrappers still block",
-};
 
 /**
  * Shift+Tab encoding normalizer. Terminals disagree on the bytes: standard
@@ -464,7 +457,7 @@ export function questionPanelRows(
   cols: number,
 ): number {
   const text = (part: string): number => busyBlockLines([part], cols - 2);
-  let rows = 1 + text(question.question); // top margin + the question
+  let rows = 3 + text(question.question); // top margin, both borders, the question
   const options = question.options ?? [];
   // Options sit in a column beside their 6-wide key.
   if (options.length > 0) rows += 1 + options.reduce((sum, o) => sum + busyBlockLines([o], cols - 8), 0);
@@ -473,12 +466,12 @@ export function questionPanelRows(
 
 /**
  * C2: todo checklist panel status markers. Pure (exported for tests):
- * completed ✓ (green), in_progress ▶ (cyan, bold), pending ○ (dim).
+ * completed ☒ (dim), in_progress ◼ (bold), pending ☐ (dim).
  */
 export const TODO_MARKERS: Record<TodoItem["status"], string> = {
-  completed: "✓",
-  in_progress: "▶",
-  pending: "○",
+  completed: "☒",
+  in_progress: "◼",
+  pending: "☐",
 };
 
 /**
@@ -726,33 +719,34 @@ function SkillPicker({ query, index, skills, color }: { query: string; index: nu
 
 /** One line of the work log: what ran, and whether it verified anything. */
 function ToolRow({ item, palette, width }: { item: ViewItem; palette: ThemePalette; width: number }) {
+  if (item.quiet !== undefined) {
+    return (
+      <Text dimColor wrap="truncate-end">
+        {MARK_GLYPHS.ran} {quietSummary(item.quiet)}
+      </Text>
+    );
+  }
   const mark = item.ok === undefined ? "ran" : toolMark(item.tool ?? "", item.text, item.ok);
   const color = mark === "verified" ? palette.success : mark === "failed" ? palette.error : undefined;
   return (
-    <Box paddingLeft={2}>
-      <Text color={color} dimColor={mark === "ran"}>
-        {MARK_GLYPHS[mark]}{" "}
+    <Box flexDirection="column">
+      <Text color={color}>
+        {MARK_GLYPHS[mark]} {toolLine(item.tool ?? "", truncateEnd(item.text, width), width)}
       </Text>
-      <Text dimColor={mark === "ran"} color={color}>
-        {toolLine(item.tool ?? "", truncateEnd(item.text, width), width)}
-      </Text>
+      {mark === "failed" && <Text dimColor>  ⎿  {item.rejected === true ? "rejected before it ran" : "failed"}</Text>}
     </Box>
   );
 }
 
-/** Anything waiting on the person: the same left bar as the masthead, in the state's colour. */
+/** Anything waiting on the person: a rounded box in the state's colour. */
 function Decision({ color, children }: { color: string | undefined; children: ReactNode }) {
   return (
     <Box
       flexDirection="column"
-      borderStyle="bold"
+      borderStyle="round"
       borderColor={color}
-      borderTop={false}
-      borderRight={false}
-      borderBottom={false}
-      marginX={1}
       marginTop={1}
-      paddingLeft={1}
+      paddingX={1}
     >
       {children}
     </Box>
@@ -835,9 +829,8 @@ export function ChatApp({
     const out: ViewItem[] = [
       nextItem(
         "brand",
-        `${initialSession.model} via ${providerName}   ${tildePath(cwd)}${persisted ? "" : "   history not saved"}`,
+        `${initialSession.model} · ${providerName}${persisted ? "" : " · history not saved"}\n${tildePath(cwd)}`,
       ),
-      nextItem("system", "Type a request, or /help for commands."),
     ];
     for (const note of mcpNotes) out.push(nextItem("system", note));
     return out;
@@ -861,6 +854,13 @@ export function ChatApp({
   const pendingResolve = useRef<((ok: boolean) => void) | null>(null);
   const pendingQuestionResolve = useRef<((answer: string) => void) | null>(null);
   const openTool = useRef<ViewItem | null>(null);
+  // Look-only calls wait here and are printed as one row when something else happens.
+  const quietCalls = useRef<string[]>([]);
+  const takeQuiet = (): ViewItem[] => {
+    const calls = quietCalls.current;
+    quietCalls.current = [];
+    return calls.length === 0 ? [] : [{ ...nextItem("tool", ""), quiet: calls }];
+  };
   const resumeList = useRef<SessionSummary[]>([]);
   const busyStart = useRef(0);
   // chat-auto-continue: the settled status of the most recent turn — null until
@@ -967,6 +967,8 @@ export function ChatApp({
   useEffect(() => {
     bridge.approval = (request) =>
       new Promise<boolean>((resolve) => {
+        const quiet = takeQuiet();
+        if (quiet.length > 0) setItems((prev) => [...prev, ...quiet]);
         pendingResolve.current = resolve;
         setPending(request);
       });
@@ -977,13 +979,13 @@ export function ChatApp({
       });
     bridge.onEvent = (event) => {
       if (event.type === "model.step") {
-        setStatus("thinking…");
+        setStatus("Thinking…");
         setStreamText("");
       } else if (event.type === "tool.call") {
         openTool.current = { ...nextItem("tool", event.inputSummary ?? ""), tool: event.tool };
-        setStatus(toolLine(event.tool, event.inputSummary ?? "", 60));
+        setStatus(toolLine(event.tool, event.inputSummary ?? "", 50));
       } else if (event.type === "tool.result") {
-        setStatus(`${event.tool} ${event.ok ? "done" : "failed"}`);
+        setStatus("Working…");
         // Printed as it finishes. No open call = rejected before it started.
         const call = openTool.current;
         const row =
@@ -991,9 +993,15 @@ export function ChatApp({
             ? { ...call, ok: event.ok }
             : event.ok
               ? null
-              : { ...nextItem("tool", "rejected"), tool: event.tool, ok: false };
+              : { ...nextItem("tool", ""), tool: event.tool, ok: false, rejected: true };
         openTool.current = null;
-        if (row !== null) setItems((prev) => [...prev, row]);
+        if (row === null) return;
+        if (isQuiet(event.tool, event.ok)) quietCalls.current.push(event.tool);
+        // The checklist is drawn live below, so its own calls are not logged.
+        else if (event.tool !== "todo" || !event.ok) {
+          const rows = [...takeQuiet(), row];
+          setItems((prev) => [...prev, ...rows]);
+        }
       }
       else if (event.type === "session.compact") {
         setStatus(
@@ -1142,10 +1150,10 @@ export function ChatApp({
       mentionSource?: string,
     ) => {
       setBusy(true);
-      setStatus("thinking…");
+      setStatus("Thinking…");
       setStreamText("");
       setInterruptPending(false);
-        openTool.current = null;
+      openTool.current = null;
       if (echo) {
         // The person's own turn starts a fresh stall allowance.
         continueStalls.current = 0;
@@ -1166,7 +1174,7 @@ export function ChatApp({
         // before any rendering work — so the settle effect (which fires when
         // busy flips false in the finally below) always sees the fresh status.
         lastTurnStatus.current = result.status;
-        const additions: ViewItem[] = [];
+        const additions: ViewItem[] = takeQuiet();
         // A call that never reported a result (interrupted) is still logged.
         if (openTool.current !== null) additions.push(openTool.current);
         openTool.current = null;
@@ -1193,8 +1201,10 @@ export function ChatApp({
         // chat-auto-continue: a thrown turn never auto-continues — null status
         // is idle for decideContinuation (the error item already surfaced).
         lastTurnStatus.current = null;
+        const quiet = takeQuiet();
         setItems((prev) => [
           ...prev,
+          ...quiet,
           nextItem("error", `error: ${err instanceof Error ? err.message : String(err)}`),
         ]);
       } finally {
@@ -1347,7 +1357,7 @@ export function ChatApp({
     }
     if (text === "/clear") {
       session.reset();
-        openTool.current = null;
+      openTool.current = null;
       setAttachments([]); // C3: a new conversation carries no queued images
       setItems([nextItem("system", "conversation cleared")]);
       return;
@@ -1687,7 +1697,6 @@ export function ChatApp({
       setMode(target);
       bridge.mode = target; // resumed sessions inherit the choice
       session.setMode(target);
-      setItems((prev) => [...prev, nextItem("system", MODE_NOTES[target])]);
       return;
     }
 
@@ -2034,10 +2043,6 @@ export function ChatApp({
         if (!interruptPending) {
           session.requestInterrupt();
           setInterruptPending(true);
-          setItems((prev) => [
-            ...prev,
-            nextItem("system", "interrupt requested — applies at the next safe point (an in-flight tool finishes first)"),
-          ]);
         }
         return;
       }
@@ -2048,7 +2053,7 @@ export function ChatApp({
           continueStalls.current = 0;
           lastContinueKey.current = null;
           setValue("");
-          setItems((prev) => [...prev, nextItem("user", `⟳ ${typed} — queued, joins the running turn`)]);
+          setItems((prev) => [...prev, nextItem("user", `${typed} (queued)`)]);
         }
         return;
       }
@@ -2068,7 +2073,7 @@ export function ChatApp({
             continueStalls.current = 0;
             lastContinueKey.current = null;
             setValue("");
-            setItems((prev) => [...prev, nextItem("user", `⟳ ${combined} — queued, joins the running turn`)]);
+            setItems((prev) => [...prev, nextItem("user", `${combined} (queued)`)]);
           }
           return;
         }
@@ -2087,7 +2092,6 @@ export function ChatApp({
       setMode(next);
       bridge.mode = next; // resumed sessions inherit the choice
       session.setMode(next);
-      setItems((prev) => [...prev, nextItem("system", MODE_NOTES[next])]);
       return;
     }
     if (key.return) {
@@ -2151,39 +2155,42 @@ export function ChatApp({
   const rawCols = process.stdout.columns ?? 0;
   const cols = rawCols > 0 ? rawCols : 80;
   // Read on every render: the ledger grows during a turn and holds a few rows.
-  const used = { input: 0, output: 0 };
-  for (const { tokens } of session.costUsage()) {
-    used.input += tokens.input + tokens.cacheRead + tokens.cacheWrite;
-    used.output += tokens.output;
-  }
-  const rail = fitStatusLine({
-    used,
+  let written = 0;
+  for (const { tokens } of session.costUsage()) written += tokens.output;
+  const rail = fitFooter({
     width: Math.max(0, cols - 2),
     fraction: usage.fraction,
-    mode: mode === "default" ? "" : mode === "edits" ? "auto-edits" : mode,
-    model: `${currentKey} ${session.model}`,
-    path: tildePath(cwd),
+    warnAt: CLEAR_START_FRACTION,
+    mode,
+    model: session.model,
   });
-  const ruleLine = "─".repeat(Math.max(0, cols - 2));
+  const ruleLine = "─".repeat(Math.max(0, cols));
 
   // C1 busy-block content — computed ONCE so the caret-height math and the
   // render below use identical strings (identical wrap model, identical rows).
-  const statusLine = waiting ? "" : `${SPINNER[spin] ?? "⠋"} ${status ?? "working…"}${elapsed > 0 ? ` ${elapsed}s` : ""}`;
+  const spinnerDetail = [
+    ...(elapsed > 0 ? [`${String(elapsed)}s`] : []),
+    ...(written > 0 ? [`↓ ${formatTokenCount(written)} tokens`] : []),
+    interruptPending ? "interrupting at the next safe point" : "esc to interrupt",
+  ].join(" · ");
+  const spinnerLine = waiting
+    ? ""
+    : truncateEnd(`${SPINNER[spin] ?? "·"} ${status ?? "Working…"} (${spinnerDetail})`, Math.max(1, cols - 2));
   // Only the last few ROWS of what is streaming: the finished reply is printed whole.
   const streamTail =
     streamText === ""
       ? ""
-      : tailLines(wrapAnsi(streamText.trimEnd(), Math.max(1, cols - 4), { trim: false, hard: true }), LIVE_MAX_LINES);
+      : tailLines(wrapAnsi(renderMarkdown(streamText.trimEnd()), Math.max(1, cols - 4), { trim: false, hard: true }), LIVE_MAX_LINES);
   const queuedCount = session.queuedSteering;
   const controlIndicator =
-    interruptPending || queuedCount > 0
-      ? `${interruptPending ? "⎋ interrupt requested — applies at the next safe point" : ""}${interruptPending && queuedCount > 0 ? " · " : ""}${queuedCount > 0 ? `⟳ ${queuedCount} message${queuedCount === 1 ? "" : "s"} queued — joins the running turn` : ""}`
-      : "";
+    queuedCount > 0 ? `${String(queuedCount)} message${queuedCount === 1 ? "" : "s"} queued — joins the running turn` : "";
 
   // C2: checklist panel content — computed ONCE so the caret math and the
   // render below use identical rows/widths.
-  const todoRows = todoPanelRows(todos, cols - 2);
-  const todoHeader = todoPanelHeader(todos, cols - 2);
+  // A finished checklist has nothing left to show.
+  const shownTodos = todos.some((t) => t.status !== "completed") ? todos : [];
+  const todoRows = todoPanelRows(shownTodos, cols - 3);
+  const todoHeader = todoPanelHeader(shownTodos, cols - 2);
 
   // Put the hardware cursor at the insertion point. Writing the position during
   // render makes ink's useCursor insertion effect apply it in the SAME commit,
@@ -2194,17 +2201,15 @@ export function ChatApp({
   // accounts for everything drawn above the input: the busy block, the C2
   // checklist, the C3 attachment indicator, a pending question and the rule.
   if (pending === null && picker === null && restart === null && skillPick === null) {
-    let above = 1; // the rule over the input; the status line sits below it
-    above += todoPanelLines(todos); // C2: checklist panel rows — visible idle or busy
+    let above = 1; // the rule over the input; hints and footer sit below it
+    above += todoPanelLines(shownTodos);
     above += attachmentIndicatorLines(attachments.length); // C3: indicator rows — idle or busy
     if (pendingQuestion !== null) above += questionPanelRows(pendingQuestion, cols);
     if (busy) {
-      above += busyBlockLines(
-        [streamTail,  statusLine, controlIndicator],
-        cols - 2,
-      );
+      const rows = busyBlockLines([streamTail, spinnerLine, controlIndicator], cols);
+      above += rows > 0 ? rows + 1 : 0; // + its top margin
     }
-    setCursorPosition(caretPosition(value, cols, visibleHints.length, above));
+    setCursorPosition(caretPosition(value, cols, 0, above));
   } else {
     setCursorPosition(undefined);
   }
@@ -2213,84 +2218,75 @@ export function ChatApp({
     <Box flexDirection="column">
       <Static items={items}>
         {(item) => (
-          <Box key={item.id} paddingX={1} marginTop={item.kind === "user" || item.kind === "assistant" ? 1 : 0}>
+          <Box key={item.id} paddingX={1} marginTop={item.kind === "brand" ? 0 : item.kind === "system" ? 0 : 1}>
             {item.kind === "brand" && (
-              <Box
-                flexDirection="column"
-                borderStyle="bold"
-                borderTop={false}
-                borderRight={false}
-                borderBottom={false}
-                paddingLeft={1}
-                marginBottom={1}
-              >
+              <Box flexDirection="column" borderStyle="round" borderDimColor paddingX={1}>
                 <Text>
-                  <Text bold>shepherd</Text>
+                  ✻ <Text bold>shepherd</Text>
                   <Text dimColor> {pkg.version}</Text>
                 </Text>
                 <Text dimColor>{item.text}</Text>
               </Box>
             )}
             {item.kind === "user" && (
-              <Text bold>
-                {PROMPT}
-                {item.text}
-              </Text>
-            )}
-            {item.kind === "assistant" && (
-              <Box paddingLeft={2}>
-                <Text>{item.text}</Text>
-              </Box>
-            )}
-            {item.kind === "tool" && <ToolRow item={item} palette={palette} width={Math.max(1, cols - 6)} />}
-            {item.kind === "system" && (
-              <Box paddingLeft={2}>
+              <Box>
+                <Box width={2} flexShrink={0}>
+                  <Text dimColor>&gt;</Text>
+                </Box>
                 <Text dimColor>{item.text}</Text>
               </Box>
             )}
-            {item.kind === "error" && (
-              <Box paddingLeft={2}>
-                <Text color={palette.error}>✗ {item.text}</Text>
+            {item.kind === "assistant" && (
+              <Box>
+                <Box width={2} flexShrink={0}>
+                  <Text>⏺</Text>
+                </Box>
+                <Box flexShrink={1}>
+                  <Text>{renderMarkdown(item.text)}</Text>
+                </Box>
+              </Box>
+            )}
+            {item.kind === "tool" && <ToolRow item={item} palette={palette} width={Math.max(1, cols - 4)} />}
+            {(item.kind === "system" || item.kind === "error") && (
+              <Box>
+                <Box width={5} flexShrink={0}>
+                  <Text dimColor>  ⎿</Text>
+                </Box>
+                <Box flexShrink={1}>
+                  {item.kind === "system" ? (
+                    <Text dimColor>{item.text}</Text>
+                  ) : (
+                    <Text color={palette.error}>✗ {item.text}</Text>
+                  )}
+                </Box>
               </Box>
             )}
           </Box>
         )}
       </Static>
-      {busy && (
-        <Box flexDirection="column" paddingLeft={3} paddingRight={1}>
+      {busy && (streamTail !== "" || spinnerLine !== "" || controlIndicator !== "") && (
+        <Box flexDirection="column" paddingX={1} marginTop={1}>
           {streamTail !== "" && <Text dimColor>{streamTail}</Text>}
-          {!waiting && (
-            <Text>
-              <Text>{SPINNER[spin] ?? "⠋"}</Text>
-              <Text dimColor>
-                {" "}
-                {status ?? "working…"}
-                {elapsed > 0 ? ` ${elapsed}s` : ""}
-              </Text>
-            </Text>
-          )}
-          {/* C1: interrupt-requested / queued-steering indicator. */}
+          {spinnerLine !== "" && <Text dimColor>{spinnerLine}</Text>}
+          {/* C1: queued-steering indicator. */}
           {controlIndicator !== "" && <Text dimColor>{controlIndicator}</Text>}
         </Box>
       )}
-      {/* C2: live todo checklist — visible idle or busy; one line per row by construction. */}
-      {todos.length > 0 && (
-        <Box flexDirection="column" paddingLeft={3} paddingRight={1}>
+      {/* C2: live checklist — one line per row by construction. */}
+      {shownTodos.length > 0 && (
+        <Box flexDirection="column" paddingX={1}>
           <Text dimColor>{todoHeader}</Text>
           {todoRows.map((row, i) => (
-            <Text key={i}>
-              <Text
-                dimColor={row.status !== "in_progress"}
-                bold={row.status === "in_progress"}
-              >
+            <Box key={i} paddingLeft={1}>
+              <Text bold={row.status === "in_progress"} dimColor={row.status !== "in_progress"}>
                 {row.marker}
+                {row.content !== "" && ` ${row.content}`}
               </Text>
-              {row.content !== "" && <Text dimColor={row.status === "completed"}> {row.content}</Text>}
-            </Text>
+            </Box>
           ))}
         </Box>
       )}
-      {/* C3: pending image attachments — one truncated line between the todo panel and the separator. */}
+      {/* C3: pending image attachments — one truncated line above the input. */}
       {attachments.length > 0 && (
         <Box paddingX={1}>
           <Text dimColor>{attachmentIndicator(attachments.length, cols)}</Text>
@@ -2300,14 +2296,14 @@ export function ChatApp({
         <Decision color={pending.tool === "exit_plan_mode" ? palette.highlight : palette.warn}>
           {pending.tool === "exit_plan_mode" ? (
             <>
-              <Text bold>Approve this plan?</Text>
+              <Text bold>Ready to code? Here is the plan:</Text>
               {/* C6: the plan itself is the resource — rendered truncated (the
                   full plan rides into history via the approval feedback anyway). */}
               <Text>{truncate(pending.resource, 2000)}</Text>
             </>
           ) : (
             <>
-              <Text bold>{pending.tool === "run_command" ? "Run this command?" : `Allow ${pending.tool}?`}</Text>
+              <Text bold>{pending.tool === "run_command" ? "Bash command" : toolLine(pending.tool, "", 40)}</Text>
               <Box paddingLeft={2} marginY={1}>
                 <Text>{truncate(pending.resource, 200)}</Text>
               </Box>
@@ -2315,27 +2311,28 @@ export function ChatApp({
           )}
           <Text dimColor>{pending.reason}</Text>
           <Box flexDirection="column" marginTop={1}>
+            <Text>Do you want to proceed?</Text>
             {pending.tool === "exit_plan_mode" ? (
               <>
-                <Choice keys="1 y">Approve and start with full tools</Choice>
-                <Choice keys="3 n">Reject and revise the plan</Choice>
+                <Choice keys="1 y">Yes, start with full tools</Choice>
+                <Choice keys="3 n">No, revise the plan</Choice>
               </>
             ) : (
               <>
-                <Choice keys="1 y">Allow once</Choice>
-                <Choice keys="2 a">Always allow this, saved to .shepherd/permissions.json</Choice>
+                <Choice keys="1 y">Yes</Choice>
+                <Choice keys="2 a">Yes, and don't ask again for this</Choice>
                 {pending.tool === "run_command" && (
                   <>
                     {pending.resource.trim() !== "" && (
-                      <Choice keys="f">Always allow "{pending.resource.trim().split(/\s+/)[0] ?? ""}" commands</Choice>
+                      <Choice keys="f">Yes, and don't ask again for "{pending.resource.trim().split(/\s+/)[0] ?? ""}" commands</Choice>
                     )}
-                    <Choice keys="b">Always allow every command on this machine</Choice>
+                    <Choice keys="b">Yes, and allow every command on this machine</Choice>
                   </>
                 )}
-                <Choice keys="3 n">Deny</Choice>
+                <Choice keys="3 n">No</Choice>
               </>
             )}
-            <Text dimColor>Esc also declines. Enter never allows.</Text>
+            <Text dimColor>Esc also declines. Enter never allows. Saved rules go to .shepherd/permissions.json.</Text>
           </Box>
         </Decision>
       )}
@@ -2393,19 +2390,9 @@ export function ChatApp({
           </Box>
         </Decision>
       )}
-      <Box paddingX={1}>
+      <Box>
         <Text dimColor>{ruleLine}</Text>
       </Box>
-      {visibleHints.length > 0 && (
-        <Box flexDirection="column" paddingLeft={2} paddingRight={1}>
-          {visibleHints.map(([cmd, desc]) => (
-            <Text key={cmd} dimColor>
-              {cmd.padEnd(12)}
-              {desc}
-            </Text>
-          ))}
-        </Box>
-      )}
       {/* C1: the input stays visible during a turn — Esc interrupts, typed text steers.
           It also stays visible during a question (the user types an answer). Only an
           approval prompt hides it. */}
@@ -2423,29 +2410,35 @@ export function ChatApp({
         </Box>
       )}
       {pending === null && picker === null && restart === null && skillPick === null && (
-        <Box paddingX={1}>
+        <Box>
           <Text dimColor>{ruleLine}</Text>
         </Box>
       )}
-      <Box paddingX={1}>
-        <Text wrap="truncate-end">
+      {visibleHints.length > 0 && (
+        <Box flexDirection="column" paddingX={1}>
+          {visibleHints.map(([cmd, desc]) => (
+            <Text key={cmd} dimColor wrap="truncate-end">
+              {`  ${cmd}`.padEnd(18)} {desc}
+            </Text>
+          ))}
+        </Box>
+      )}
+      {visibleHints.length === 0 && (
+        <Box paddingX={1} justifyContent="space-between">
+          <Text
+            color={mode === "bypass" ? palette.error : mode === "plan" ? palette.highlight : mode === "edits" ? palette.warn : undefined}
+            dimColor={mode === "default"}
+          >
+            {rail.left}
+          </Text>
           <Text
             color={meterColor(usage.fraction) === "success" ? undefined : palette[meterColor(usage.fraction)]}
             dimColor={meterColor(usage.fraction) === "success"}
           >
-            {rail.percent}
+            {rail.right}
           </Text>
-          {rail.mode !== "" && (
-            <Text color={mode === "bypass" ? palette.error : mode === "plan" ? palette.highlight : palette.warn} bold>
-              {"   "}
-              {rail.mode}
-            </Text>
-          )}
-          {rail.tokens !== "" && <Text dimColor>{`   ${rail.tokens}`}</Text>}
-          {rail.model !== "" && <Text dimColor>{`   ${rail.model}`}</Text>}
-          {rail.path !== "" && <Text dimColor>{`   ${rail.path}`}</Text>}
-        </Text>
-      </Box>
+        </Box>
+      )}
     </Box>
   );
 }

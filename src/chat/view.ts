@@ -7,19 +7,39 @@
  */
 
 import stringWidth from "string-width";
-import { formatTokenCount } from "./cost";
 
-/** Short column labels for the built-in tools; other tools keep their own name. */
+/** Display names for the built-in tools; other tools keep their own name. */
 const TOOL_LABELS: Readonly<Record<string, string>> = {
-  read_file: "read",
-  write_file: "write",
-  edit_file: "edit",
-  run_command: "run",
-  web_fetch: "fetch",
-  exit_plan_mode: "plan",
+  read_file: "Read",
+  write_file: "Write",
+  edit_file: "Update",
+  run_command: "Bash",
+  web_fetch: "Fetch",
+  exit_plan_mode: "Plan",
+  grep: "Search",
+  glob: "List",
+  todo: "Todos",
 };
 
-const LABEL_WIDTH = 7;
+/** Look-only tools: successive successful calls share one row. */
+const QUIET: Readonly<Record<string, string>> = { read_file: "read", grep: "search", glob: "list" };
+
+export function isQuiet(tool: string, ok: boolean): boolean {
+  return ok && QUIET[tool] !== undefined;
+}
+
+/** `Read 3 files, 1 search` — what a run of look-only calls did. */
+export function quietSummary(calls: readonly string[]): string {
+  const count = (kind: string): number => calls.filter((c) => QUIET[c] === kind).length;
+  const part = (n: number, one: string, many: string): string => (n === 0 ? "" : `${String(n)} ${n === 1 ? one : many}`);
+  const reads = count("read");
+  const parts = [
+    part(reads, "file read", "files read"),
+    part(count("search"), "search", "searches"),
+    part(count("list"), "listing", "listings"),
+  ].filter((p) => p !== "");
+  return parts.join(", ");
+}
 
 /** A test or typecheck run: the only tool results that count as verification. */
 const VERIFICATION = /^(?:(?:bun|npm|yarn|pnpm)(?: run)? (?:test|typecheck)|(?:bunx |npx )?tsc)(?: |$)/;
@@ -32,12 +52,15 @@ export function toolMark(tool: string, detail: string, ok: boolean): ToolMark {
   return tool === "run_command" && VERIFICATION.test(detail) && !/[;&|\n]/.test(detail) ? "verified" : "ran";
 }
 
-export const MARK_GLYPHS: Record<ToolMark, string> = { verified: "✓", ran: "·", failed: "✗" };
+/** Shape carries the verdict too, so it survives NO_COLOR. */
+export const MARK_GLYPHS: Record<ToolMark, string> = { verified: "✓", ran: "⏺", failed: "✗" };
 
-/** `label   detail`, the label padded so details line up down the log. */
+/** `Name(detail)` on one row. */
 export function toolLine(tool: string, detail: string, width: number): string {
   const label = TOOL_LABELS[tool] ?? tool;
-  return truncateEnd(`${label.padEnd(LABEL_WIDTH)} ${detail}`.trimEnd(), width);
+  if (detail === "") return truncateEnd(label, width);
+  const room = width - stringWidth(label) - 2;
+  return room > 0 ? `${label}(${truncateEnd(detail, room)})` : truncateEnd(label, width);
 }
 
 /** One line, cut to `width` terminal columns with an ellipsis. */
@@ -52,54 +75,30 @@ export function truncateEnd(text: string, width: number): string {
   return width > 0 ? `${out}…` : "";
 }
 
-/** Keeps the END of a path — the folder you are in matters more than its root. */
-function truncateStart(text: string, width: number): string {
-  if (stringWidth(text) <= width) return text;
-  const chars = [...text];
-  let out = "";
-  while (chars.length > 0) {
-    const next = `${chars[chars.length - 1] ?? ""}${out}`;
-    if (stringWidth(next) > width - 1) break;
-    out = next;
-    chars.pop();
-  }
-  return `…${out}`;
+export interface Footer {
+  left: string;
+  right: string;
 }
 
-export interface StatusLine {
-  percent: string;
-  tokens: string;
-  mode: string;
-  model: string;
-  path: string;
-}
+/** What the footer says on the left when the mode is the default one. */
+export const FOOTER_HINT = "/help for commands";
 
-const GAP = 3;
+const MODE_LABELS: Readonly<Record<string, string>> = {
+  edits: "⏵⏵ accept edits on",
+  plan: "⏸ plan mode on",
+  bypass: "⏵⏵ bypass permissions on",
+};
 
 /**
- * The status line under the input, fitted to ONE row at any width: context use
- * and mode are kept, then the token totals, the model, and the path gets what
- * is left.
+ * The line under the input, fitted to ONE row at any width: the mode (or the
+ * hint) on the left; on the right the model, and context use once it matters.
  */
-export function statusLine(input: {
-  width: number;
-  fraction: number;
-  mode: string;
-  model: string;
-  path: string;
-  /** Session totals: everything sent to the model, and everything it wrote. */
-  used: { input: number; output: number };
-}): StatusLine {
-  let room = input.width;
-  const take = (text: string, gap = GAP): string => {
-    const fitted = room > gap ? truncateEnd(text, room - gap) : "";
-    if (fitted !== "") room -= stringWidth(fitted) + gap;
-    return fitted;
-  };
-  const percent = take(`context ${String(Math.round(input.fraction * 100))}%`, 0);
-  const mode = input.mode === "" ? "" : take(input.mode);
-  const tokens = take(`↑${formatTokenCount(input.used.input)} ↓${formatTokenCount(input.used.output)} tokens`);
-  const model = take(input.model);
-  const path = room > GAP + 8 ? truncateStart(input.path, room - GAP) : "";
-  return { percent, tokens, mode, model, path };
+export function footer(input: { width: number; fraction: number; warnAt: number; mode: string; model: string }): Footer {
+  const label = MODE_LABELS[input.mode];
+  const full = label === undefined ? FOOTER_HINT : `${label} (shift+tab to cycle)`;
+  const left = truncateEnd(stringWidth(full) <= input.width ? full : (label ?? full), input.width);
+  const context = input.fraction >= input.warnAt ? `context ${String(Math.round(input.fraction * 100))}%` : "";
+  const room = input.width - stringWidth(left) - 3;
+  const right = [context, input.model].filter((p) => p !== "").join(" · ");
+  return { left, right: room > 8 ? truncateEnd(right, room) : "" };
 }

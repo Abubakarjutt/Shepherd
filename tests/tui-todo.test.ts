@@ -16,9 +16,9 @@ function item(content: string, status: TodoItem["status"]): TodoItem {
 
 describe("TODO_MARKERS — status glyphs", () => {
   test("each status maps to its marker", () => {
-    expect(TODO_MARKERS.completed).toBe("✓");
-    expect(TODO_MARKERS.in_progress).toBe("▶");
-    expect(TODO_MARKERS.pending).toBe("○");
+    expect(TODO_MARKERS.completed).toBe("☒");
+    expect(TODO_MARKERS.in_progress).toBe("◼");
+    expect(TODO_MARKERS.pending).toBe("☐");
   });
 
   test("every marker is one terminal column wide", () => {
@@ -56,9 +56,9 @@ describe("todoPanelRows — one-line checklist rows", () => {
   test("preserves order, marker, and status", () => {
     const rows = todoPanelRows(list, 80);
     expect(rows).toHaveLength(3);
-    expect(rows[0]).toEqual({ marker: "✓", content: "read the spec", status: "completed" });
-    expect(rows[1]).toEqual({ marker: "▶", content: "implement panel", status: "in_progress" });
-    expect(rows[2]).toEqual({ marker: "○", content: "write tests", status: "pending" });
+    expect(rows[0]).toEqual({ marker: "☒", content: "read the spec", status: "completed" });
+    expect(rows[1]).toEqual({ marker: "◼", content: "implement panel", status: "in_progress" });
+    expect(rows[2]).toEqual({ marker: "☐", content: "write tests", status: "pending" });
   });
 
   test("empty list yields no rows", () => {
