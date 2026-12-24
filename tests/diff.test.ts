@@ -124,6 +124,45 @@ test("no base anywhere → null (diff-dependent gates route to needs-human)", as
   });
 });
 
+test("stale event SHA strictly ancestor of main → substituted (stale-sha)", async () => {
+  const { dir, baseSha } = await makeRepo();
+  await withEnv({ SHEPHERD_BASE_SHA: baseSha, SHEPHERD_BASE_REF: undefined }, async () => {
+    const base = await detectBaseRef(dir);
+    expect(base).toEqual({ ref: "main", source: "stale-sha", superseded: baseSha });
+  });
+});
+
+test("event SHA equal to main's HEAD → kept as env-sha (not stale)", async () => {
+  const { dir, headSha } = await makeRepo();
+  await withEnv({ SHEPHERD_BASE_SHA: headSha, SHEPHERD_BASE_REF: undefined }, async () => {
+    const base = await detectBaseRef(dir);
+    expect(base).toEqual({ ref: headSha, source: "env-sha" });
+  });
+});
+
+test("event SHA on a diverged branch → kept as env-sha (fail-closed)", async () => {
+  const { dir, baseSha } = await makeRepo();
+  await git(dir, "checkout", "-b", "diverged", baseSha);
+  writeFileSync(join(dir, "d.txt"), "D1\n");
+  await git(dir, "add", ".");
+  await git(dir, "commit", "-m", "divergent change");
+  const divSha = (await git(dir, "rev-parse", "HEAD")).trim();
+  await git(dir, "checkout", "main");
+  await withEnv({ SHEPHERD_BASE_SHA: divSha, SHEPHERD_BASE_REF: undefined }, async () => {
+    const base = await detectBaseRef(dir);
+    expect(base).toEqual({ ref: divSha, source: "env-sha" });
+  });
+});
+
+test("unresolvable event SHA with a candidate present → kept as env-sha", async () => {
+  const { dir } = await makeRepo();
+  const ghost = "0000000000000000000000000000000000000001";
+  await withEnv({ SHEPHERD_BASE_SHA: ghost, SHEPHERD_BASE_REF: undefined }, async () => {
+    const base = await detectBaseRef(dir);
+    expect(base).toEqual({ ref: ghost, source: "env-sha" });
+  });
+});
+
 // ── changedLines ─────────────────────────────────────────────────────────
 
 test("changedLines: hunks, new files and deletion-only files", async () => {

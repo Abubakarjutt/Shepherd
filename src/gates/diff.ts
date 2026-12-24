@@ -12,28 +12,81 @@ export interface BaseRef {
    *  i.e. against the merge-base, so unrelated base commits don't pollute
    *  the diff. */
   ref: string;
-  source: "env-sha" | "env-ref" | "git";
+  source: "env-sha" | "env-ref" | "git" | "stale-sha";
+  /** When source is "stale-sha": the SHEPHERD_BASE_SHA value that was
+   *  superseded — a strict ancestor of `ref`, i.e. main advanced after the
+   *  event was created and the frozen SHA no longer marks the base the
+   *  checkout was merged onto. */
+  superseded?: string;
 }
 
 const BASE_REF_CANDIDATES = ["origin/main", "origin/master", "main", "master"];
 
 /**
  * Detect the base ref to diff against, in priority order:
- *   1. SHEPHERD_BASE_SHA  — exact base commit (CI: github.event.pull_request.base.sha)
- *   2. SHEPHERD_BASE_REF  — named ref (CI or local override)
+ *   1. SHEPHERD_BASE_SHA  — exact base commit (CI: github.event.pull_request.base.sha).
+ *      The event SHA is frozen at PR-creation time; when the first existing
+ *      base candidate strictly contains it, that candidate IS the base the
+ *      checkout was merged onto — return it as source "stale-sha" with the
+ *      superseded SHA recorded. Otherwise (diverged history, unresolvable
+ *      SHA, no candidate) keep the env SHA exactly as before, fail-closed.
+ *   2. SHEPHERD_BASE_REF  — named ref (CI or local override); current by nature.
  *   3. git rev-parse --verify of origin/main, origin/master, main, master
  * Returns null when no base can be resolved — callers then treat diff-dependent
  * gates (coverage minDiff, ai-review) as error/needs-human.
  */
 export async function detectBaseRef(cwd: string): Promise<BaseRef | null> {
   const sha = process.env.SHEPHERD_BASE_SHA?.trim();
-  if (sha) return { ref: sha, source: "env-sha" };
+  if (sha) {
+    // The first existing candidate decides. If it strictly contains the event
+    // SHA, diffing/spec-loading against the frozen SHA would drag in every
+    // main-side change since PR creation (and miss amendments that landed
+    // after it) — substitute the candidate. A candidate that does not contain
+    // the SHA (diverged history) keeps the env SHA: fail-closed as today.
+    for (const candidate of BASE_REF_CANDIDATES) {
+      if (!(await gitRefExists(cwd, candidate))) continue;
+      if (await isStrictAncestor(cwd, sha, candidate)) {
+        return { ref: candidate, source: "stale-sha", superseded: sha };
+      }
+      break;
+    }
+    return { ref: sha, source: "env-sha" };
+  }
   const ref = process.env.SHEPHERD_BASE_REF?.trim();
   if (ref) return { ref, source: "env-ref" };
   for (const candidate of BASE_REF_CANDIDATES) {
     if (await gitRefExists(cwd, candidate)) return { ref: candidate, source: "git" };
   }
   return null;
+}
+
+/**
+ * True when `a` is an ancestor of `b` AND the two resolve to different SHAs
+ * (merge-base --is-ancestor alone exits 0 for equal revs). An unresolvable
+ * `a` (force-pushed away) fails closed → false.
+ */
+async function isStrictAncestor(cwd: string, a: string, b: string): Promise<boolean> {
+  try {
+    const anc = Bun.spawn(["git", "merge-base", "--is-ancestor", a, b], {
+      cwd,
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    if ((await anc.exited) !== 0) return false;
+    const shas = Bun.spawn(["git", "rev-parse", a, b], {
+      cwd,
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "ignore",
+    });
+    const [out, code] = await Promise.all([new Response(shas.stdout).text(), shas.exited]);
+    if (code !== 0) return false;
+    const [shaA, shaB] = out.trim().split("\n");
+    return shaA !== undefined && shaB !== undefined && shaA !== shaB;
+  } catch {
+    return false;
+  }
 }
 
 async function gitRefExists(cwd: string, ref: string): Promise<boolean> {
