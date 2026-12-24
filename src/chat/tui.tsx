@@ -120,6 +120,7 @@ import { parsePromptArgs, renderPromptText } from "../mcp/prompts";
 import type { McpPromptCommand } from "../mcp/prompts";
 import { footer as fitFooter, isQuiet, MARK_GLYPHS, quietSummary, toolLine, toolMark, truncateEnd } from "./view";
 import { renderMarkdown } from "./markdown";
+import { approvalKey, approvalOptions, commandFamily, POINTER_START, type ApprovalChoice } from "./approval";
 import { formatTokenCount } from "./cost";
 import pkg from "../../package.json";
 import { logTail, serverLog, switchServer, type LocalModel } from "../providers/localModels";
@@ -317,9 +318,9 @@ const HELP_TEXT =
   "\n" +
   "tab completes a command or @mention path while typing. anything else is sent to the model.\n" +
   "@path mentions: every @token is a workspace file path — its contents ride with your message verbatim (≤1 MB, text only); an unresolvable @token fails the send loudly.\n" +
-  "approval prompts: 1/y = allow once · 2/a = always allow (rule saved to .shepherd/permissions.json) · 3/n = deny\n" +
-  "  (esc also denies — enter never allows).\n" +
-  "plan approval: 1/y = approve (begin execution with full tools) · 3/n/esc = reject (revise the plan) — no always option.\n" +
+  "approval prompts: 1/y = allow once · 2/a = always allow (rule saved to .shepherd/permissions.json) · 3/n/esc = deny ·\n" +
+  "  f = always allow the command's first word · b = allow every command. ↑↓ then enter also works; enter alone never allows.\n" +
+  "plan approval: 1/y = approve (begin execution with full tools) · 2/3/n/esc = reject (revise the plan) — no always option.\n" +
   "question prompts: press a number to pick an option · type an answer + Enter · esc skips.\n" +
   "during a turn: esc requests an interrupt (applies at the next safe point) · typed text + Enter queues steering for the running turn.\n" +
   "shift+tab cycles permission mode: default → auto-edits (file edits auto-approved) → plan (read-only exploration — the agent proposes a plan for your approval) → bypass (all prompts auto-approved).\n" +
@@ -764,6 +765,44 @@ function Choice({ keys, children }: { keys: string; children: ReactNode }) {
   );
 }
 
+/** What the box is asking about, by tool. */
+const APPROVAL_TITLES: Readonly<Record<string, string>> = {
+  run_command: "Bash command",
+  write_file: "Write file",
+  edit_file: "Edit file",
+  web_fetch: "Fetch",
+  exit_plan_mode: "Ready to code? Here is the plan:",
+};
+
+/** The approval prompt: what, why, then a numbered list with a pointer. */
+function ApprovalBox({ request, index, palette }: { request: ApprovalRequest; index: number; palette: ThemePalette }) {
+  const plan = request.tool === "exit_plan_mode";
+  const family = commandFamily(request.tool, request.resource);
+  return (
+    <Decision color={plan ? palette.highlight : palette.warn}>
+      <Text bold>{APPROVAL_TITLES[request.tool] ?? request.tool}</Text>
+      {/* C6: a plan is the resource itself — the full text rides into history anyway. */}
+      <Box flexDirection="column" paddingLeft={2} marginY={1}>
+        <Text>{truncate(request.resource, plan ? 2000 : 200)}</Text>
+        {!plan && <Text dimColor>{request.reason.replace(/\s*—\s*user approval\s+requested$/, "")}</Text>}
+      </Box>
+      <Text>Do you want to proceed?</Text>
+      {approvalOptions(request.tool).map((option, i) => (
+        <Text key={option.key} bold={i === index} color={i === index ? palette.accent : undefined}>
+          {i === index ? "❯" : " "} {option.key}. {option.label}
+        </Text>
+      ))}
+      {request.tool === "run_command" && (
+        <Box marginTop={1}>
+          <Text dimColor>
+            {family !== "" ? `f  always allow "${family}" commands · ` : ""}b  allow every command
+          </Text>
+        </Box>
+      )}
+    </Decision>
+  );
+}
+
 /** Each configured provider's live models, asked in parallel; a silent server is reported, not fatal. */
 function askProviders(
   catalog: readonly ProviderCatalogEntry[],
@@ -849,6 +888,7 @@ export function ChatApp({
   const [mentionCandidates, setMentionCandidates] = useState<string[]>([]);
   const [pending, setPending] = useState<ApprovalRequest | null>(null);
   const [pendingQuestion, setPendingQuestion] = useState<QuestionRequest | null>(null);
+  const [pointer, setPointer] = useState(POINTER_START);
   const [spin, setSpin] = useState(0);
   const [elapsed, setElapsed] = useState(0);
   const pendingResolve = useRef<((ok: boolean) => void) | null>(null);
@@ -970,6 +1010,7 @@ export function ChatApp({
         const quiet = takeQuiet();
         if (quiet.length > 0) setItems((prev) => [...prev, ...quiet]);
         pendingResolve.current = resolve;
+        setPointer(POINTER_START);
         setPending(request);
       });
     bridge.question = (request) =>
@@ -1031,7 +1072,7 @@ export function ChatApp({
    * live set in that case.
    */
   const resolveApproval = useCallback(
-    (choice: "allow" | "always" | "always-family" | "always-all" | "deny") => {
+    (choice: ApprovalChoice) => {
       // C6: plan approval (exit_plan_mode) is allow/deny only — persisting an
       // "always" rule for it would let future plans auto-execute without review.
       // approval-categories: category grants are command-only too — defense in
@@ -1925,31 +1966,12 @@ export function ChatApp({
   };
 
   useInput((input, key) => {
-    // Approval prompt swallows all input until decided. Enter deliberately does
-    // nothing — an accidental return must never allow an action.
+    // Approval prompt swallows all input until decided (keys: ./approval).
     if (pending !== null) {
-      // C6: plan approval (exit_plan_mode) is allow/deny only — "always" does
-      // nothing here (a persisted rule would let future plans auto-execute
-      // without review). Enter deliberately does nothing either way.
-      const isPlanApproval = pending.tool === "exit_plan_mode";
-      const isCommandApproval = pending.tool === "run_command";
-      // Claude Code-style options: 1 = allow once, 2 = always allow (persisted
-      // rule), 3 = deny. approval-categories adds category grants for command
-      // approvals: f = always allow the command's family (first word), b =
-      // always allow all bash commands (machine-local marker rule). Enter
-      // deliberately does nothing — an accidental return must never allow an
-      // action; esc denies like Claude Code.
-      if (input === "y" || input === "Y" || input === "1") resolveApproval("allow");
-      else if (!isPlanApproval && (input === "a" || input === "A" || input === "2")) resolveApproval("always");
-      else if (
-        !isPlanApproval &&
-        isCommandApproval &&
-        (input === "f" || input === "F") &&
-        pending.resource.trim() !== ""
-      )
-        resolveApproval("always-family");
-      else if (!isPlanApproval && isCommandApproval && (input === "b" || input === "B")) resolveApproval("always-all");
-      else if (input === "n" || input === "N" || input === "3" || key.escape) resolveApproval("deny");
+      const result = approvalKey(pending.tool, pending.resource, pointer, input, key);
+      if (result === null) return;
+      if ("choice" in result) resolveApproval(result.choice);
+      else setPointer(result.pointer);
       return;
     }
     // Question prompt swallows all input until answered: a number picks an
@@ -2292,50 +2314,7 @@ export function ChatApp({
           <Text dimColor>{attachmentIndicator(attachments.length, cols)}</Text>
         </Box>
       )}
-      {pending !== null && (
-        <Decision color={pending.tool === "exit_plan_mode" ? palette.highlight : palette.warn}>
-          {pending.tool === "exit_plan_mode" ? (
-            <>
-              <Text bold>Ready to code? Here is the plan:</Text>
-              {/* C6: the plan itself is the resource — rendered truncated (the
-                  full plan rides into history via the approval feedback anyway). */}
-              <Text>{truncate(pending.resource, 2000)}</Text>
-            </>
-          ) : (
-            <>
-              <Text bold>{pending.tool === "run_command" ? "Bash command" : toolLine(pending.tool, "", 40)}</Text>
-              <Box paddingLeft={2} marginY={1}>
-                <Text>{truncate(pending.resource, 200)}</Text>
-              </Box>
-            </>
-          )}
-          <Text dimColor>{pending.reason}</Text>
-          <Box flexDirection="column" marginTop={1}>
-            <Text>Do you want to proceed?</Text>
-            {pending.tool === "exit_plan_mode" ? (
-              <>
-                <Choice keys="1 y">Yes, start with full tools</Choice>
-                <Choice keys="3 n">No, revise the plan</Choice>
-              </>
-            ) : (
-              <>
-                <Choice keys="1 y">Yes</Choice>
-                <Choice keys="2 a">Yes, and don't ask again for this</Choice>
-                {pending.tool === "run_command" && (
-                  <>
-                    {pending.resource.trim() !== "" && (
-                      <Choice keys="f">Yes, and don't ask again for "{pending.resource.trim().split(/\s+/)[0] ?? ""}" commands</Choice>
-                    )}
-                    <Choice keys="b">Yes, and allow every command on this machine</Choice>
-                  </>
-                )}
-                <Choice keys="3 n">No</Choice>
-              </>
-            )}
-            <Text dimColor>Esc also declines. Enter never allows. Saved rules go to .shepherd/permissions.json.</Text>
-          </Box>
-        </Decision>
-      )}
+      {pending !== null && <ApprovalBox request={pending} index={pointer.index} palette={palette} />}
       {skillPick !== null && pending === null && (
         <SkillPicker query={skillPick.query} index={skillPick.index} skills={skills} color={palette.accent} />
       )}
