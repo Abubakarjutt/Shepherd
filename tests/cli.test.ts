@@ -841,13 +841,14 @@ test("post-gate hook cannot change the verdict — annotation only, recorded in 
 
 // ── eval pressure CLI (structural path — no model calls) ────────────────
 
-/** Isolated HOME + empty workspace so loadSkills sees ONLY builtins — the
- *  real ~/.claude/skills could shadow case skills with contaminated content. */
+/** Isolated HOME + the repo as cwd: the shipped pressure suite covers the
+ *  builtins AND the repo's workspace skill (verify-shepherd), so the skill
+ *  universe must include workspace skills. Isolated HOME still guards against
+ *  the real ~/.claude/skills shadowing case skills with contaminated content. */
 async function runEvalCli(args: string[]): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   const home = mkdtempSync(join(tmpdir(), "shepherd-evalhome-"));
-  const ws = mkdtempSync(join(tmpdir(), "shepherd-evalws-"));
-  tempDirs.push(home, ws);
-  return runCli([...args, "--cwd", ws], { ...process.env, HOME: home });
+  tempDirs.push(home);
+  return runCli([...args, "--cwd", repoRoot], { ...process.env, HOME: home });
 }
 
 test("eval pressure structural check passes on the shipped fixtures", async () => {
@@ -875,10 +876,12 @@ test("eval pressure --live fails closed when the pre-registration file is missin
 });
 
 test("eval pressure --live reads the shipped pre-registration before config (ordering proof)", async () => {
-  // Isolated HOME + empty ws: the shipped default prereg loads and is printed,
-  // THEN config resolution fails closed (exit 3). Proves rules are read — and
+  // Isolated HOME + repo cwd: the shipped default prereg loads and is printed,
+  // THEN a missing --config fails closed (exit 3). Proves rules are read — and
   // the shipped fixture is valid — before any provider is touched (no spend).
-  const { exitCode, stderr } = await runEvalCli(["eval", "pressure", "--live"]);
+  const { exitCode, stderr } = await runEvalCli([
+    "eval", "pressure", "--live", "--config", join(tmpdir(), "shepherd-no-such-config.yaml"),
+  ]);
   expect(exitCode).toBe(EXIT_CONFIG_ERROR);
   expect(stderr).toContain("pre-registration:");
   expect(stderr).toContain("promotion threshold");
