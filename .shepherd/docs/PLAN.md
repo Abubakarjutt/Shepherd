@@ -365,6 +365,11 @@
     choice; `/theme` switching is session-local (the `theme:` key persists);
     NO_COLOR overrides every theme.
 
+### Later bundles and the audit of 2026-12-24
+
+- Landed through their own change specs: turn-end-events, turn-self-heal, openai-cached-tokens,
+  approval-categories, chat-auto-continue, docs-audit-fixes, gate-trust and open-items.
+
 ## Test Plan
 
 - tests/docs.test.ts — pure model (kinds, headings, normalization), fence-aware

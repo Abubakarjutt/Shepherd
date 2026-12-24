@@ -35,6 +35,7 @@
  *  - provider-error → needs-human (the harness couldn't do its job)
  */
 
+import { createDocsGate } from "../docs/enforce";
 import type {
   SandboxConfig, Evidence, GateVerdict, SessionEvent, ShepherdConfig } from "../types";
 import {
@@ -139,6 +140,7 @@ export async function runFixLoop(options: FixLoopOptions): Promise<FixLoopResult
   const sandbox = options.sandbox ?? config.sandbox ?? { mode: "local" as const, network: "none" as const };
   const guards = new LoopGuards(fixConfig);
   const tools = workspaceTools({ root: cwd, sandbox });
+  const toolPolicy = createDocsGate(cwd, config.docs);
   // Per-tool hooks (config): preToolUse gates every call (fail-closed),
   // postToolUse annotates results. Hook SessionEvents flow through onEvent,
   // so cmdGate gets the audit log for free.
@@ -174,6 +176,8 @@ export async function runFixLoop(options: FixLoopOptions): Promise<FixLoopResult
       sessionId,
       onEvent,
       ...(toolHooks !== undefined ? { toolHooks } : {}),
+      // Same docs-first write block the chat surfaces apply.
+      ...(toolPolicy !== undefined ? { toolPolicy } : {}),
     });
 
     if (turn.status !== "completed") {

@@ -3,8 +3,8 @@
  * that local-mode commands are not network-isolated; only the docker and
  * seatbelt sandboxes enforce `network: none`.
  *
- * Private and local addresses are blocked (by name and literal address; DNS
- * answers are not inspected) — localhost, loopback, RFC1918,
+ * Private and local addresses are blocked (by name, literal address and
+ * DNS answer; a name that re-resolves between check and fetch is not caught) — localhost, loopback, RFC1918,
  * link-local (cloud metadata), IPv4-mapped IPv6 (dotted or Bun's hex form),
  * and local-name suffixes — so the tool cannot be turned into a pivot into
  * the user's LAN or machine. Redirects are re-validated at EVERY hop (a public
@@ -13,6 +13,7 @@
  * agent turn.
  */
 
+import { lookup } from "node:dns/promises";
 import type { ToolExecutor } from "./index";
 
 /** Maximum characters of fetched content returned to the model. */
@@ -85,6 +86,16 @@ function isPrivateHost(rawHost: string): boolean {
   return isPrivateIPv4(host);
 }
 
+/** A public name may still point at a private address. A failed lookup is left to fetch. */
+async function resolvesPrivately(host: string): Promise<boolean> {
+  try {
+    const answers = await lookup(host.replace(/^\[|\]$/g, ""), { all: true });
+    return answers.some((a) => isPrivateHost(a.address));
+  } catch {
+    return false;
+  }
+}
+
 /** Content types web_fetch will read (anything else is a download, not text). */
 function isTextual(contentType: string): boolean {
   const base = (contentType.split(";")[0] ?? "").trim().toLowerCase();
@@ -151,7 +162,10 @@ export function webFetchTool(options: WebFetchOptions = {}): ToolExecutor {
             isError: true,
           };
         }
-        if (!options.allowLocalHosts && isPrivateHost(currentUrl.hostname)) {
+        if (
+          !options.allowLocalHosts &&
+          (isPrivateHost(currentUrl.hostname) || (await resolvesPrivately(currentUrl.hostname)))
+        ) {
           return {
             content: `blocked: "${currentUrl.hostname}" is a private or local address — web_fetch only reaches public hosts`,
             isError: true,

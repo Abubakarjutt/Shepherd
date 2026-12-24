@@ -118,7 +118,7 @@ export interface AgentTurnOptions {
    *  permission gate. null = allow; a string = block reason fed back to the model. */
   toolPolicy?: ToolPolicy;
   /** Measured context tokens: provider-reported usage (input + cache tokens) after each step. */
-  onUsage?: (usage: Anthropic.Beta.BetaUsage) => void;
+  onUsage?: (usage: Anthropic.Beta.BetaUsage, info?: { discarded: boolean }) => void;
   /** Mid-turn compaction seam: runs between loop iterations, after tool results are appended. */
   onContextPressure?: () => Promise<void>;
 }
@@ -274,7 +274,11 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
     // still spent them, and cross-turn budgets must see that spend.
     turnTokens += usageTokens(message.usage);
     const usageCheck = guards.noteUsage(message.usage);
-    if (!usageCheck.ok) return settle("guard-stop", usageCheck.reason);
+    if (!usageCheck.ok) {
+      // A tripping step is still billed, though it never enters history.
+      onUsage?.(message.usage, { discarded: true });
+      return settle("guard-stop", usageCheck.reason);
+    }
     onUsage?.(message.usage);
 
     const toolUses = message.content.filter(
@@ -398,7 +402,9 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
           );
           continue;
         }
-        appendAssistant(message);
+        // A turn with no text (nothing, or thinking only) never enters history:
+        // the API rejects an empty assistant message once it is no longer last.
+        if (messageHasText || replyParts.length > 0) appendAssistant(message);
         if (replyParts.length === 0) {
           const emptySettle = await settleCompleted(`model returned an empty response ${maxRetries + 1} times in a row`);
           if (emptySettle !== undefined) return emptySettle;

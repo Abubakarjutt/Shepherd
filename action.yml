@@ -102,7 +102,7 @@ runs:
           pass) conclusion="success" ;;
           fail) conclusion="failure" ;;
           needs-human) conclusion="action_required" ;;
-          *) conclusion="neutral" ;;
+          *) conclusion="failure" ;; # an unknown verdict must never satisfy a required check
         esac
         jq -n \
           --arg sha "$HEAD_SHA" \
@@ -131,6 +131,10 @@ runs:
         GATE_EXIT: ${{ steps.gate.outputs.gate_exit }}
         MODE: ${{ inputs.mode }}
       run: |
+        if [ "$MODE" != "enforce" ] && [ "$MODE" != "report-only" ]; then
+          echo "invalid mode '$MODE' (expected report-only or enforce)"
+          exit 3
+        fi
         if [ "$MODE" = "enforce" ] && [ "$GATE_EXIT" != "0" ]; then
           echo "enforce mode: propagating gate exit code $GATE_EXIT"
           exit "$GATE_EXIT"

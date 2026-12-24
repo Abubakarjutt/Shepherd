@@ -134,6 +134,14 @@ hooks:                    # M4 — run-level hooks (Claude Code-compatible proto
                           # per turn, then completes anyway). No matcher field —
                           # {command, timeoutMs} only.
 
+# sensitivePaths:          # opt-in: a change matching one of these globs ends
+#   - "src/auth/**"        # needs-human even when every gate passes. With a
+#   - "migrations/**"      # required check such a PR cannot merge without an
+#   - ".github/**"         # admin, because overrides only downgrade a fail.
+
+# docs:                    # docs-driven enforcement is ON by default: run
+#   enabled: false         # `shepherd docs init`, or switch it off here.
+
 approvers: []             # M4 — override approvers (required for `shepherd override`)
 
 # Provider for the auto-fix loop and the AI-review gate. With no provider

@@ -251,6 +251,14 @@ function hasMutatingArgs(command: string): boolean {
   return false;
 }
 
+/** Arguments naming a path outside the workspace; reading those needs a yes. */
+function leavesWorkspace(command: string): boolean {
+  return words(command)
+    .slice(1)
+    .flatMap((w) => [w, w.slice(w.indexOf("=") + 1), w.replace(/^-[a-zA-Z]+(?=[/~.])/, "")])
+    .some((w) => (w.startsWith("/") && w !== "/dev/null") || w.startsWith("~") || w.split("/").includes(".."));
+}
+
 /** Drop redirects that write nothing to disk, so they don't count as shell control. */
 function stripHarmlessRedirects(command: string): string {
   let cmd = command.trim();
@@ -271,7 +279,7 @@ export function isSafeCommand(command: string): boolean {
   // program, so a multi-line command is a multi-line program, never safe-list
   // material (`git status \nevil` must not auto-approve the second line).
   if (/[|;&<>\n\r`$]/.test(cmd)) return false;
-  return SAFE_COMMANDS.some((prefix) => matchesPrefix(cmd, prefix)) && !hasMutatingArgs(cmd);
+  return SAFE_COMMANDS.some((prefix) => matchesPrefix(cmd, prefix)) && !hasMutatingArgs(cmd) && !leavesWorkspace(cmd);
 }
 
 /** True when a config rule resource would grant a banned interpreter/wrapper form. */
@@ -450,6 +458,10 @@ export function evaluatePermission(
   let decision: PermissionDecision | null = null;
   for (const rule of rules) {
     if (ruleMatches(rule, action, resource)) decision = applyRule(rule, ctx);
+  }
+  // exit_plan_mode is itself the approval prompt; asking first would ask twice.
+  if (decision !== null && decision.effect === "ask" && action === "exit_plan_mode") {
+    return { effect: "allow", rule: { action, effect: "allow" } };
   }
   // Auto-mode downgrade (Claude Code style): an interactive session in edits/bypass
   // mode approves `ask` decisions the mode covers — ONLY asks. Deny decisions, the

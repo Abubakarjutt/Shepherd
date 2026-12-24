@@ -616,6 +616,8 @@ export class ChatSession {
     onDelta?: (text: string) => void,
     onThinking?: (text: string) => void,
     attachments?: readonly Anthropic.Beta.BetaImageBlockParam[],
+    /** Where @-mentions are read from when `text` is not what the user typed. */
+    mentionSource?: string,
   ): Promise<AgentTurnResult> {
     // New turn: the task tool's per-turn fan-out counter resets (back-pressure
     // is measured per turn, not per session), and any interrupt request from
@@ -638,7 +640,7 @@ export class ChatSession {
     // is unchanged. Subagents never reach this seam (task tool builds
     // childMessages directly), and skill/MCP-prompt/template text expands the
     // same way as typed turns — one session-level rule.
-    const expandedText = expandMentions(text, this.cwd);
+    const expandedText = expandMentions(text, this.cwd, mentionSource);
     // C7 checkpoint: snapshot the exact pre-turn state before this send touches
     // history. Best-effort — a failed capture logs loudly and the turn proceeds
     // (the listing simply misses one entry); the log marker precedes the
@@ -719,7 +721,11 @@ export class ChatSession {
       ...(withPlanSeam ? { planApproved: () => this.planApprovalRequested } : {}),
       // Measured usage: the provider-reported prompt size anchors the
       // context meter and compaction thresholds (chars/4 fills the gaps).
-      onUsage: (usage) => this.recordUsage(usage),
+      onUsage: (usage, info) => {
+        // A discarded step is billed but says nothing about the history's size.
+        if (info?.discarded === true) this.ledger.note(this.provider.model, usage);
+        else this.recordUsage(usage);
+      },
       // Mid-turn compaction: between loop iterations, after tool results are
       // appended — a long turn can't overflow the window mid-flight.
       // maybeCompact never throws, so the loop is never killed by compaction.
@@ -1019,6 +1025,7 @@ export class ChatSession {
     for (let i = 0; i < levels.length; i++) {
       try {
         const { message } = await this.provider.step({ system: SUMMARY_PROMPT, messages: levels[i] ?? [], tools: [] });
+        this.ledger.note(this.provider.model, message.usage); // billed like any step
         const summary = message.content
           .map((b) => (b.type === "text" ? b.text : ""))
           .join("")

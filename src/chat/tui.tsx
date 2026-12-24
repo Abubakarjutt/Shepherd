@@ -120,7 +120,7 @@ import {
 import { cyclePermissionMode } from "../permissions/policy";
 import { CLEAR_START_FRACTION, SUMMARIZE_THRESHOLD_FRACTION } from "./compaction";
 import { loadImageAttachment, formatBytes } from "./images";
-import { lastAtToken, replaceTrailingToken, listMentionCandidates } from "./mentions";
+import { lastAtToken, replaceTrailingToken, listMentionCandidates, MentionError } from "./mentions";
 import { parsePromptArgs, renderPromptText } from "../mcp/prompts";
 import type { McpPromptCommand } from "../mcp/prompts";
 import { handleThemeCommand, resolveTheme, DEFAULT_THEME } from "./theme";
@@ -912,6 +912,8 @@ export function ChatApp({
       sendText: string,
       echo = true,
       attachmentsToSend?: readonly Anthropic.Beta.BetaImageBlockParam[],
+      /** A custom command attaches only what the user typed, never its template. */
+      mentionSource?: string,
     ) => {
       setBusy(true);
       setStatus("thinking…");
@@ -928,6 +930,7 @@ export function ChatApp({
           (t) => setThinkingText((prev) => prev + t),
           // C3: queued image attachments ride ahead of the send text (undefined → plain string).
           attachmentsToSend,
+          mentionSource,
         );
         // chat-auto-continue: record the settled status the moment it resolves —
         // before any rendering work — so the settle effect (which fires when
@@ -965,6 +968,10 @@ export function ChatApp({
         }
         if (additions.length > 0) setItems((prev) => [...prev, ...additions]);
       } catch (err) {
+        // Nothing was sent: the queued images stay queued.
+        if (err instanceof MentionError && attachmentsToSend !== undefined) {
+          setAttachments((prev) => [...attachmentsToSend, ...prev]);
+        }
         // chat-auto-continue: a thrown turn never auto-continues — null status
         // is idle for decideContinuation (the error item already surfaced).
         lastTurnStatus.current = null;
@@ -1501,7 +1508,7 @@ export function ChatApp({
           // the indicator immediately and the auto-continue effect carries none.
           const queued = attachments;
           setAttachments([]);
-          void runTurn(text, rendered, true, queued);
+          void runTurn(text, rendered, true, queued, text);
           return;
         }
         // Skill invocation (unchanged behavior): the skill message rides the turn.

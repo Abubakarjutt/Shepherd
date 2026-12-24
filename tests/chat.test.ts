@@ -655,8 +655,7 @@ test("thinking blocks are stripped from stored history (portable across provider
       ],
     }),
   );
-  // Three thinking-only closings exhaust the self-heal cap; the exhausted heal
-  // appends the thinking-only assistant message (nudges occupy the earlier slots).
+  // Three thinking-only closings exhaust the self-heal cap.
   for (let i = 0; i < 3; i++) {
     provider.enqueue(mockMessage({ content: [{ type: "thinking", thinking: "only thinking", signature: "sig" }] }));
   }
@@ -668,8 +667,8 @@ test("thinking blocks are stripped from stored history (portable across provider
   const types = (first as unknown[]).map((b) => (b as { type?: string }).type);
   expect(types).not.toContain("thinking");
   expect(types).toContain("text");
-  // A thinking-only assistant message falls back to empty-string content.
-  expect(session.messages[5]?.content).toBe("");
+  // A thinking-only closing never enters history: no assistant turn is ever empty.
+  expect(session.messages.filter((m) => m.role === "assistant" && m.content.length === 0)).toEqual([]);
 });
 
 test("setProvider hot-swaps the provider for subsequent sends (/model)", async () => {

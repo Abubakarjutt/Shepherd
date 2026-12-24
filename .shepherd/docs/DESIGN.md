@@ -549,6 +549,16 @@ present a plan before touching anything:
   fallback, and the name sanitizer are exported from skills.ts and reused by
   the command loader: one honest parser, no second dialect to document.
 
+### Later bundles and the audit of 2026-12-24
+
+- Turn-end markers and self-heal retries live in the agent loop; a turn with no text is
+  never stored.
+- Always-allow has category grants (command family, all bash); both rails judge every command
+  in a chained line, and tool calls cannot write the grant or override stores.
+- Chat auto-continues an unfinished checklist, with stall detection and Esc to stop.
+- The gate reads its config from the base ref; a fix-loop success is `needs-human`.
+- Sensitive paths are an opt-in list; JSONL is the durable store (no SQLite).
+
 ## Risks
 
 - **Heading-parser false positives** (fences, indented code, tabs) — mitigated:
