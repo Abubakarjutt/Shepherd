@@ -27,6 +27,7 @@ Chat shows what each OpenAI-compatible server serves and switches to any of it.
 - src/chat/tui.tsx
 - src/index.ts
 - tests/model-discovery.test.ts
+- tests/config.test.ts
 - .shepherd.yaml
 - README.md
 
