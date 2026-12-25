@@ -40,6 +40,20 @@ export interface AnthropicProviderOptions {
   baseUrl?: string;
 }
 
+/** A history begun on another provider may carry its fields; the API rejects unknown ones. */
+function withoutForeignFields(messages: Anthropic.Beta.BetaMessageParam[]): Anthropic.Beta.BetaMessageParam[] {
+  return messages.map((m) => {
+    if (!Array.isArray(m.content) || !m.content.some((b) => "extra_content" in b)) return m;
+    return {
+      ...m,
+      content: m.content.map((b) => {
+        const { extra_content: _, ...own } = b as typeof b & { extra_content?: unknown };
+        return own as typeof b;
+      }),
+    } as Anthropic.Beta.BetaMessageParam;
+  });
+}
+
 export class AnthropicProvider implements Provider {
   readonly name = "anthropic";
   readonly model: string;
@@ -76,7 +90,7 @@ export class AnthropicProvider implements Provider {
       // Server-side fallback: scalar "default" form under the beta header.
       fallbacks: "default",
       betas: [FALLBACK_BETA],
-      messages: options.messages,
+      messages: withoutForeignFields(options.messages),
     };
     try {
       const stream = this.client.beta.messages.stream(params);

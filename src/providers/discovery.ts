@@ -13,11 +13,12 @@ export async function listServedModels(
   baseUrl: string,
   apiKey?: string,
   fetchImpl: typeof fetch = globalThis.fetch,
+  extraHeaders: Record<string, string> = {},
 ): Promise<ServedModel[]> {
   let res: Response;
   try {
     res = await fetchImpl(`${baseUrl.replace(/\/+$/, "")}/models`, {
-      headers: apiKey !== undefined ? { authorization: `Bearer ${apiKey}` } : {},
+      headers: { ...extraHeaders, ...(apiKey !== undefined ? { authorization: `Bearer ${apiKey}` } : {}) },
       signal: AbortSignal.timeout(LIST_TIMEOUT_MS),
     });
   } catch {
@@ -34,9 +35,10 @@ export async function listServedModels(
   if (!Array.isArray(body?.data)) throw new Error(`${baseUrl}/models returned no model list`);
   const out: ServedModel[] = [];
   for (const row of body.data as Array<Record<string, unknown>>) {
-    const id = row?.["id"];
-    if (typeof id !== "string" || id === "") continue;
-    const window = row["context_length"] ?? row["max_model_len"];
+    const listed = row?.["id"];
+    if (typeof listed !== "string" || listed === "") continue;
+    const id = listed.replace(/^models\//, ""); // Google's listing prefixes them
+    const window = row["context_length"] ?? row["max_model_len"] ?? row["max_input_tokens"];
     out.push({ id, ...(typeof window === "number" && window > 0 ? { contextWindow: window } : {}) });
   }
   return out;

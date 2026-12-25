@@ -973,7 +973,7 @@ export function validateConfig(raw: Record<string, unknown>, path = "<config>"):
       const model = optString(rec, "model", p);
       const contextWindow = optNumber(rec, "contextWindow", p);
       if (kind !== undefined && !PROVIDER_KINDS.some((k) => k === kind)) {
-        throw new ConfigError(`${p}: kind must be "anthropic" or "openai" (or openai-responses, chatgpt) (got "${kind}")`);
+        throw new ConfigError(`${p}: kind must be "anthropic" or "openai" (or openai-responses, chatgpt, google, ollama-cloud, openrouter) (got "${kind}")`);
       }
       // The sign-in's tokens go to OpenAI and nowhere a config file chooses.
       if (kind === "chatgpt" && (baseUrl !== undefined || apiKeyEnv !== undefined)) {

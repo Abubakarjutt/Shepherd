@@ -17,6 +17,7 @@ import type { ProviderEntryConfig, ReasoningEffort, ShepherdConfig } from "../ty
 import { listServedModels, type ServedModel } from "./discovery";
 import { accessToken, CHATGPT_API } from "./chatgpt";
 import { ResponsesProvider } from "./responses";
+import { presetOf, type Preset } from "./presets";
 import { AnthropicProvider, DEFAULT_MODEL } from "./anthropic";
 import { OpenAICompatProvider } from "./openai";
 import type { Provider } from "./types";
@@ -84,6 +85,15 @@ export function resolveProviderEntry(config: ShepherdConfig, name: string): Reso
     return { name, provider, ...withWindow };
   }
 
+  const preset = presetOf(entry);
+  if (preset !== undefined) {
+    const own = ownModel(config, name);
+    if (own === undefined) {
+      throw new ProviderResolutionError(`provider '${name}': set the entry's \`model\`, or pick one with /model ${name}`);
+    }
+    return { name, provider: presetProvider(entry, preset, name, own), ...withWindow };
+  }
+
   if (kind === "openai-responses" || kind === "chatgpt") {
     const own = ownModel(config, name);
     if (own === undefined) {
@@ -94,7 +104,7 @@ export function resolveProviderEntry(config: ShepherdConfig, name: string): Reso
 
   if (kind !== "anthropic") {
     throw new ProviderResolutionError(
-      `provider '${name}': unknown kind '${kind}' — expected anthropic, openai, openai-responses or chatgpt`,
+      `provider '${name}': unknown kind '${kind}' — expected anthropic, openai, openai-responses, chatgpt, google, ollama-cloud or openrouter`,
     );
   }
 
@@ -118,6 +128,22 @@ export function resolveProviderEntry(config: ShepherdConfig, name: string): Reso
 function ownModel(config: ShepherdConfig, name: string): string | undefined {
   const isDefault = name === (config.defaultProvider ?? Object.keys(config.providers)[0]);
   return config.providers[name]?.model ?? (isDefault ? config.defaultModel : undefined);
+}
+
+function presetProvider(entry: ProviderEntryConfig, preset: Preset, name: string, model: string, effort?: ReasoningEffort): Provider {
+  const variable = entry.apiKeyEnv ?? preset.apiKeyEnv;
+  const apiKey = process.env[variable];
+  if (apiKey === undefined || apiKey === "") {
+    throw new ProviderResolutionError(`provider '${name}': environment variable ${variable} is not set`);
+  }
+  const reasoningEffort = effort ?? entry.reasoningEffort;
+  return new OpenAICompatProvider({
+    model,
+    baseUrl: entry.baseUrl ?? preset.baseUrl,
+    apiKey,
+    ...(preset.dialect !== undefined ? { dialect: preset.dialect } : {}),
+    ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+  });
 }
 
 /** The key for an OpenAI API entry; resolution fails loudly without it. */
@@ -178,6 +204,34 @@ export function providerModels(
   if (entry === undefined) return {};
   const model = entry.model ?? config.defaultModel;
   const known = model !== undefined && model !== "" ? { model } : {};
+  const preset = presetOf(entry);
+  if (preset !== undefined) {
+    const own = ownModel(config, name);
+    const owned = own !== undefined ? { model: own } : {};
+    const key = process.env[entry.apiKeyEnv ?? preset.apiKeyEnv];
+    if (key === undefined || key === "") return owned;
+    const base = entry.baseUrl ?? preset.baseUrl;
+    return {
+      ...owned,
+      baseUrl: base,
+      ...(entry.reasoningEffort !== undefined ? { reasoningEffort: entry.reasoningEffort } : {}),
+      listModels: () => listServedModels(base, key),
+      withModel: (id, effort) => presetProvider(entry, preset, name, id, effort),
+    };
+  }
+  if ((entry.kind ?? "anthropic") === "anthropic") {
+    const key = process.env[entry.apiKeyEnv ?? "ANTHROPIC_API_KEY"];
+    if (key === undefined || key === "") return known;
+    const base = (entry.baseUrl ?? "https://api.anthropic.com").replace(/\/+$/, "");
+    return {
+      ...known,
+      baseUrl: base,
+      listModels: () =>
+        listServedModels(`${base}/v1`, undefined, globalThis.fetch, { "x-api-key": key, "anthropic-version": "2023-06-01" }),
+      withModel: (id) =>
+        new AnthropicProvider({ apiKey: key, model: id, ...(entry.baseUrl !== undefined ? { baseUrl: entry.baseUrl } : {}) }),
+    };
+  }
   if (entry.kind === "chatgpt" || entry.kind === "openai-responses") {
     const own = ownModel(config, name);
     const chatgpt = entry.kind === "chatgpt";

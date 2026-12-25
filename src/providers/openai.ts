@@ -32,6 +32,8 @@ export const DEFAULT_MAX_TOKENS = 16_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 600_000;
 
 export interface OpenAICompatProviderOptions {
+  /** Google's endpoint: single-type schemas, no null content, signatures echoed back. */
+  dialect?: "google";
   /** Sent as `reasoning_effort`; unset leaves the server\'s default. */
   reasoningEffort?: string;
   /** Model id exactly as the server lists it (GET {baseUrl}/models) — e.g.
@@ -59,6 +61,8 @@ interface OpenAIToolCall {
   id: string;
   type: "function";
   function: { name: string; arguments: string };
+  /** Google's thought signature: returned with a call, required back with it. */
+  extra_content?: unknown;
 }
 
 interface OpenAIMessage {
@@ -109,6 +113,46 @@ function flattenResultContent(content: unknown): string {
   );
 }
 
+const extraOf = (block: unknown): { extra_content?: unknown } => {
+  const extra = (block as { extra_content?: unknown }).extra_content;
+  return extra !== undefined ? { extra_content: extra } : {};
+};
+
+/** `["string","null"]` → `"string"`: Google has rejected type lists. */
+function singleTypes(schema: unknown): unknown {
+  if (Array.isArray(schema)) return schema.map(singleTypes);
+  if (typeof schema !== "object" || schema === null) return schema;
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(schema)) {
+    if (key === "type" && Array.isArray(value)) out[key] = value.find((t) => t !== "null") ?? "string";
+    else out[key] = singleTypes(value);
+  }
+  const required = out["required"];
+  const properties = (schema as { properties?: Record<string, unknown> }).properties;
+  if (Array.isArray(required) && properties !== undefined) {
+    out["required"] = required.filter((name) => !nullable(properties[String(name)]));
+  }
+  return out;
+}
+
+const nullable = (schema: unknown): boolean => {
+  const type = (schema as { type?: unknown } | undefined)?.type;
+  return Array.isArray(type) && type.includes("null");
+};
+
+/** The model could not send null there, so a nullable field it left out becomes one again. */
+function restoreNulls(message: Anthropic.Beta.BetaMessage, tools: Anthropic.Beta.BetaTool[]): Anthropic.Beta.BetaMessage {
+  for (const block of message.content) {
+    if (block.type !== "tool_use" || typeof block.input !== "object" || block.input === null) continue;
+    const schema = tools.find((t) => t.name === block.name)?.input_schema;
+    const input = block.input as Record<string, unknown>;
+    for (const [name, property] of Object.entries((schema?.properties ?? {}) as Record<string, unknown>)) {
+      if (!(name in input) && nullable(property)) input[name] = null;
+    }
+  }
+  return message;
+}
+
 /** Anthropic conversation history → OpenAI messages.
  *
  *  - system prompt leads as a role:"system" message
@@ -119,6 +163,7 @@ function flattenResultContent(content: unknown): string {
 function toOpenAIMessages(
   system: string,
   messages: Anthropic.Beta.BetaMessageParam[],
+  dialect?: "google",
 ): OpenAIMessage[] {
   const out: OpenAIMessage[] = [{ role: "system", content: system }];
 
@@ -148,6 +193,7 @@ function toOpenAIMessages(
             id: block.id,
             type: "function",
             function: { name: block.name, arguments: toolArgumentsToString(block.input) },
+            ...(dialect === "google" ? extraOf(block) : {}),
           });
         } else {
           throw new ProviderError(
@@ -160,7 +206,7 @@ function toOpenAIMessages(
       const assistantMsg: OpenAIMessage = { role: "assistant" };
       if (texts.length > 0) assistantMsg.content = texts.join("\n");
       if (toolCalls.length > 0) {
-        if (texts.length === 0) assistantMsg.content = null;
+        if (texts.length === 0 && dialect !== "google") assistantMsg.content = null;
         assistantMsg.tool_calls = toolCalls;
       }
       out.push(assistantMsg);
@@ -194,13 +240,13 @@ function toOpenAIMessages(
 /** BetaTool definitions → OpenAI function tools. `strict` / `cache_control`
  *  are Anthropic-side fields with no OpenAI equivalent and are dropped;
  *  schema enforcement stays client-side (loop/step.ts validateToolInput). */
-function toOpenAITools(tools: Anthropic.Beta.BetaTool[]): OpenAIChatTool[] {
+function toOpenAITools(tools: Anthropic.Beta.BetaTool[], dialect?: "google"): OpenAIChatTool[] {
   return tools.map((tool) => ({
     type: "function",
     function: {
       name: tool.name,
       ...(tool.description !== undefined ? { description: tool.description } : {}),
-      parameters: tool.input_schema,
+      parameters: dialect === "google" ? singleTypes(tool.input_schema) : tool.input_schema,
     },
   }));
 }
@@ -312,7 +358,7 @@ function toBetaMessage(body: unknown, requestedModel: string): Anthropic.Beta.Be
     } catch {
       // keep rawArgs — the INVALID_JSON path owns recovery
     }
-    blocks.push({ type: "tool_use", id, name, input });
+    blocks.push({ type: "tool_use", id, name, input, ...extraOf(call) });
   }
 
   const hasToolCalls = blocks.some((b) => b["type"] === "tool_use");
@@ -366,6 +412,7 @@ interface StreamToolFrag {
   id?: string;
   name?: string;
   args: string;
+  extra?: unknown;
 }
 
 interface StreamAccumulator {
@@ -430,12 +477,17 @@ function ingestSseLine(
             if (typeof rawFrag !== "object" || rawFrag === null) continue;
             const frag = rawFrag as Record<string, unknown>;
             const index = typeof frag["index"] === "number" ? (frag["index"] as number) : 0;
-            let slot = acc.toolFrags.get(index);
+            let at = index;
+            let slot = acc.toolFrags.get(at);
+            // A new id under a used index is another call (Google omits the index).
+            const id = typeof frag["id"] === "string" && frag["id"] !== "" ? frag["id"] : undefined;
+            while (slot !== undefined && id !== undefined && slot.id !== undefined && slot.id !== id) slot = acc.toolFrags.get(++at);
             if (slot === undefined) {
               slot = { args: "" };
-              acc.toolFrags.set(index, slot);
+              acc.toolFrags.set(at, slot);
             }
-            if (slot.id === undefined && typeof frag["id"] === "string") slot.id = frag["id"];
+            if (slot.id === undefined && id !== undefined) slot.id = id;
+            if (frag["extra_content"] !== undefined) slot.extra = frag["extra_content"];
             const rawFn = frag["function"];
             if (typeof rawFn === "object" && rawFn !== null) {
               const fn = rawFn as Record<string, unknown>;
@@ -493,7 +545,7 @@ function streamAccumulatorToBetaMessage(
     } catch {
       // keep raw args — the INVALID_JSON path owns recovery
     }
-    blocks.push({ type: "tool_use", id: slot.id, name: slot.name, input });
+    blocks.push({ type: "tool_use", id: slot.id, name: slot.name, input, ...(slot.extra !== undefined ? { extra_content: slot.extra } : {}) });
   }
 
   const hasToolCalls = blocks.some((b) => b["type"] === "tool_use");
@@ -587,6 +639,7 @@ export class OpenAICompatProvider implements Provider {
   private readonly apiKey: string | undefined;
   private readonly maxTokens: number;
   private readonly reasoningEffort: string | undefined;
+  private readonly dialect: "google" | undefined;
   private readonly requestTimeoutMs: number;
   private readonly fetchImpl: typeof fetch;
 
@@ -604,6 +657,7 @@ export class OpenAICompatProvider implements Provider {
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
     this.reasoningEffort = options.reasoningEffort;
+    this.dialect = options.dialect;
   }
 
   async step(options: ProviderStepOptions): Promise<ProviderStepResult> {
@@ -617,10 +671,10 @@ export class OpenAICompatProvider implements Provider {
   private async post(options: ProviderStepOptions, streaming: boolean): Promise<Response> {
     const request: Record<string, unknown> = {
       model: this.model,
-      messages: toOpenAIMessages(options.system, options.messages),
+      messages: toOpenAIMessages(options.system, options.messages, this.dialect),
       max_tokens: this.maxTokens,
       ...(this.reasoningEffort !== undefined ? { reasoning_effort: this.reasoningEffort } : {}),
-      ...(options.tools.length > 0 ? { tools: toOpenAITools(options.tools) } : {}),
+      ...(options.tools.length > 0 ? { tools: toOpenAITools(options.tools, this.dialect) } : {}),
       ...(streaming ? { stream: true, stream_options: { include_usage: true } } : {}),
     };
 
@@ -650,7 +704,7 @@ export class OpenAICompatProvider implements Provider {
       throw new ProviderError("api", "openai provider: response body is not valid JSON");
     }
 
-    return { message: toBetaMessage(body, this.model) };
+    return { message: restoreNulls(toBetaMessage(body, this.model), options.tools) };
   }
 
   /**
@@ -703,6 +757,7 @@ export class OpenAICompatProvider implements Provider {
     for (const slot of acc.toolFrags.values()) argsChars += slot.args.length;
     const estimatedOutput = Math.ceil((acc.text.length + argsChars) / 4);
 
-    return { message: streamAccumulatorToBetaMessage(acc, this.model, estimatedInput, estimatedOutput) };
+    const message = streamAccumulatorToBetaMessage(acc, this.model, estimatedInput, estimatedOutput);
+    return { message: restoreNulls(message, options.tools) };
   }
 }
