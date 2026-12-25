@@ -134,6 +134,12 @@ export const SUMMARY_PROMPT = [
 /** Clearing pass start (Crush PruneStartRatio): reclaim tool outputs before paying for a summary. */
 export const CLEAR_START_FRACTION = 0.6;
 
+/**
+ * A pass must free this share of the window to be worth running: every pass
+ * rewrites earlier history, so the server rereads it from there on.
+ */
+export const CLEAR_MIN_FRACTION = 0.15;
+
 /** Full compaction threshold (unchanged from the original session behavior). */
 export const SUMMARIZE_THRESHOLD_FRACTION = 0.85;
 
@@ -312,6 +318,12 @@ export function clearStaleToolResults(
     cleared++;
   }
   return cleared;
+}
+
+/** Tokens a clearing pass would free now; the history is left as it is. */
+export function reclaimableTokens(messages: Message[]): number {
+  const copy = structuredClone(messages);
+  return clearStaleToolResults(copy) === 0 ? 0 : estimateTokens(messages) - estimateTokens(copy);
 }
 
 // ── Summarizer transcript ladder ───────────────────────────────────────

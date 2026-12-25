@@ -93,6 +93,8 @@ export interface TaskToolOptions {
   getMode: () => PermissionMode;
   /** Shared with the session: the person's words, not the delegate's prompt, authorize. */
   autoMode?: AutoMode;
+  /** The session's time-spent-waiting total: a delegate's clock skips it too. */
+  waited?: () => number;
   /** Workspace root — the subagent's tools are confined to it. */
   cwd: string;
   /** Sandbox for the subagent's commands (the session's — local/no-network for chat). */
@@ -226,7 +228,7 @@ export function createTaskTool(options: TaskToolOptions): TaskToolHandle {
         // Structural recursion guard: the subagent's toolset has no `task`.
         tools: workspaceTools({ root: options.cwd, sandbox: options.sandbox }),
         permissions: options.permissions,
-        guards: new LoopGuards(SUBAGENT_GUARD_CONFIG),
+        guards: new LoopGuards(SUBAGENT_GUARD_CONFIG, Date.now(), options.waited !== undefined ? { waited: options.waited } : {}),
         runId: options.runId,
         sessionId: options.sessionId,
         ...(options.onEvent !== undefined ? { onEvent: options.onEvent } : {}),

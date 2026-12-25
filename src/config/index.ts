@@ -60,6 +60,7 @@ const TOP_LEVEL_KEYS = new Set([
   "docs",
   "permissions",
   "autoMode",
+  "chat",
   "fixLoop",
   "task",
   "fanOut",
@@ -854,6 +855,14 @@ export function validateConfig(raw: Record<string, unknown>, path = "<config>"):
       out[key] = value;
     }
     config.autoMode = out;
+  }
+
+  if (raw.chat !== undefined) {
+    const at = `${path}:chat`;
+    const rec = asMapping(raw.chat, at);
+    assertKeys(rec, new Set(["turnTimeoutMs"]), at);
+    const turnTimeoutMs = optNumber(rec, "turnTimeoutMs", at);
+    config.chat = turnTimeoutMs !== undefined ? { turnTimeoutMs } : {};
   }
 
   // permissions (ordered, last-match-wins — OpenCode semantics; rails in parsePermissionRules)

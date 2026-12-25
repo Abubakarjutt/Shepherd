@@ -71,7 +71,9 @@ import {
   buildReplacement,
   buildTruncationNote,
   clearStaleToolResults,
+  reclaimableTokens,
   clipToolOutputs,
+  CLEAR_MIN_FRACTION,
   CLEAR_START_FRACTION,
   estimateTokens,
   groupStarts,
@@ -97,6 +99,8 @@ export interface ChatSessionOptions {
   permissions?: PermissionRule[];
   /** Permission mode (auto mode): asks the mode covers are auto-approved instead of prompting. */
   permissionMode?: PermissionMode;
+  /** How long one turn may work, not counting waits for the person (chat.turnTimeoutMs). */
+  turnTimeoutMs?: number;
   /** auto mode: the user's own settings and classifier; unset = judge with the session's model. */
   autoMode?: { settings?: AutoModeConfig | undefined; classifier?: (() => Provider) | undefined };
   /**
@@ -198,8 +202,11 @@ const CHAT_GUARD_CONFIG: FixLoopConfig = {
   loopWindow: 10,
   loopMaxRepeats: 5,
   tokenBudget: 400_000,
-  wallClockTimeoutMs: 900_000, // 15 min per task
+  wallClockTimeoutMs: 900_000, // 15 min per turn; chat.turnTimeoutMs overrides
 };
+
+const turnTimeReason = (limitMs: number): string =>
+  `turn time limit of ${Math.round(limitMs / 60_000)} min reached — send "continue" to carry on, or raise chat.turnTimeoutMs`;
 
 /**
  * Chat tool sandbox: local execution, no network. Shared by the workspace
@@ -247,6 +254,9 @@ export class ChatSession {
   /** Live rule set — mutable contents (addPermissionRule); the array itself is shared by reference. */
   private permissions: PermissionRule[];
   private currentMode: PermissionMode;
+  private readonly turnTimeoutMs: number | undefined;
+  /** Total time spent waiting for the person's answers. */
+  private waitedMs = 0;
   /** auto mode's record and judge — kept in every mode, so switching to it mid-session works. */
   readonly auto: AutoMode;
   /** Steering already recorded when it was typed. */
@@ -419,12 +429,15 @@ export class ChatSession {
     this.provider = options.provider;
     this.permissions = options.permissions ?? [];
     this.currentMode = options.permissionMode ?? "default";
+    this.turnTimeoutMs = options.turnTimeoutMs ?? CHAT_GUARD_CONFIG.wallClockTimeoutMs;
     this.notify = options.notify;
     // C11: when a notifier is present, the approval seam is wrapped so
     // approval-needed fires BEFORE the prompt is presented. The wrapped seam is
     // what the task tool / exit_plan_mode forward, so delegate and plan
     // approvals notify too.
-    const hostApproval = options.approval;
+    const host = options.approval;
+    const hostApproval =
+      host !== undefined ? (request: ApprovalRequest) => this.waitFor(() => host(request)) : undefined;
     this.approval =
       hostApproval !== undefined && this.notify !== undefined
         ? async (request: ApprovalRequest) => {
@@ -538,6 +551,7 @@ export class ChatSession {
         getProvider: () => this.provider,
         getMode: () => this.currentMode,
         autoMode: this.auto,
+        waited: () => this.waitedMs,
         cwd: options.cwd,
         sandbox: CHAT_SANDBOX,
         permissions: this.permissions,
@@ -559,7 +573,7 @@ export class ChatSession {
       extra.push(
         createQuestionTool({
           ask: async (request) => {
-            const answer = await ask(request);
+            const answer = await this.waitFor(() => ask(request));
             if (!answer.startsWith("(question skipped")) this.auto.heard({ kind: "user", text: answer });
             return answer;
           },
@@ -634,6 +648,16 @@ export class ChatSession {
     this.auto.heard({ kind: "plan", text: plan });
     this.planApprovalRequested = true;
     this.currentMode = "default";
+  }
+
+  /** Run a question to the person, keeping its time off the turn clock. */
+  private async waitFor<T>(ask: () => Promise<T>): Promise<T> {
+    const from = Date.now();
+    try {
+      return await ask();
+    } finally {
+      this.waitedMs += Date.now() - from;
+    }
   }
 
   private logIntent(entry: IntentEntry): void {
@@ -752,7 +776,10 @@ export class ChatSession {
     // before the turn OR between loop iterations.
     let historyReplaced = await this.maybeCompact();
 
-    const guards = new LoopGuards(CHAT_GUARD_CONFIG);
+    const guards = new LoopGuards({ ...CHAT_GUARD_CONFIG, wallClockTimeoutMs: this.turnTimeoutMs }, Date.now(), {
+      waited: () => this.waitedMs,
+      reason: turnTimeReason,
+    });
     // C6 plan mode: toolset + system note are sampled per turn boundary —
     // submit() is busy-gated, so a mode change cannot happen mid-turn. The
     // plan phase carries the read-only tools + PLAN_MODE_NOTE + exit_plan_mode
@@ -1040,9 +1067,13 @@ export class ChatSession {
     if (this.messages.length < 2) return false;
     if (this.contextTokens() < CLEAR_START_FRACTION * this.contextWindow) return false;
 
-    // Stage 1 — clearing: one batched pass (cache-stable), free of inference.
+    // Stage 1 — clearing: free of inference, but each pass breaks the server's
+    // prompt cache, so it runs only when it frees a real share of the window,
+    // or when there is no room left to wait.
     const beforeClear = this.contextTokens();
-    const cleared = clearStaleToolResults(this.messages);
+    const full = beforeClear >= SUMMARIZE_THRESHOLD_FRACTION * this.contextWindow;
+    const worthIt = full || reclaimableTokens(this.messages) >= CLEAR_MIN_FRACTION * this.contextWindow;
+    const cleared = worthIt ? clearStaleToolResults(this.messages) : 0;
     if (cleared > 0) {
       this.measuredBase = null; // history contents changed → measured prompt size is stale
       this.commitCompaction("clear", beforeClear);

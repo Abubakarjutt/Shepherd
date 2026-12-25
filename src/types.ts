@@ -563,6 +563,8 @@ export interface ShepherdConfig {
   docs?: DocsConfig;
   permissions: PermissionRule[];
   autoMode?: AutoModeConfig;
+  /** Interactive chat settings. */
+  chat?: { turnTimeoutMs?: number };
   fixLoop: FixLoopConfig;
   /** Autonomous runner bounds (`shepherd task "<goal>"`) — always present, defaults filled by defaultConfig(). */
   task: TaskConfig;
