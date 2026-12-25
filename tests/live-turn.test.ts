@@ -32,11 +32,11 @@ describe("reasoning over the OpenAI wire", () => {
     expect("reasoning_effort" in (await run(undefined, {})).body).toBe(false);
   });
 
-  test("shows either reasoning field and keeps it out of the message", async () => {
+  test("shows either reasoning field and keeps it apart from the reply", async () => {
     for (const field of ["reasoning_content", "reasoning"]) {
       const out = await run(undefined, { [field]: "hmm" });
       expect(out.thoughts).toEqual(["hmm"]);
-      expect(JSON.stringify(out.content)).not.toContain("hmm");
+      expect(out.content.flatMap((b) => (b.type === "text" ? [b.text] : []))).toEqual(["hi"]);
     }
   });
 });

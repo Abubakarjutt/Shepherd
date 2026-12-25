@@ -37,6 +37,7 @@ export class LoopGuards {
   private readonly startedAt: number;
   private readonly fingerprints: string[] = [];
   private tokensUsed = 0;
+  private readonly lastResults = new Map<string, { content: string; times: number }>();
   private readonly clock: GuardClock;
   private readonly waitedBefore: number;
 
@@ -56,6 +57,23 @@ export class LoopGuards {
    * the same call repeats `loopMaxRepeats` times within the last `loopWindow`
    * calls — the agent is circling.
    */
+  /** The result to give the model: marked when this exact call has returned it before with no edit since. */
+  noteResult<T extends { content?: unknown; is_error?: boolean }>(tool: string, fingerprint: string, result: T): T {
+    if ((tool === "write_file" || tool === "edit_file") && result.is_error !== true) this.lastResults.clear();
+    // Waiting on a background job is meant to repeat.
+    if (tool === "jobs" || tool === "todo" || typeof result.content !== "string") return result;
+    const last = this.lastResults.get(fingerprint);
+    const times = last?.content === result.content ? last.times + 1 : 1;
+    this.lastResults.set(fingerprint, { content: result.content, times });
+    if (times < 2) return result;
+    return {
+      ...result,
+      content:
+        `${result.content}\n[same result as before] This exact call has now returned this ${String(times)} times. ` +
+        "Repeating it will not change anything: try a different approach, or tell the user what is blocking you.",
+    };
+  }
+
   noteToolCall(fingerprint: string): GuardCheck {
     this.fingerprints.push(fingerprint);
     if (this.fingerprints.length > this.config.loopWindow) {

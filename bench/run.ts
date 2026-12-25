@@ -64,7 +64,8 @@ export function measure(log: string): { calls: number; reruns: number; status: s
       if (use.name === "edit_file" || use.name === "write_file") last.clear();
       if (use.name !== "run_command") continue;
       const command = use.input.command ?? "";
-      const output = JSON.stringify(block.content);
+      // Shepherd's own note on a repeated result is not part of the result.
+      const output = JSON.stringify(typeof block.content === "string" ? block.content.split("\n[same result as before]")[0] : block.content);
       if (last.get(command) === output) reruns++;
       last.set(command, output);
     }

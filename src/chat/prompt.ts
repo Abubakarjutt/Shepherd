@@ -28,6 +28,31 @@ Working rules:
 - Keep replies short: lead with the answer, a few lines unless the user asks for detail. When you change code, say what changed and where (file paths); when you answer a question, cite what you read.
 - Do not narrate what you are about to do between tool calls, restate the request, or paste file contents or command output back — the screen already shows each tool call.`;
 
+/** Where the session is, as of its start: without it the model guesses the folder, system and date. */
+export function environmentNote(cwd: string, now: Date = new Date()): string {
+  const git = (...args: string[]): string | undefined => {
+    try {
+      const run = Bun.spawnSync(["git", "-C", cwd, ...args], { timeout: 5_000 });
+      return run.exitCode === 0 ? run.stdout.toString().trim() : undefined;
+    } catch {
+      return undefined; // no git on this machine
+    }
+  };
+  const changed = git("status", "--porcelain");
+  const branch = git("branch", "--show-current");
+  const date = [now.getFullYear(), now.getMonth() + 1, now.getDate()].map((n) => String(n).padStart(2, "0")).join("-");
+  return [
+    "# Environment",
+    `- Working directory: ${cwd} (tool paths are relative to it, and commands already run there)`,
+    `- Platform: ${process.platform === "darwin" ? "macOS (BSD command-line tools)" : process.platform}`,
+    `- Today's date: ${date}`,
+    changed === undefined
+      ? "- Git: not a repository"
+      : `- Git: branch ${branch === undefined || branch === "" ? "(detached)" : branch}, ` +
+        `${String(changed === "" ? 0 : changed.split("\n").length)} uncommitted paths when this session started`,
+  ].join("\n");
+}
+
 /**
  * Plan-mode note (C6): appended to the chat system prompt while the session is
  * in "plan" permission mode — tells the model the turn is read-only, write
