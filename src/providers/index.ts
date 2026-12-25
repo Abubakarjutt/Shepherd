@@ -18,9 +18,12 @@ import { listServedModels, type ServedModel } from "./discovery";
 import { accessToken, CHATGPT_API } from "./chatgpt";
 import { ResponsesProvider } from "./responses";
 import { presetOf, type Preset } from "./presets";
+import { apiKeyFor } from "./keys";
 import { AnthropicProvider, DEFAULT_MODEL } from "./anthropic";
 import { OpenAICompatProvider } from "./openai";
 import type { Provider } from "./types";
+
+const ANTHROPIC_API = "https://api.anthropic.com";
 
 export class ProviderResolutionError extends Error {
   constructor(message: string) {
@@ -68,10 +71,10 @@ export function resolveProviderEntry(config: ShepherdConfig, name: string): Reso
     }
     let apiKey: string | undefined;
     if (entry.apiKeyEnv !== undefined) {
-      const value = process.env[entry.apiKeyEnv];
+      const value = apiKeyFor(entry.apiKeyEnv, entry.baseUrl);
       if (value === undefined || value === "") {
         throw new ProviderResolutionError(
-          `provider '${name}': environment variable ${entry.apiKeyEnv} is not set — add it to the CI job env`,
+          `provider '${name}': environment variable ${entry.apiKeyEnv} is not set — add it to the CI job env, or run /setup in chat`,
         );
       }
       apiKey = value;
@@ -109,10 +112,10 @@ export function resolveProviderEntry(config: ShepherdConfig, name: string): Reso
   }
 
   const apiKeyEnv = entry.apiKeyEnv ?? "ANTHROPIC_API_KEY";
-  const apiKey = process.env[apiKeyEnv];
+  const apiKey = apiKeyFor(apiKeyEnv, entry.baseUrl ?? ANTHROPIC_API);
   if (apiKey === undefined || apiKey === "") {
     throw new ProviderResolutionError(
-      `provider '${name}': environment variable ${apiKeyEnv} is not set — add it to the CI job env`,
+      `provider '${name}': environment variable ${apiKeyEnv} is not set — add it to the CI job env, or run /setup in chat`,
     );
   }
 
@@ -132,9 +135,9 @@ function ownModel(config: ShepherdConfig, name: string): string | undefined {
 
 function presetProvider(entry: ProviderEntryConfig, preset: Preset, name: string, model: string, effort?: ReasoningEffort): Provider {
   const variable = entry.apiKeyEnv ?? preset.apiKeyEnv;
-  const apiKey = process.env[variable];
+  const apiKey = apiKeyFor(variable, entry.baseUrl ?? preset.baseUrl);
   if (apiKey === undefined || apiKey === "") {
-    throw new ProviderResolutionError(`provider '${name}': environment variable ${variable} is not set`);
+    throw new ProviderResolutionError(`provider '${name}': environment variable ${variable} is not set — or run /setup in chat`);
   }
   const reasoningEffort = effort ?? entry.reasoningEffort;
   return new OpenAICompatProvider({
@@ -149,9 +152,9 @@ function presetProvider(entry: ProviderEntryConfig, preset: Preset, name: string
 /** The key for an OpenAI API entry; resolution fails loudly without it. */
 function openaiKey(entry: ProviderEntryConfig, name: string): string {
   const variable = entry.apiKeyEnv ?? "OPENAI_API_KEY";
-  const key = process.env[variable];
+  const key = apiKeyFor(variable, entry.baseUrl ?? CHATGPT_API);
   if (key === undefined || key === "") {
-    throw new ProviderResolutionError(`provider '${name}': environment variable ${variable} is not set`);
+    throw new ProviderResolutionError(`provider '${name}': environment variable ${variable} is not set — or run /setup in chat`);
   }
   return key;
 }
@@ -208,7 +211,7 @@ export function providerModels(
   if (preset !== undefined) {
     const own = ownModel(config, name);
     const owned = own !== undefined ? { model: own } : {};
-    const key = process.env[entry.apiKeyEnv ?? preset.apiKeyEnv];
+    const key = apiKeyFor(entry.apiKeyEnv ?? preset.apiKeyEnv, entry.baseUrl ?? preset.baseUrl);
     if (key === undefined || key === "") return owned;
     const base = entry.baseUrl ?? preset.baseUrl;
     return {
@@ -220,11 +223,13 @@ export function providerModels(
     };
   }
   if ((entry.kind ?? "anthropic") === "anthropic") {
-    const key = process.env[entry.apiKeyEnv ?? "ANTHROPIC_API_KEY"];
-    if (key === undefined || key === "") return known;
-    const base = (entry.baseUrl ?? "https://api.anthropic.com").replace(/\/+$/, "");
+    const key = apiKeyFor(entry.apiKeyEnv ?? "ANTHROPIC_API_KEY", entry.baseUrl ?? ANTHROPIC_API);
+    const own = ownModel(config, name);
+    const owned = own !== undefined ? { model: own } : {};
+    if (key === undefined || key === "") return owned;
+    const base = (entry.baseUrl ?? ANTHROPIC_API).replace(/\/+$/, "");
     return {
-      ...known,
+      ...owned,
       baseUrl: base,
       listModels: () =>
         listServedModels(`${base}/v1`, undefined, globalThis.fetch, { "x-api-key": key, "anthropic-version": "2023-06-01" }),
@@ -236,7 +241,7 @@ export function providerModels(
     const own = ownModel(config, name);
     const chatgpt = entry.kind === "chatgpt";
     const base = chatgpt ? CHATGPT_API : (entry.baseUrl ?? CHATGPT_API);
-    const key = chatgpt ? undefined : process.env[entry.apiKeyEnv ?? "OPENAI_API_KEY"];
+    const key = chatgpt ? undefined : apiKeyFor(entry.apiKeyEnv ?? "OPENAI_API_KEY", base);
     if (!chatgpt && (key === undefined || key === "")) return own !== undefined ? { model: own } : {};
     return {
       ...(own !== undefined ? { model: own } : {}),
@@ -248,7 +253,7 @@ export function providerModels(
   }
   const baseUrl = entry.baseUrl;
   if (entry.kind !== "openai" || baseUrl === undefined || baseUrl === "") return known;
-  const apiKey = entry.apiKeyEnv !== undefined ? process.env[entry.apiKeyEnv] : undefined;
+  const apiKey = entry.apiKeyEnv !== undefined ? apiKeyFor(entry.apiKeyEnv, baseUrl) : undefined;
   // A configured but missing key fails resolution; do not call without it.
   if (entry.apiKeyEnv !== undefined && (apiKey === undefined || apiKey === "")) return known;
   const configured = entry.reasoningEffort;

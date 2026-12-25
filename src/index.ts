@@ -66,7 +66,7 @@ import { CodeIndex } from "./index/store";
 import { routeFixVerdict, runFixLoop } from "./loop/fixLoop";
 import { runRetro, meditateRetros, pruneMeditateDebt, applySkillProposals } from "./loop/retro";
 import { loadPermissionRules } from "./permissions/store";
-import { ProviderResolutionError, providerModels, resolveProvider, resolveProviderEntry } from "./providers";
+import { ProviderError, ProviderResolutionError, providerModels, resolveProvider, resolveProviderEntry } from "./providers";
 import { login as chatgptLogin, logout as chatgptLogout } from "./providers/chatgpt";
 import type { AutoModeConfig } from "./types";
 import type { ProviderCatalogEntry } from "./chat/tui";
@@ -1239,10 +1239,12 @@ function cmdAudit(opts: CliOptions): void {
 async function loadChatProvider(
   opts: CliOptions,
   cwd: string,
+  /** The interactive chat opens without a usable provider, so /setup can add one. */
+  canSetUp = false,
 ): Promise<{ config: ShepherdConfig; resolved: ResolvedProvider }> {
   let config;
   try {
-    config = loadConfig(opts.config, cwd);
+    config = withUserProviders(loadConfig(opts.config, cwd), opts);
   } catch (err) {
     if (err instanceof ConfigError) {
       log(`config error: ${err.message}`);
@@ -1256,16 +1258,66 @@ async function loadChatProvider(
     resolved = resolveProvider(config);
   } catch (err) {
     if (err instanceof ProviderResolutionError) {
+      if (canSetUp) return { config, resolved: firstUsable(config, err.message) };
       log(`provider error: ${err.message}`);
       process.exit(EXIT_CONFIG_ERROR);
     }
     throw err;
   }
   if (resolved === null) {
+    if (canSetUp) return { config, resolved: firstUsable(config, "no providers configured") };
     log("no providers configured — add a providers entry to .shepherd.yaml or ~/.shepherd.yaml (see `shepherd init`)");
     process.exit(EXIT_CONFIG_ERROR);
   }
   return { config, resolved };
+}
+
+/**
+ * A project's config hides ~/.shepherd.yaml, but the providers a person set up
+ * are theirs everywhere: add the ones the project does not name. The project's
+ * entries and default stay.
+ */
+function withUserProviders(config: ShepherdConfig, opts: CliOptions): ShepherdConfig {
+  const path = globalConfigPath();
+  if (opts.config !== undefined || !existsSync(path)) return config;
+  let user: ShepherdConfig;
+  try {
+    user = loadConfig(path);
+  } catch {
+    return config; // a broken personal file must not stop a project that has its own
+  }
+  const added = Object.entries(user.providers).filter(([name]) => !Object.hasOwn(config.providers, name));
+  const own = Object.keys(config.providers).length > 0;
+  return {
+    ...config,
+    providers: { ...config.providers, ...Object.fromEntries(added) },
+    ...(!own && user.defaultProvider !== undefined ? { defaultProvider: user.defaultProvider } : {}),
+    ...(!own && config.defaultModel === undefined && user.defaultModel !== undefined ? { defaultModel: user.defaultModel } : {}),
+  };
+}
+
+/** The default cannot be used: take another that can, else a stand-in that says what to do. */
+function firstUsable(config: ShepherdConfig, why: string): ResolvedProvider {
+  for (const name of Object.keys(config.providers)) {
+    try {
+      const resolved = resolveProviderEntry(config, name);
+      log(`provider error: ${why} — starting on ${name}`);
+      return resolved;
+    } catch {
+      // try the next one
+    }
+  }
+  log(`provider error: ${why} — type /setup to add one`);
+  return {
+    name: "none",
+    provider: {
+      name: "none",
+      model: "no model",
+      step: async () => {
+        throw new ProviderError("authentication", `no provider is ready (${why}) — type /setup`);
+      },
+    },
+  };
 }
 
 /** Load machine-local persisted allow rules (.shepherd/permissions.json); exits 3 on a corrupt file. */
@@ -1577,7 +1629,7 @@ async function cmdChat(opts: CliOptions): Promise<void> {
     );
     process.exit(EXIT_CONFIG_ERROR);
   }
-  const { config, resolved } = await loadChatProvider(opts, cwd);
+  const { config, resolved } = await loadChatProvider(opts, cwd, true);
   const persisted = loadPersistedRules(cwd);
   const mcp = await startMcpServers(config);
   const resumeFrom = await loadResume(opts, cwd, mcp.clients);
@@ -1630,6 +1682,7 @@ async function cmdChat(opts: CliOptions): Promise<void> {
     // enabled lspServers / plugins entry exists. Precedence: workspace > MCP > LSP > plugins.
     extraTools: [...mcp.extraTools, ...(lsp !== undefined ? [lsp.tool] : []), ...plugins.extraTools],
     catalog: buildProviderCatalog(config),
+    reloadCatalog: () => buildProviderCatalog(withUserProviders(loadConfig(opts.config, cwd), opts)),
     localModels: localModelsOrNote(mcp.notes),
     mcpNotes: [...mcp.notes, ...plugins.notes],
     // C9: server prompts become /mcp_<server>_<prompt> slash commands — the
