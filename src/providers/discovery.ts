@@ -27,7 +27,8 @@ export async function listServedModels(
   if (!res.ok) throw new Error(`${baseUrl}/models answered HTTP ${res.status}`);
   const body = (await res.json().catch(() => null)) as { data?: unknown; models?: unknown } | null;
   // A ChatGPT sign-in answers with its account's catalog instead: keep what it says to list.
-  if (Array.isArray(body?.models)) {
+  // Some local servers send `models` beside the standard `data`; the standard one wins.
+  if (!Array.isArray(body?.data) && Array.isArray(body?.models)) {
     return (body.models as Array<Record<string, unknown>>).flatMap((row) =>
       typeof row?.["slug"] === "string" && row["visibility"] === "list" ? [{ id: row["slug"] }] : [],
     );
