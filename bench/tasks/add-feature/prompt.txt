@@ -1,0 +1,6 @@
+Add two options to the inventory command (cli.py):
+  --json      print the items as a JSON list of objects with keys name, qty, price
+  --low N     only items with qty below N
+They must work together and with the plain table output. Keep prices as numbers in JSON.
+An unreadable or missing inventory file must print one line starting with "error:" to stderr
+and exit with code 2, with no traceback.
