@@ -3,18 +3,27 @@
  * bench/tasks and grades the result with a check the agent never sees.
  *
  *   bun bench/run.ts --label before --provider splash --model local/qwen4 [--trials 3]
- *                    [--shepherd <checkout>] [--tasks a,b] [--minutes 15]
+ *                    [--shepherd <checkout>] [--tasks a,b] [--minutes 15] [--window <tokens>]
  */
 import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { globalConfigPath, loadConfig } from "../src/config";
+import { providerModels } from "../src/providers";
 
 export const TASKS_DIR = join(import.meta.dir, "tasks");
 export const taskIds = (): string[] => readdirSync(TASKS_DIR).sort();
 
 /** A fresh copy of a task's starting files; with `solution`, the reference answer applied on top. */
 export function prepare(id: string, into: string, solution = false): void {
+  // Large tasks are written by a script, so the repository stays small.
+  const generator = join(TASKS_DIR, id, "generate.py");
+  if (existsSync(generator)) {
+    mkdirSync(into, { recursive: true });
+    const made = Bun.spawnSync(["python3", "-B", generator, into, ...(solution ? ["--solution"] : [])]);
+    if (made.exitCode !== 0) throw new Error(`${id}: ${made.stderr.toString().slice(-600)}`);
+    return;
+  }
   cpSync(join(TASKS_DIR, id, "start"), into, { recursive: true });
   if (!solution) return;
   const from = join(TASKS_DIR, id, "solution");
@@ -25,30 +34,44 @@ export function prepare(id: string, into: string, solution = false): void {
   rmSync(remove);
 }
 
+/**
+ * What the agent may do. Nobody is there to answer a prompt, so everything is allowed (banned
+ * shell wrappers stay refused) unless the task has its own list, to make the agent read.
+ */
+export function permissions(id: string): unknown {
+  const own = join(TASKS_DIR, id, "permissions.json");
+  if (existsSync(own)) return JSON.parse(readFileSync(own, "utf8")) as unknown;
+  const allow = [{ action: "write_file" }, { action: "edit_file" }, { action: "run_command", local: true }];
+  return allow.map((r) => ({ ...r, effect: "allow" }));
+}
+
 /** Grade a workspace on a copy of it; `wrap` confines the command that runs the agent's code. */
-export function check(id: string, work: string, wrap: (argv: string[], dir: string) => string[] = (argv) => argv): { passed: boolean; output: string } {
+export function check(id: string, work: string, wrap: (argv: string[], dir: string) => string[] = (argv) => argv): { passed: boolean; output: string; score: string } {
   const copy = mkdtempSync(join(tmpdir(), "bench-check-"));
   try {
     cpSync(work, copy, { recursive: true });
     cpSync(join(TASKS_DIR, id, "check.py"), join(copy, "check.py"));
     const run = Bun.spawnSync(wrap(["python3", "-B", "check.py"], realpathSync(copy)), { cwd: copy, timeout: 60_000 });
-    return { passed: run.exitCode === 0, output: run.stderr.toString().slice(-600) };
+    const score = /SCORE (\d+\/\d+)/.exec(run.stdout.toString())?.[1] ?? "";
+    return { passed: run.exitCode === 0, output: run.stderr.toString().slice(-600), score };
   } finally {
     rmSync(copy, { recursive: true, force: true });
   }
 }
 
 /** Tool calls, and commands re-run for the same output with no edit in between, from a session log. */
-export function measure(log: string): { calls: number; reruns: number; status: string; reason: string } {
+export function measure(log: string): { calls: number; reruns: number; trims: number; status: string; reason: string } {
   const uses = new Map<string, { name: string; input: { command?: string } }>();
   const answered = new Set<string>();
   const last = new Map<string, string>();
   let reruns = 0;
+  let trims = 0;
   let status = "none";
   let reason = "";
   for (const line of log.split("\n")) {
     if (line === "") continue;
     const event = JSON.parse(line) as { type: string; status?: string; reason?: string; message?: { content: unknown } };
+    if (event.type === "session.compact") trims++;
     if (event.type === "turn.end") {
       status = event.status ?? status;
       reason = event.reason ?? "";
@@ -70,7 +93,7 @@ export function measure(log: string): { calls: number; reruns: number; status: s
       last.set(command, output);
     }
   }
-  return { calls: uses.size, reruns, status, reason };
+  return { calls: uses.size, reruns, trims, status, reason };
 }
 
 /** macOS: nothing outside `dir` can be written, and the reference answers cannot be read. */
@@ -100,6 +123,10 @@ async function main(): Promise<void> {
   const ids = flag("tasks", taskIds().join(",")).split(",");
   const entry = loadConfig(globalConfigPath()).providers[providerName];
   if (entry === undefined) throw new Error(`no provider "${providerName}" in ${globalConfigPath()}`);
+  // `chat --print` assumes a 200k window; history is only managed well against the real one.
+  const served = await providerModels(loadConfig(globalConfigPath()), providerName).listModels?.().catch(() => []);
+  const window = Number(flag("window", String(served?.find((m) => m.id === model)?.contextWindow ?? entry.contextWindow ?? 0)));
+  if (window <= 0) throw new Error("the server does not say its context window: give --window <tokens>");
 
   mkdirSync(join(import.meta.dir, "results"), { recursive: true });
   const results = join(import.meta.dir, "results", `${label}.jsonl`);
@@ -111,16 +138,14 @@ async function main(): Promise<void> {
       mkdirSync(join(root, "tmp"));
       prepare(id, work);
       mkdirSync(join(work, ".shepherd"));
-      // Nobody is there to answer a prompt. Banned shell wrappers stay refused.
-      const allow = [{ action: "write_file" }, { action: "edit_file" }, { action: "run_command", local: true }];
-      writeFileSync(join(work, ".shepherd", "permissions.json"), JSON.stringify(allow.map((r) => ({ ...r, effect: "allow" }))));
+      writeFileSync(join(work, ".shepherd", "permissions.json"), JSON.stringify(permissions(id)));
       for (const git of [["init", "-q"], ["add", "-A"], ["-c", "user.name=bench", "-c", "user.email=bench@localhost", "commit", "-qm", "start"]]) {
         Bun.spawnSync(["git", ...git], { cwd: work });
       }
       // Outside the workspace, so no project or personal settings leak into the run.
       const config = join(root, "config.yaml");
       writeFileSync(config, JSON.stringify({
-        providers: { [providerName]: entry },
+        providers: { [providerName]: { ...entry, contextWindow: window } },
         defaultProvider: providerName,
         defaultModel: model,
         docs: { enabled: false },
@@ -140,10 +165,10 @@ async function main(): Promise<void> {
       const file = existsSync(sessions) ? readdirSync(sessions).find((f) => f.endsWith(".jsonl")) : undefined;
       const seen = measure(file === undefined ? "" : readFileSync(join(sessions, file), "utf8"));
       const graded = check(id, work, confine);
-      const row = { task: id, trial, passed: graded.passed, ...seen, seconds: Math.round((Date.now() - started) / 1000), model };
+      const row = { task: id, trial, passed: graded.passed, score: graded.score, ...seen, seconds: Math.round((Date.now() - started) / 1000), model };
       appendFileSync(results, `${JSON.stringify({ ...row, check: graded.output, log: stderr.slice(-600), workspace: work })}\n`);
       rows.push(row);
-      console.log(`${row.passed ? "PASS" : "FAIL"} ${id} #${trial}  ${row.status}  ${row.calls} calls, ${row.reruns} reruns, ${row.seconds}s`);
+      console.log(`${row.passed ? "PASS" : "FAIL"} ${id} #${trial}  ${row.status}  ${row.score === "" ? "" : `score ${row.score}  `}${row.calls} calls, ${row.reruns} reruns, ${row.trims} trims, ${row.seconds}s`);
     }
   }
   console.log(`\n${label}: ${rows.filter((r) => r.passed).length}/${rows.length} passed`);
