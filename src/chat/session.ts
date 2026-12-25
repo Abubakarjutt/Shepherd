@@ -58,7 +58,7 @@ import type { StopHookConfig } from "../hooks/stop";
 import { createQuestionTool } from "./question";
 import { createTodoTool } from "./todo";
 import type { TodoItem } from "./todo";
-import { CHAT_SYSTEM_PROMPT, docsMandate, PLAN_MODE_NOTE } from "./prompt";
+import { CHAT_SYSTEM_PROMPT, docsMandate, environmentNote, PLAN_MODE_NOTE } from "./prompt";
 import { createExitPlanModeTool, filterPlanModeTools } from "./planMode";
 import { loadProjectContext } from "../context/agents";
 import { appendSessionEvent, sessionsDir } from "./persistence";
@@ -72,6 +72,7 @@ import {
   buildReplacement,
   buildTruncationNote,
   clearStaleToolResults,
+  keepResultTokens,
   reclaimableTokens,
   clipToolOutputs,
   CLEAR_MIN_FRACTION,
@@ -513,7 +514,7 @@ export class ChatSession {
     const skills = options.skills ?? [];
     const catalog = buildSkillCatalog(skills);
     const mandate = docsMandate(options.docs);
-    const sections = [base];
+    const sections = [base, environmentNote(options.cwd)];
     // Docs-first / test-driven mandate (R7) — right after the persona, before
     // project context: it governs how the agent works, not what it knows.
     if (mandate !== null) sections.push(mandate);
@@ -1084,8 +1085,10 @@ export class ChatSession {
     // or when there is no room left to wait.
     const beforeClear = this.contextTokens();
     const full = beforeClear >= SUMMARIZE_THRESHOLD_FRACTION * this.contextWindow;
-    const worthIt = full || reclaimableTokens(this.messages) >= CLEAR_MIN_FRACTION * this.contextWindow;
-    const cleared = worthIt ? clearStaleToolResults(this.messages) : 0;
+    // With no room left, only the newest few are kept.
+    const keepTokens = full ? 0 : keepResultTokens(this.contextWindow);
+    const worthIt = full || reclaimableTokens(this.messages, keepTokens) >= CLEAR_MIN_FRACTION * this.contextWindow;
+    const cleared = worthIt ? clearStaleToolResults(this.messages, { keepTokens }) : 0;
     if (cleared > 0) {
       this.measuredBase = null; // history contents changed → measured prompt size is stale
       this.commitCompaction("clear", beforeClear);

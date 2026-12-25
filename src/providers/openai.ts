@@ -81,6 +81,17 @@ interface OpenAIChatRequest {
 
 // ── Request translation ────────────────────────────────────────────────
 
+/** Reasoning is carried in history as a redacted_thinking block (stripped when the
+ *  turn ends) and sent back under the field the server used. */
+const REASONING_MARK = "openai-reasoning-text:";
+const REASONING_FIELDS = ["reasoning_content", "reasoning"] as const;
+type ReasoningField = (typeof REASONING_FIELDS)[number];
+
+const reasoningBlock = (field: ReasoningField, text: string): Record<string, unknown> => ({
+  type: "redacted_thinking",
+  data: REASONING_MARK + JSON.stringify({ field, text }),
+});
+
 /** tool_use input round-trip: blocks synthesized by this adapter may carry a
  *  raw (unparseable) argument string — pass it through verbatim; otherwise
  *  serialize the structured input. */
@@ -185,9 +196,13 @@ function toOpenAIMessages(
     if (role === "assistant") {
       const texts: string[] = [];
       const toolCalls: OpenAIToolCall[] = [];
+      const reasoning: Partial<Record<ReasoningField, string>> = {};
       for (const block of content) {
         if (block.type === "text") {
           texts.push(block.text);
+        } else if (block.type === "redacted_thinking" && block.data.startsWith(REASONING_MARK)) {
+          const { field, text } = JSON.parse(block.data.slice(REASONING_MARK.length)) as { field: ReasoningField; text: string };
+          reasoning[field] = (reasoning[field] ?? "") + text;
         } else if (block.type === "tool_use") {
           toolCalls.push({
             id: block.id,
@@ -203,7 +218,7 @@ function toOpenAIMessages(
           );
         }
       }
-      const assistantMsg: OpenAIMessage = { role: "assistant" };
+      const assistantMsg: OpenAIMessage = { role: "assistant", ...reasoning };
       if (texts.length > 0) assistantMsg.content = texts.join("\n");
       if (toolCalls.length > 0) {
         if (texts.length === 0 && dialect !== "google") assistantMsg.content = null;
@@ -301,6 +316,13 @@ function toBetaMessage(body: unknown, requestedModel: string): Anthropic.Beta.Be
   const message = rawMessage as Record<string, unknown>;
 
   const blocks: Array<Record<string, unknown>> = [];
+
+  for (const field of REASONING_FIELDS) {
+    const thought = message[field];
+    if (typeof thought !== "string" || thought === "") continue;
+    blocks.push(reasoningBlock(field, thought));
+    break;
+  }
 
   // text content → text blocks (null content is valid for tool-call turns)
   const rawContent = message["content"];
@@ -423,6 +445,7 @@ interface StreamAccumulator {
   usageOutput: number | undefined;
   usageCacheRead?: number;
   toolFrags: Map<number, StreamToolFrag>;
+  thought?: { field: ReasoningField; text: string };
 }
 
 /**
@@ -464,9 +487,13 @@ function ingestSseLine(
       if (typeof delta === "object" && delta !== null) {
         const d = delta as Record<string, unknown>;
         // Reasoning text: `reasoning_content` (Splash, vLLM) or `reasoning`
-        // (Ollama). Display only — never part of the message.
-        const thought = d["reasoning_content"] ?? d["reasoning"];
-        if (typeof thought === "string" && thought !== "") onThinking?.(thought);
+        // (Ollama): shown live, and kept for the rest of the turn.
+        const field = REASONING_FIELDS.find((f) => typeof d[f] === "string" && d[f] !== "");
+        if (field !== undefined) {
+          const thought = d[field] as string;
+          onThinking?.(thought);
+          acc.thought = { field, text: (acc.thought?.text ?? "") + thought };
+        }
         if (typeof d["content"] === "string" && d["content"] !== "") {
           onDelta(d["content"] as string);
           acc.text += d["content"];
@@ -527,6 +554,7 @@ function streamAccumulatorToBetaMessage(
   estimatedOutputTokens: number,
 ): Anthropic.Beta.BetaMessage {
   const blocks: Array<Record<string, unknown>> = [];
+  if (acc.thought !== undefined) blocks.push(reasoningBlock(acc.thought.field, acc.thought.text));
   if (acc.text !== "") blocks.push({ type: "text", text: acc.text });
 
   const indices = [...acc.toolFrags.keys()].sort((a, b) => a - b);

@@ -361,7 +361,8 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
             history.appendToolResults(messages, results);
             return settle("interrupted", "the user interrupted the turn before pending tools executed");
           }
-          const guard = guards.noteToolCall(toolCallFingerprint(block.name, block.input));
+          const fingerprint = toolCallFingerprint(block.name, block.input);
+          const guard = guards.noteToolCall(fingerprint);
           if (!guard.ok) {
             // Guard fired mid-turn: stop now. Chat sessions send this history
             // again, so every unrun tool_use still gets its result.
@@ -377,8 +378,7 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
             return settle("guard-stop", guard.reason);
           }
           toolCalls++;
-          results.push(
-            await executeToolCall(block, tools, permissions, runId, onEvent, {
+          const executed = await executeToolCall(block, tools, permissions, runId, onEvent, {
               interactive: interactive === true,
               mode: permissionMode,
               autoMode,
@@ -387,8 +387,8 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
               ...(toolPolicy !== undefined ? { toolPolicy } : {}),
               ...(onExecuted !== undefined ? { onExecuted } : {}),
               sessionId,
-            }),
-          );
+          });
+          results.push(guards.noteResult(block.name, fingerprint, executed));
         }
         // ALL tool results for this turn go in a SINGLE user message.
         history.appendToolResults(messages, results);

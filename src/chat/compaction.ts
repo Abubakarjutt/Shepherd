@@ -132,7 +132,7 @@ export const SUMMARY_PROMPT = [
 // ── Thresholds ─────────────────────────────────────────────────────────
 
 /** Clearing pass start (Crush PruneStartRatio): reclaim tool outputs before paying for a summary. */
-export const CLEAR_START_FRACTION = 0.6;
+export const CLEAR_START_FRACTION = 0.7;
 
 /**
  * A pass must free this share of the window to be worth running: every pass
@@ -154,6 +154,12 @@ const TAIL_CAP_FLOOR = 4_096;
 
 /** Most-recent tool_result blocks kept verbatim when clearing (Anthropic cookbook default). */
 export const KEEP_RECENT_TOOL_RESULTS = 3;
+
+/** Recent results stay while they fit this share of the window, up to the cap. */
+export const KEEP_RESULTS_FRACTION = 0.15;
+export const KEEP_RESULTS_MAX_TOKENS = 20_000;
+export const keepResultTokens = (contextWindow: number): number =>
+  Math.min(KEEP_RESULTS_MAX_TOKENS, Math.floor(contextWindow * KEEP_RESULTS_FRACTION));
 
 /**
  * Tools whose results are never cleared: question (the user's own answers) and
@@ -262,7 +268,7 @@ interface ResultLocation {
  */
 export function clearStaleToolResults(
   messages: Message[],
-  opts: { keepRecent?: number; protectedTools?: ReadonlySet<string> } = {},
+  opts: { keepRecent?: number; keepTokens?: number; protectedTools?: ReadonlySet<string> } = {},
 ): number {
   const keepRecent = opts.keepRecent ?? KEEP_RECENT_TOOL_RESULTS;
   const protectedTools = opts.protectedTools ?? PROTECTED_TOOLS;
@@ -295,7 +301,8 @@ export function clearStaleToolResults(
   }
 
   let cleared = 0;
-  for (let k = keepRecent; k < locations.length; k++) {
+  let kept = 0; // estimated tokens of the results seen so far, newest first
+  for (let k = 0; k < locations.length; k++) {
     const loc = locations[k];
     if (loc === undefined) continue;
     if (protectedTools.has(loc.name)) continue;
@@ -305,6 +312,8 @@ export function clearStaleToolResults(
     if (typeof block !== "object" || block === null) continue;
     const b = block as { type?: unknown; content?: unknown };
     if (b.type !== "tool_result") continue;
+    kept += Math.ceil(contentText(b.content).length / 4);
+    if (k < keepRecent || kept <= (opts.keepTokens ?? 0)) continue;
     // Idempotent: never re-clear an existing placeholder.
     if (typeof b.content === "string" && b.content.startsWith("[cleared")) continue;
     if (typeof b.content === "string" && b.content.startsWith("[tool output pruned")) continue;
@@ -321,9 +330,9 @@ export function clearStaleToolResults(
 }
 
 /** Tokens a clearing pass would free now; the history is left as it is. */
-export function reclaimableTokens(messages: Message[]): number {
+export function reclaimableTokens(messages: Message[], keepTokens = 0): number {
   const copy = structuredClone(messages);
-  return clearStaleToolResults(copy) === 0 ? 0 : estimateTokens(messages) - estimateTokens(copy);
+  return clearStaleToolResults(copy, { keepTokens }) === 0 ? 0 : estimateTokens(messages) - estimateTokens(copy);
 }
 
 // ── Summarizer transcript ladder ───────────────────────────────────────
