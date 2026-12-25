@@ -588,6 +588,22 @@ against your plan's limits (see ChatGPT Settings → Usage). One account at a ti
 [preview for local open-source tools](https://developers.openai.com/siwc/token-sharing-open-source),
 so it can change. A config file cannot point the sign-in at any other address.
 
+### Hosted services
+
+Name the service, export its key, and pick a model with `/model <provider>`.
+
+```yaml
+providers:
+  claude: { kind: anthropic }      # ANTHROPIC_API_KEY
+  gemini: { kind: google }         # GEMINI_API_KEY
+  cloud:  { kind: ollama-cloud }   # OLLAMA_API_KEY
+  router: { kind: openrouter }     # OPENROUTER_API_KEY
+```
+
+`model`, `apiKeyEnv`, `baseUrl`, `contextWindow` and `reasoningEffort` can be set on any of them.
+Any other OpenAI-compatible service works with `kind: openai`, its `baseUrl` and `apiKeyEnv`.
+Keys are read from the environment and never written to a config file.
+
 ## Verification gates (M3)
 
 **Coverage gate (G3).** `gates.coverage` runs your coverage command and measures the result

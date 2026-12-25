@@ -339,13 +339,21 @@ export type EnforcementMode = "report-only" | "enforce";
 /** One `providers` entry: BYOK Anthropic (default kind) or an OpenAI-compatible
  *  server. `model` overrides `defaultModel` for this entry; `contextWindow` tunes
  *  the interactive harness's compaction threshold (tokens). */
-export const PROVIDER_KINDS = ["anthropic", "openai", "openai-responses", "chatgpt"] as const;
+export const PROVIDER_KINDS = [
+  "anthropic",
+  "openai",
+  "openai-responses",
+  "chatgpt",
+  "google",
+  "ollama-cloud",
+  "openrouter",
+] as const;
 export type ProviderKind = (typeof PROVIDER_KINDS)[number];
 
 export interface ProviderEntryConfig {
   apiKeyEnv?: string;
   baseUrl?: string;
-  /** anthropic (default) · openai (compatible chat) · openai-responses · chatgpt (sign-in). */
+  /** anthropic (default) · openai (any compatible chat server) · openai-responses · chatgpt (sign-in) · a preset. */
   kind?: ProviderKind;
   model?: string;
   contextWindow?: number;
