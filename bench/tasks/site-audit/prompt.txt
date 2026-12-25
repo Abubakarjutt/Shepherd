@@ -1,0 +1,5 @@
+Each file in sites/ is a report about one site. Write totals.json in the project root: one key per
+site ("s01" to "s45") with the monthly hosting cost in force today, as a number, and a key "total"
+with their sum. Superseded, proposed, withdrawn and draft figures do not count. Read the reports;
+do not estimate or guess any value.
+Search and shell commands are switched off here: open the reports with read_file.

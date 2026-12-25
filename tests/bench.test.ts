@@ -1,11 +1,13 @@
-/** The five-task benchmark grades honestly (spec .shepherd/specs/task-bench.md). No model is called. */
+/** The task benchmark grades honestly (specs task-bench.md and bench-long.md). No model is called. */
 import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { check, measure, prepare, taskIds } from "../bench/run";
+import { check, measure, permissions, prepare, taskIds } from "../bench/run";
+import { parsePermissionRules } from "../src/config";
+import { evaluatePermission } from "../src/permissions/policy";
 
-test("there are five tasks", () => expect(taskIds()).toHaveLength(5));
+test("there are seven tasks", () => expect(taskIds()).toHaveLength(7));
 
 // The gate's container has Bun and no Python; CI's test job and dev machines have both.
 const python = Bun.which("python3") !== null;
@@ -30,5 +32,17 @@ test("a session log is counted once per call, and reruns reset after an edit", (
   const result = (id: string, content: string) => ({ type: "message", message: { content: [{ type: "tool_result", tool_use_id: id, content }] } });
   const run = (id: string) => [use(id, "run_command", { command: "t" }), result(id, "same")];
   const log = [...run("1"), ...run("2"), ...run("2"), use("e", "edit_file", {}), result("e", "ok"), ...run("3"), { type: "turn.end", status: "completed" }];
-  expect(measure(log.map((e) => JSON.stringify(e)).join("\n"))).toEqual({ calls: 4, reruns: 1, status: "completed", reason: "" });
+  expect(measure(log.map((e) => JSON.stringify(e)).join("\n"))).toEqual({ calls: 4, reruns: 1, trims: 0, status: "completed", reason: "" });
+});
+
+test("the long tasks leave no way to read but read_file", () => {
+  for (const id of taskIds()) expect(() => parsePermissionRules(permissions(id), id, { localStore: true })).not.toThrow();
+  for (const id of ["site-audit", "rule-book"]) {
+    const rules = parsePermissionRules(permissions(id), id, { localStore: true });
+    for (const command of ["cat docs/r01.md", "grep -r x .", "python3 check.py"]) {
+      expect(evaluatePermission(rules, "run_command", command).effect, `${id}: ${command}`).not.toBe("allow");
+    }
+  }
+  const rules = parsePermissionRules(permissions("rule-book"), "rule-book", { localStore: true });
+  expect(evaluatePermission(rules, "run_command", "python3 verify.py").effect).toBe("allow");
 });

@@ -1,0 +1,4 @@
+`python3 verify.py` fails. Make it pass. Each rules/rNN.py must do what the rule in force in
+docs/rNN.md says, for every input and not only the ones the verifier tries: withdrawn wording does
+not count. The verifier stops at the first failure. Do not change verify.py or the docs.
+Search is switched off here and `python3 verify.py` is the only command: open files with read_file.

@@ -1,0 +1,22 @@
+[
+ {
+  "action": "write_file",
+  "effect": "allow"
+ },
+ {
+  "action": "edit_file",
+  "effect": "allow"
+ },
+ {
+  "action": "grep",
+  "effect": "deny"
+ },
+ {
+  "action": "task",
+  "effect": "deny"
+ },
+ {
+  "action": "run_command",
+  "effect": "deny"
+ }
+]

@@ -23,3 +23,5 @@ research/repos/
 # npm pack artifacts (built locally for verification/publish; never committed)
 *.tgz
 bench/results/
+
+__pycache__/
