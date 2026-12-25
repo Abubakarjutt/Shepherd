@@ -15,7 +15,8 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSy
 import { join, resolve } from "node:path";
 import type Anthropic from "@anthropic-ai/sdk";
 import { appendOverride, findOverride, isValidSha, loadOverrides } from "./ci/overrides";
-import { loadSession } from "./chat/persistence";
+import { loadSession, type LoadedSession } from "./chat/persistence";
+import { userClassifier } from "./permissions/autoMode";
 import type { CheckpointEntry } from "./chat/checkpoints";
 import { loadSkills } from "./chat/skills";
 import { countIssues, lintSkills } from "./chat/skillLint";
@@ -51,7 +52,7 @@ import {
   variantSkillList,
   type AblationCondition,
 } from "./evals/ablation";
-import { CONFIG_TEMPLATE, ConfigError, DEFAULT_CONFIG_PATH, GLOBAL_CONFIG_TEMPLATE, globalConfigPath, loadConfig, loadGateConfig } from "./config";
+import { CONFIG_TEMPLATE, ConfigError, DEFAULT_CONFIG_PATH, GLOBAL_CONFIG_TEMPLATE, globalConfigPath, loadConfig, loadGateConfig, loadUserAutoMode } from "./config";
 import { checkDocSet } from "./docs/validate";
 import { docsetPath, requiredKinds, scaffoldDoc } from "./docs/docset";
 import { detectBaseRef } from "./gates/diff";
@@ -66,6 +67,7 @@ import { routeFixVerdict, runFixLoop } from "./loop/fixLoop";
 import { runRetro, meditateRetros, pruneMeditateDebt, applySkillProposals } from "./loop/retro";
 import { loadPermissionRules } from "./permissions/store";
 import { ProviderResolutionError, providerModels, resolveProvider, resolveProviderEntry } from "./providers";
+import type { AutoModeConfig } from "./types";
 import type { ProviderCatalogEntry } from "./chat/tui";
 import { loadLocalModels, type LocalModel } from "./providers/localModels";
 import type { Provider, ResolvedProvider } from "./providers";
@@ -1399,7 +1401,12 @@ async function loadResume(
   cwd: string,
   clients: McpServerClient[],
 ): Promise<
-  | { sessionId: string; messages: Anthropic.Beta.BetaMessageParam[]; checkpoints: CheckpointEntry[] }
+  | {
+      sessionId: string;
+      messages: Anthropic.Beta.BetaMessageParam[];
+      checkpoints: CheckpointEntry[];
+      intent: LoadedSession["intent"];
+    }
   | undefined
 > {
   if (opts.resume === undefined) return undefined;
@@ -1411,7 +1418,12 @@ async function loadResume(
   }
   // C7 (R6): the log's reconstructed checkpoints ride along — the resumed
   // chat rehydrates them, so /checkpoints and /rewind work after --resume.
-  return { sessionId: loaded.sessionId, messages: loaded.messages, checkpoints: loaded.checkpoints };
+  return {
+    sessionId: loaded.sessionId,
+    messages: loaded.messages,
+    checkpoints: loaded.checkpoints,
+    intent: loaded.intent,
+  };
 }
 
 // ── Code index ───────────────────────────────────────────────────────────
@@ -1597,7 +1609,9 @@ async function cmdChat(opts: CliOptions): Promise<void> {
   const { launchChat } = await import("./chat/tui");
   const toolHooks = chatToolHooks(config);
   const stopHooks = chatStopHooks(config);
+  const autoMode = chatAutoMode(opts, cwd, mcp.notes);
   const instance = launchChat({
+    autoMode,
     provider: resolved.provider,
     providerName: resolved.name,
     model: resolved.provider.model,
@@ -1652,6 +1666,17 @@ async function cmdChat(opts: CliOptions): Promise<void> {
   // D2: dispose the LSP registry wherever MCP clients are disposed (bounded,
   // idempotent — kills any lazily started language-server children).
   if (lsp !== undefined) await lsp.registry.dispose();
+}
+
+/** auto mode's settings and classifier: from the user's own config, never the project's. */
+function chatAutoMode(opts: CliOptions, cwd: string, notes: string[]): { settings?: AutoModeConfig; classifier?: () => Provider } {
+  const { config, ignored, error } = loadUserAutoMode(opts.config, cwd);
+  if (ignored) notes.push("auto mode: the project's autoMode section is ignored — put it in ~/.shepherd.yaml");
+  if (error !== undefined) notes.push(`auto mode: your own config could not be read, so its autoMode rules are off — ${error}`);
+  const settings = config?.autoMode;
+  if (config === undefined || settings === undefined) return {};
+  const classifier = userClassifier(config, settings);
+  return { settings, ...(classifier !== undefined ? { classifier } : {}) };
 }
 
 /** One-shot print mode: a single turn, the reply on stdout, exit 0 completed / 3 otherwise. No TTY needed. */

@@ -33,9 +33,10 @@
  *  - extra tool executors (MCP server tools) merged with workspace tools
  */
 
+import { AutoMode, LAPSED_NOTE, type IntentEntry } from "../permissions/autoMode";
 import path from "node:path";
 import type Anthropic from "@anthropic-ai/sdk";
-import type { ApprovalRequest, CompactionMode, DocsConfig, FixLoopConfig, HookEntry, ModelPricing, PermissionMode, PermissionRule, QuestionRequest, SandboxConfig, SessionEvent, ToolPolicy } from "../types";
+import type { ApprovalRequest, AutoModeConfig, CompactionMode, DocsConfig, FixLoopConfig, HookEntry, ModelPricing, PermissionMode, PermissionRule, QuestionRequest, SandboxConfig, SessionEvent, ToolPolicy } from "../types";
 import { ConfigError, parsePermissionRules } from "../config";
 import { createDocsGate } from "../docs/enforce";
 import type { Provider } from "../providers";
@@ -96,6 +97,8 @@ export interface ChatSessionOptions {
   permissions?: PermissionRule[];
   /** Permission mode (auto mode): asks the mode covers are auto-approved instead of prompting. */
   permissionMode?: PermissionMode;
+  /** auto mode: the user's own settings and classifier; unset = judge with the session's model. */
+  autoMode?: { settings?: AutoModeConfig | undefined; classifier?: (() => Provider) | undefined };
   /**
    * Interactive approval (M5). When absent, `ask` decisions degrade to deny
    * exactly like unattended CI — the print/headless mode relies on this.
@@ -121,6 +124,7 @@ export interface ChatSessionOptions {
     messages: Anthropic.Beta.BetaMessageParam[];
     /** C7 (R6): reconstructed checkpoints from the session log — rehydrated into the store. */
     checkpoints?: readonly CheckpointEntry[];
+    intent?: readonly IntentEntry[];
   };
   /**
    * C7: interactive rewind checkpoints — only the interactive chat wires this
@@ -206,6 +210,28 @@ const CHAT_GUARD_CONFIG: FixLoopConfig = {
  */
 export const CHAT_SANDBOX: SandboxConfig = { mode: "local", network: "none" };
 
+/** What auto mode trusts: this folder and the git remotes it had at session start. */
+function workspaceTrust(cwd: string): string {
+  const git = (args: string[]): string => {
+    try {
+      const proc = Bun.spawnSync(["git", ...args], { cwd, stdin: "ignore", stderr: "ignore" });
+      return proc.exitCode === 0 ? proc.stdout.toString().trim() : "";
+    } catch {
+      return "";
+    }
+  };
+  const remotes = [...new Set(git(["remote", "-v"])
+    .split("\n")
+    .map((l) => l.split(/\s+/)[1]?.replace(/\/\/[^/]*@/, "//")) // never a token in the URL
+    .filter(Boolean))];
+  const branch = git(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]).replace(/^origin\//, "");
+  return (
+    `the workspace ${cwd}` +
+    (remotes.length > 0 ? `; its git remotes ${remotes.join(", ")}` : "; no git remotes") +
+    `; the default branch is ${branch === "" ? "main or master" : branch}`
+  );
+}
+
 /** Default context window when the config doesn't say (tokens). */
 const DEFAULT_CONTEXT_WINDOW = 200_000;
 
@@ -221,6 +247,10 @@ export class ChatSession {
   /** Live rule set — mutable contents (addPermissionRule); the array itself is shared by reference. */
   private permissions: PermissionRule[];
   private currentMode: PermissionMode;
+  /** auto mode's record and judge — kept in every mode, so switching to it mid-session works. */
+  readonly auto: AutoMode;
+  /** Steering already recorded when it was typed. */
+  private drained = "";
   private readonly approval: ((request: ApprovalRequest) => Promise<boolean>) | undefined;
   /** C11: notifier — undefined when the interactive chat built no notifier. */
   private readonly notify: NotifyFn | undefined;
@@ -320,6 +350,7 @@ export class ChatSession {
   /** C1: queue a text typed mid-turn — injected as user steering at the next loop boundary. */
   queueSteering(text: string): void {
     this.steeringQueue.push(text);
+    this.auto.heard({ kind: "user", text }); // a restriction binds from the moment it is typed
   }
 
   /**
@@ -332,6 +363,7 @@ export class ChatSession {
   drainSteering(): string[] {
     const drained = this.steeringQueue;
     this.steeringQueue = [];
+    this.drained = drained.join("\n\n");
     return drained;
   }
 
@@ -428,6 +460,17 @@ export class ChatSession {
     this.toolPolicy = createDocsGate(options.cwd, options.docs);
     this.messages.push(...(options.resumeFrom?.messages ?? []));
 
+    this.auto = new AutoMode({
+      classifier: options.autoMode?.classifier ?? (() => this.provider),
+      settings: options.autoMode?.settings,
+      environment: workspaceTrust(options.cwd),
+      instructions: loadProjectContext(options.cwd).text,
+      external: new Set((options.extraTools ?? []).map((t) => t.name).filter((n) => n !== "lsp_diagnostics")),
+      onUsage: (model, usage) => this.ledger.note(model, usage),
+      onIntent: (entry) => this.logIntent(entry),
+    });
+    this.auto.restore(options.resumeFrom?.intent ?? []);
+
     // C7 checkpoints: interactive-only enablement — when on, build the store
     // and rehydrate the resumed session's reconstructed checkpoints (R6).
     this.checkpointStore = options.checkpoints === true ? new CheckpointStore() : undefined;
@@ -494,6 +537,7 @@ export class ChatSession {
       const taskTool = createTaskTool({
         getProvider: () => this.provider,
         getMode: () => this.currentMode,
+        autoMode: this.auto,
         cwd: options.cwd,
         sandbox: CHAT_SANDBOX,
         permissions: this.permissions,
@@ -511,7 +555,16 @@ export class ChatSession {
     }
     // question: only when a host seam is present — headless sessions have no one to ask.
     if (options.question !== undefined && !seen.has("question")) {
-      extra.push(createQuestionTool({ ask: options.question }));
+      const ask = options.question;
+      extra.push(
+        createQuestionTool({
+          ask: async (request) => {
+            const answer = await ask(request);
+            if (!answer.startsWith("(question skipped")) this.auto.heard({ kind: "user", text: answer });
+            return answer;
+          },
+        }),
+      );
     }
     // todo: the agent's working checklist; the host can read it via getTodos().
     if (!seen.has("todo")) {
@@ -578,8 +631,18 @@ export class ChatSession {
    */
   private onPlanApproved(plan: string): void {
     this.approvedPlan = plan;
+    this.auto.heard({ kind: "plan", text: plan });
     this.planApprovalRequested = true;
     this.currentMode = "default";
+  }
+
+  private logIntent(entry: IntentEntry): void {
+    if (!this.persist) return;
+    try {
+      appendSessionEvent(this.cwd, this._sessionId, { type: "session.intent", entry, at: now() });
+    } catch (err) {
+      console.error(`chat: failed to persist what was typed (${err instanceof Error ? err.message : String(err)})`);
+    }
   }
 
   /**
@@ -646,6 +709,9 @@ export class ChatSession {
     // childMessages directly), and skill/MCP-prompt/template text expands the
     // same way as typed turns — one session-level rule.
     const expandedText = expandMentions(text, this.cwd, mentionSource);
+    // What the person typed, never the expansion: "" marks a harness-written turn.
+    const typed = mentionSource ?? text;
+    if (typed !== "" && typed !== this.drained) this.auto.heard({ kind: "user", text: typed });
     // C7 checkpoint: snapshot the exact pre-turn state before this send touches
     // history. Best-effort — a failed capture logs loudly and the turn proceeds
     // (the listing simply misses one entry); the log marker precedes the
@@ -713,6 +779,7 @@ export class ChatSession {
       ...(this.onEvent !== undefined ? { onEvent: this.onEvent } : {}),
       interactive: this.approval !== undefined,
       permissionMode: this.currentMode,
+      autoMode: this.auto,
       ...(this.approval !== undefined ? { approval: this.approval } : {}),
       ...(onDelta !== undefined ? { onDelta } : {}),
       ...(onThinking !== undefined ? { onThinking } : {}),
@@ -785,6 +852,8 @@ export class ChatSession {
       }
       return result;
     } finally {
+      // Steering drained during this turn was part of it: only a later drain dedups.
+      this.drained = "";
       // Portability: thinking blocks never survive into stored/resumable history.
       this.stripThinking();
       // Persistence: everything this send() added (user message + turn history).
@@ -819,6 +888,7 @@ export class ChatSession {
   /** Start a new conversation (session/run identity is kept for event attribution). */
   reset(): void {
     this.messages.length = 0;
+    this.auto.clear();
     this.measuredBase = null;
     this.persistFrom = 0;
     this.todoClear?.(); // the checklist belonged to the cleared conversation
@@ -859,6 +929,7 @@ export class ChatSession {
     this.messages.push(...structuredClone(entry.messages));
     this.measuredBase = null;
     this.persistFrom = this.messages.length;
+    this.auto.heard({ kind: "note", text: LAPSED_NOTE });
     this.todoClear?.(); // the checklist belonged to the rewound-away turns
     if (this.persist) {
       try {

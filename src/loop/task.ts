@@ -17,6 +17,7 @@
  * stays local, keeping the parent's context economical.
  */
 
+import type { AutoMode } from "../permissions/autoMode";
 import type Anthropic from "@anthropic-ai/sdk";
 import type {
   ApprovalRequest,
@@ -90,6 +91,8 @@ export interface TaskToolOptions {
   getProvider: () => Provider;
   /** Current permission mode — read fresh per call so Shift+Tab hot-swaps reach running subagents. */
   getMode: () => PermissionMode;
+  /** Shared with the session: the person's words, not the delegate's prompt, authorize. */
+  autoMode?: AutoMode;
   /** Workspace root — the subagent's tools are confined to it. */
   cwd: string;
   /** Sandbox for the subagent's commands (the session's — local/no-network for chat). */
@@ -229,6 +232,7 @@ export function createTaskTool(options: TaskToolOptions): TaskToolHandle {
         ...(options.onEvent !== undefined ? { onEvent: options.onEvent } : {}),
         interactive: options.approval !== undefined,
         permissionMode: options.getMode(),
+        ...(options.autoMode !== undefined ? { autoMode: options.autoMode } : {}),
         ...(options.approval !== undefined ? { approval: options.approval } : {}),
         ...(options.toolHooks !== undefined ? { toolHooks: options.toolHooks } : {}),
         ...(options.toolPolicy !== undefined ? { toolPolicy: options.toolPolicy } : {}),

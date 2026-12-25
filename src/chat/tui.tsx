@@ -19,7 +19,7 @@
  * Permission interface (Claude Code parity): three-option approval prompts
  * (allow once / always allow — the rule is persisted to .shepherd/permissions.json
  * and added to the live rule set / deny), Shift+Tab auto modes (default →
- * auto-edits → bypass) with a rail indicator, and /permissions to inspect the
+ * auto-edits → plan → auto → bypass) with a rail indicator, and /permissions to inspect the
  * mode + active rules.
  *
  * C1 mid-turn control (Claude Code parity): the agent's thinking streams live
@@ -88,7 +88,7 @@ import type { ApprovalRequest, DocsConfig, HookEntry, ModelPricing, PermissionMo
 import type { Provider } from "../providers";
 import type { ToolExecutor } from "../tools";
 import type { TurnStatus } from "../loop/step";
-import { ChatSession } from "./session";
+import { ChatSession, type ChatSessionOptions } from "./session";
 import type { BackgroundJobRegistry } from "./jobs";
 import type { NotifyFn } from "./notify";
 import { loadSkills, buildSkillMessage, filterSkills } from "./skills";
@@ -113,6 +113,7 @@ import {
   ruleForFamilyApproval,
 } from "../permissions/store";
 import { cyclePermissionMode, uncoveredFamilies } from "../permissions/policy";
+import type { IntentEntry } from "../permissions/autoMode";
 import { CLEAR_START_FRACTION, SUMMARIZE_THRESHOLD_FRACTION } from "./compaction";
 import { loadImageAttachment, formatBytes } from "./images";
 import { lastAtToken, replaceTrailingToken, listMentionCandidates, MentionError, expandMentions } from "./mentions";
@@ -182,6 +183,7 @@ export interface ChatLaunchOptions {
     messages: Anthropic.Beta.BetaMessageParam[];
     /** C7 (R6): reconstructed checkpoints from the session log. */
     checkpoints?: readonly CheckpointEntry[];
+    intent?: readonly IntentEntry[];
   };
   /**
    * C7: interactive rewind checkpoints — the chat launch enables this (print/
@@ -236,6 +238,8 @@ export interface ChatLaunchOptions {
    * task runner pass none (inactive by absence — the C4/C7/C8 precedent).
    */
   notify?: NotifyFn;
+  /** auto mode: the user's own settings and classifier (never the project's). */
+  autoMode?: ChatSessionOptions["autoMode"];
   /**
    * chat-auto-continue: an incomplete checklist unchanged for this many
    * consecutive continuation turns pauses the auto-continue loop (config
@@ -306,7 +310,7 @@ const HELP_TEXT =
   "  /remember <fact> append a dated fact — injected into every session\n" +
   "  /permissions     show permission mode + active rules\n" +
   "  /mode            cycle permission mode (same as shift+tab)\n" +
-  "  /mode <name>      set directly: default, edits, plan, or bypass\n" +
+  "  /mode <name>      set directly: default, edits, plan, auto, or bypass\n" +
   "  /theme           show the color theme (NO_COLOR env overrides every theme — monochrome)\n" +
   "  /theme <name>     switch for this session: default or colorblind (persist with theme: in .shepherd.yaml)\n" +
   "  /compact         preview a compaction summary, confirm to apply\n" +
@@ -323,7 +327,8 @@ const HELP_TEXT =
   "plan approval: 1/y = approve (begin execution with full tools) · 2/3/n/esc = reject (revise the plan) — no always option.\n" +
   "question prompts: press a number to pick an option · type an answer + Enter · esc skips.\n" +
   "during a turn: esc requests an interrupt (applies at the next safe point) · typed text + Enter queues steering for the running turn.\n" +
-  "shift+tab cycles permission mode: default → auto-edits (file edits auto-approved) → plan (read-only exploration — the agent proposes a plan for your approval) → bypass (all prompts auto-approved).\n" +
+  "shift+tab cycles permission mode: default → auto-edits (file edits auto-approved) → plan (read-only exploration — the agent proposes a plan for your approval) → auto (a classifier judges risky actions) → bypass (all prompts auto-approved).\n" +
+  "auto mode blocks what you did not ask for; it is a model's judgement, not a guarantee. it pauses and asks after 3 blocks in a row or 20 in all.\n" +
   "read-only commands and the repo's own test/typecheck commands are auto-approved; everything else asks.\n" +
   "hard rails never bend: banned interpreter/shell wrappers are denied, deny rules win, unattended runs ignore modes.";
 
@@ -667,6 +672,7 @@ export interface ChatAppProps {
     sessionId: string;
     messages: Anthropic.Beta.BetaMessageParam[];
     checkpoints?: readonly CheckpointEntry[];
+    intent?: readonly IntentEntry[];
   }) => ChatSession;
   bridge: ChatBridge;
   cwd: string;
@@ -689,6 +695,8 @@ export interface ChatAppProps {
   theme?: ThemeName;
   /** chat-auto-continue: stall ceiling for the continuation loop (config `task.stallLimit`; 3 when absent). */
   stallLimit?: number;
+  /** Which model judges in auto mode, for /permissions. */
+  autoModel?: string;
 }
 
 function SkillPicker({ query, index, skills, color }: { query: string; index: number; skills: Skill[]; color: string | undefined }) {
@@ -854,6 +862,7 @@ export function ChatApp({
   customCommands = [],
   onProviderSwitch,
   theme,
+  autoModel = "the session's model",
   stallLimit = 3,
 }: ChatAppProps) {
   const { exit } = useApp();
@@ -1052,6 +1061,12 @@ export function ChatApp({
           const rows = [...takeQuiet(), row];
           setItems((prev) => [...prev, ...rows]);
         }
+      }
+      else if (event.type === "auto.held") {
+        const what = event.verdict === "block" ? "blocked" : "asking you";
+        const note = nextItem("system", `auto mode ${what}: ${truncate(event.reason, 160)}`);
+        const rows = [...takeQuiet(), note];
+        setItems((prev) => [...prev, ...rows]);
       }
       else if (event.type === "session.compact") {
         setStatus(
@@ -1539,6 +1554,7 @@ export function ChatApp({
         sessionId: loaded.sessionId,
         messages: loaded.messages,
         checkpoints: loaded.checkpoints,
+        intent: loaded.intent,
       });
       setSession(next);
       setAttachments([]); // C3: the resumed history decides — the pending queue drops
@@ -1573,13 +1589,15 @@ export function ChatApp({
       }
       const forkId = crypto.randomUUID();
       const messages = structuredClone(session.messages);
-      const next = makeSession({ sessionId: forkId, messages });
+      const intent = session.auto.intent;
+      const next = makeSession({ sessionId: forkId, messages, intent });
       if (persisted) {
         try {
           appendSessionEvent(cwd, forkId, {
             type: "session.fork",
             parentId: session.sessionId,
             messages,
+            intent,
             at: new Date().toISOString(),
           });
         } catch (err) {
@@ -1723,7 +1741,11 @@ export function ChatApp({
         ...prev,
         nextItem(
           "system",
-          `permission mode: ${modeRef.current} (shift+tab or /mode cycles default → auto-edits → plan → bypass)\n` +
+          `permission mode: ${modeRef.current} (shift+tab or /mode cycles default → auto-edits → plan → auto → bypass)\n` +
+            `auto mode classifier: ${autoModel}${session.auto.paused ? " — paused, asking you" : ""}\n` +
+            (session.auto.recentBlocks.length > 0
+              ? `recently blocked:\n${session.auto.recentBlocks.map((b) => `  ${truncate(b, 100)}`).join("\n")}\n`
+              : "") +
             `rules (ordered, last match wins):\n${rulesText}\n${sourceNote}\n` +
             "hard rails: banned interpreter/shell wrappers are never granted; deny rules always win over asks",
         ),
@@ -1732,7 +1754,7 @@ export function ChatApp({
     }
 
     // /mode — encoding-independent alternative to Shift+Tab: cycle (no arg)
-    // or set directly (default | edits | plan | bypass). Some terminals'
+    // or set directly (default | edits | plan | auto | bypass). Some terminals'
     // Shift+Tab bytes never reach the parser as tab+shift, so this command is
     // the guaranteed way to switch modes.
     if (text === "/mode" || text.startsWith("/mode ")) {
@@ -1744,13 +1766,15 @@ export function ChatApp({
             ? "edits"
             : arg === "plan"
               ? "plan"
-              : arg === "bypass"
-                ? "bypass"
-                : null;
+              : arg === "auto"
+                ? "auto"
+                : arg === "bypass"
+                  ? "bypass"
+                  : null;
       if (arg !== "" && named === null) {
         setItems((prev) => [
           ...prev,
-          nextItem("system", `unknown mode "${arg}" — use /mode (cycle) or /mode default|edits|plan|bypass`),
+          nextItem("system", `unknown mode "${arg}" — use /mode (cycle) or /mode default|edits|plan|auto|bypass`),
         ]);
         return;
       }
@@ -2426,7 +2450,7 @@ export function ChatApp({
       {visibleHints.length === 0 && (
         <Box paddingX={1} justifyContent="space-between">
           <Text
-            color={mode === "bypass" ? palette.error : mode === "plan" ? palette.highlight : mode === "edits" ? palette.warn : undefined}
+            color={mode === "bypass" ? palette.error : mode === "plan" ? palette.highlight : mode === "edits" || mode === "auto" ? palette.warn : undefined}
             dimColor={mode === "default"}
           >
             {rail.left}
@@ -2468,6 +2492,7 @@ export function launchChat(options: ChatLaunchOptions): Instance {
       sessionId: string;
       messages: Anthropic.Beta.BetaMessageParam[];
       checkpoints?: readonly CheckpointEntry[];
+    intent?: readonly IntentEntry[];
     },
   ): ChatSession =>
     new ChatSession({
@@ -2498,6 +2523,7 @@ export function launchChat(options: ChatLaunchOptions): Instance {
       // resumed alike) — print mode and the task runner never pass it
       // (inactive by absence).
       ...(options.notify !== undefined ? { notify: options.notify } : {}),
+      ...(options.autoMode !== undefined ? { autoMode: options.autoMode } : {}),
       // C7: the interactive chat enables checkpoints for every session it
       // builds — fresh AND resumed alike (the resumed store rehydrates).
       ...(options.checkpoints === true ? { checkpoints: true } : {}),
@@ -2519,6 +2545,13 @@ export function launchChat(options: ChatLaunchOptions): Instance {
       customCommands={commands}
       theme={options.theme}
       stallLimit={options.stallLimit}
+      {...(options.autoMode?.settings?.provider !== undefined
+        ? {
+            autoModel: [options.autoMode.settings.provider, options.autoMode.settings.model]
+              .filter(Boolean)
+              .join(" "),
+          }
+        : {})}
       onProviderSwitch={(entry) => {
         if (entry.provider !== undefined) {
           currentProvider = entry.provider;

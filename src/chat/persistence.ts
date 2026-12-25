@@ -21,6 +21,7 @@
  * best-effort: a write failure logs and never kills the turn.
  */
 
+import type { IntentEntry } from "../permissions/autoMode";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type Anthropic from "@anthropic-ai/sdk";
@@ -29,6 +30,8 @@ import type { TurnStatus } from "../loop/step";
 import { MAX_CHECKPOINTS, type CheckpointEntry } from "./checkpoints";
 
 export type SessionLogEvent =
+  /** auto mode: something the person said or refused. */
+  | { type: "session.intent"; entry: IntentEntry; at: string }
   | {
       type: "session.start";
       sessionId: string;
@@ -41,7 +44,7 @@ export type SessionLogEvent =
   | { type: "message"; message: Anthropic.Beta.BetaMessageParam; at: string }
   | { type: "session.compact"; messages: Anthropic.Beta.BetaMessageParam[]; mode?: CompactionMode; at: string }
   /** D5: the conversation was forked — replay replaces the history with the carried messages (self-contained fork log). */
-  | { type: "session.fork"; parentId: string; messages: Anthropic.Beta.BetaMessageParam[]; at: string }
+  | { type: "session.fork"; parentId: string; messages: Anthropic.Beta.BetaMessageParam[]; intent?: IntentEntry[]; at: string }
   /** C7: a checkpoint was captured — replay snapshots the current messages here. */
   | { type: "session.checkpoint"; checkpointId: string; preview?: string; at: string }
   /** C7: history was rewound to a checkpoint — replay restores that snapshot. */
@@ -62,6 +65,8 @@ export interface LoadedSession {
    * session so /resume and --resume keep rewinding across restarts (R6).
    */
   checkpoints: CheckpointEntry[];
+  /** What the person said, for auto mode. */
+  intent: IntentEntry[];
 }
 
 export interface SessionSummary {
@@ -111,6 +116,7 @@ export function loadSession(cwd: string, sessionId: string): LoadedSession | nul
    *  snapshots the CURRENT messages here (the marker precedes the message
    *  events it guards, so the snapshot IS the exact pre-turn state). */
   let checkpoints: CheckpointEntry[] = [];
+  let intent: IntentEntry[] = [];
 
   const lines = fs.readFileSync(file, "utf8").split("\n");
   for (let i = 0; i < lines.length; i++) {
@@ -140,6 +146,14 @@ export function loadSession(cwd: string, sessionId: string): LoadedSession | nul
         messages.push((rec as { message: Anthropic.Beta.BetaMessageParam }).message);
         break;
       }
+      case "session.intent": {
+        const entry = (rec as { entry?: unknown }).entry;
+        if (typeof entry !== "object" || entry === null) {
+          throw new Error(`session log ${file} line ${i + 1}: corrupt — session.intent missing entry`);
+        }
+        intent.push(entry as IntentEntry);
+        break;
+      }
       case "session.compact": {
         messages = [...(rec as { messages: Anthropic.Beta.BetaMessageParam[] }).messages];
         break;
@@ -159,6 +173,8 @@ export function loadSession(cwd: string, sessionId: string): LoadedSession | nul
           throw new Error(`session log ${file} line ${i + 1}: corrupt — session.fork messages must be an array`);
         }
         messages = [...(fk.messages as Anthropic.Beta.BetaMessageParam[])];
+        const said = (rec as { intent?: unknown }).intent;
+        intent = Array.isArray(said) ? [...(said as IntentEntry[])] : [];
         break;
       }
       // C7: snapshot the current replayed messages — fail-closed on a missing
@@ -194,6 +210,7 @@ export function loadSession(cwd: string, sessionId: string): LoadedSession | nul
       case "session.reset": {
         messages = [];
         checkpoints = []; // C7: checkpoints belonged to the cleared conversation
+        intent = [];
         break;
       }
       // turn-end-events: informational marker — carries no replay state, so it is
@@ -207,7 +224,7 @@ export function loadSession(cwd: string, sessionId: string): LoadedSession | nul
   }
 
   // C7: the same cap the in-memory store enforces — newest MAX_CHECKPOINTS survive.
-  return { sessionId, provider, model, messages, checkpoints: checkpoints.slice(-MAX_CHECKPOINTS) };
+  return { sessionId, provider, model, messages, checkpoints: checkpoints.slice(-MAX_CHECKPOINTS), intent };
 }
 
 /**

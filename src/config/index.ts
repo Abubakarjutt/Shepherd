@@ -12,6 +12,7 @@ import { COMMAND_ACTION, isBannedRuleResource } from "../permissions/policy";
 import { ADVANCED_TEST_KINDS, isTrivialCommand } from "../gates/commands";
 import { DEFAULT_DOCS_DIR, DOC_KINDS } from "../docs/docset";
 import type {
+  AutoModeConfig,
   AdvancedTestKind,
   DocKind,
   DocsConfig,
@@ -49,6 +50,8 @@ export class ConfigError extends Error {
 
 // ── Allowed keys (strict validation) ─────────────────────────────────────
 
+const AUTO_MODE_KEYS = new Set(["provider", "model", "environment", "allow", "softDeny", "hardDeny"]);
+
 const TOP_LEVEL_KEYS = new Set([
   "gates",
   "hooks",
@@ -56,6 +59,7 @@ const TOP_LEVEL_KEYS = new Set([
   "enforcement",
   "docs",
   "permissions",
+  "autoMode",
   "fixLoop",
   "task",
   "fanOut",
@@ -380,6 +384,28 @@ export function loadConfig(path?: string, baseDir?: string): ShepherdConfig {
   throw new ConfigError(
     `config not found: ${projectPath} — run \`shepherd init\` here, \`shepherd init --global\` for ${globalPath}, or pass --config <path>`,
   );
+}
+
+/**
+ * Auto mode's settings come from a file the person chose (--config) or their own
+ * ~/.shepherd.yaml, never a project's: a repository must not write the rules
+ * that judge its agent. `ignored` says a project tried.
+ */
+export function loadUserAutoMode(
+  path: string | undefined,
+  cwd: string,
+): { config?: ShepherdConfig; ignored: boolean; error?: string } {
+  if (path !== undefined) return { config: loadConfig(path, cwd), ignored: false };
+  const project = resolve(cwd, DEFAULT_CONFIG_PATH);
+  const global = globalConfigPath();
+  let ignored = false;
+  if (project !== global && existsSync(project)) ignored = loadConfigFile(project, project).autoMode !== undefined;
+  if (!existsSync(global)) return { ignored };
+  try {
+    return { config: loadConfigFile(global, global), ignored };
+  } catch (err) {
+    return { ignored, error: err instanceof Error ? err.message : String(err) };
+  }
 }
 
 /** Where the gate's config came from. */
@@ -806,6 +832,28 @@ export function validateConfig(raw: Record<string, unknown>, path = "<config>"):
       dc.require = validatedDocKinds(rec.require, `${path}:docs`);
     }
     config.docs = dc;
+  }
+
+  if (raw.autoMode !== undefined) {
+    const at = `${path}:autoMode`;
+    const rec = asMapping(raw.autoMode, at);
+    assertKeys(rec, AUTO_MODE_KEYS, at);
+    const out: AutoModeConfig = {};
+    for (const key of ["provider", "model"] as const) {
+      if (rec[key] !== undefined) out[key] = reqString(rec, key, at);
+    }
+    if (out.model !== undefined && out.provider === undefined) {
+      throw new ConfigError(`${at}.model: needs autoMode.provider as well`);
+    }
+    for (const key of ["environment", "allow", "softDeny", "hardDeny"] as const) {
+      const value = rec[key];
+      if (value === undefined) continue;
+      if (!Array.isArray(value) || !value.every((v): v is string => typeof v === "string" && v.trim() !== "")) {
+        throw new ConfigError(`${at}.${key}: expected an array of non-empty strings`);
+      }
+      out[key] = value;
+    }
+    config.autoMode = out;
   }
 
   // permissions (ordered, last-match-wins — OpenCode semantics; rails in parsePermissionRules)

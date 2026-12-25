@@ -108,11 +108,24 @@ export type PermissionDecision =
  * - "edits": file-edit asks (write_file / edit_file) auto-approve; commands still ask.
  * - "plan": read-only exploration — the turn's toolset is restricted to read-only tools
  *   plus exit_plan_mode (plan-mode.md); the mode never relaxes approval, so asks still route to the user.
+ * - "auto": a classifier judges what would prompt (permissions/autoMode.ts).
  * - "bypass": every ask auto-approve.
  * Hard rails never bend: banned interpreter/shell wrappers stay denied, deny rules stay
  * denied, and unattended runs ignore modes entirely (ask still degrades to deny).
  */
-export type PermissionMode = "default" | "edits" | "plan" | "bypass";
+export type PermissionMode = "default" | "edits" | "plan" | "auto" | "bypass";
+
+/** The `autoMode` section, honoured only from the user's own config or --config. */
+export interface AutoModeConfig {
+  /** Classifier provider and model; unset = the session's. */
+  provider?: string;
+  model?: string;
+  /** Prose added to the classifier's rules. */
+  environment?: string[];
+  allow?: string[];
+  softDeny?: string[];
+  hardDeny?: string[];
+}
 
 /** M5 interactive approval request — presented to the user; allow → execute, deny → feedback to the model. */
 export interface ApprovalRequest {
@@ -214,6 +227,8 @@ export type SessionEvent =
   | { type: "model.step"; runId: string; sessionId: string; at: string }
   | { type: "tool.call"; runId: string; tool: string; inputSummary?: string; at: string }
   | { type: "tool.result"; runId: string; tool: string; ok: boolean; at: string }
+  /** Auto mode did not allow a call: blocked outright, or handed to the person. */
+  | { type: "auto.held"; runId: string; tool: string; verdict: "block" | "ask"; reason: string; at: string }
   /** Interactive-harness context compaction (M6): history was compressed in place (see CompactionMode). */
   | {
       type: "session.compact";
@@ -547,6 +562,7 @@ export interface ShepherdConfig {
    *  always fills the defaults via defaultConfig(). */
   docs?: DocsConfig;
   permissions: PermissionRule[];
+  autoMode?: AutoModeConfig;
   fixLoop: FixLoopConfig;
   /** Autonomous runner bounds (`shepherd task "<goal>"`) — always present, defaults filled by defaultConfig(). */
   task: TaskConfig;
