@@ -569,7 +569,7 @@ function writeTarget(root: string, resource: string): string {
 }
 
 /** The spellings a written path is judged by: as given, and where it resolves. */
-function writtenPaths(resource: string, root: string): string[] {
+export function writtenPaths(resource: string, root: string): string[] {
   const forms = [resource];
   try {
     // Both readings of "..": as the OS walks it, and collapsed first as the tools do.
@@ -583,12 +583,14 @@ function writtenPaths(resource: string, root: string): string[] {
 
 /**
  * Harness state a tool call must never write: the grant and override stores
- * (an agent could approve itself) and git internals (hooks execute).
+ * (an agent could approve itself), session logs (they record what the person
+ * said) and git internals (hooks execute).
  */
 function isProtectedPath(path: string): boolean {
   return (
     path === ".shepherd/permissions.json" ||
     path === ".shepherd/overrides.jsonl" ||
+    path.startsWith(".shepherd/sessions/") ||
     path.split("/").includes(".git")
   );
 }
@@ -611,11 +613,12 @@ export function modeAutoApproves(mode: PermissionMode | undefined, action: strin
   return false;
 }
 
-/** Cycle order matching Claude Code's Shift+Tab: default → edits → plan → bypass → default. */
+/** Cycle order of Shift+Tab: default → edits → plan → auto → bypass → default. */
 export function cyclePermissionMode(mode: PermissionMode): PermissionMode {
   if (mode === "default") return "edits";
   if (mode === "edits") return "plan";
-  if (mode === "plan") return "bypass";
+  if (mode === "plan") return "auto";
+  if (mode === "auto") return "bypass";
   return "default";
 }
 

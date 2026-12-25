@@ -43,6 +43,7 @@ import type { StopHookConfig } from "../hooks/stop";
 import { runStopHooks } from "../hooks/stop";
 import { decisionFeedback, evaluatePermission } from "../permissions/policy";
 import { LoopGuards, toolCallFingerprint, usageTokens } from "./guards";
+import { narrowRules, needsReview, type AutoMode } from "../permissions/autoMode";
 import * as history from "./history";
 
 export type TurnStatus =
@@ -71,6 +72,8 @@ export interface AgentTurnOptions {
   interactive?: boolean;
   /** Permission mode (auto mode): with `interactive`, asks the mode covers are auto-approved instead. */
   permissionMode?: PermissionMode;
+  /** Records every call, and judges them when the mode is "auto". */
+  autoMode?: AutoMode;
   /** M5 approval seam: presented an ApprovalRequest, returns whether the user granted it. */
   approval?: (request: ApprovalRequest) => Promise<boolean>;
   /** M6 live display: provider streams assistant TEXT deltas through here as they arrive. */
@@ -158,7 +161,7 @@ const RATE_LIMIT_BACKOFF_MS = 1000;
 export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurnResult> {
   const {
     provider, system, messages, tools, permissions, guards, runId, sessionId, onEvent,
-    interactive, permissionMode, approval, onDelta, onThinking, interrupted, takeSteering, planApproved,
+    interactive, permissionMode, autoMode, approval, onDelta, onThinking, interrupted, takeSteering, planApproved,
     toolHooks, toolPolicy, stopHooks, onUsage, onContextPressure,
   } = options;
   const maxRetries = options.maxConsecutiveRetries ?? 2;
@@ -374,6 +377,7 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
             await executeToolCall(block, tools, permissions, runId, onEvent, {
               interactive: interactive === true,
               mode: permissionMode,
+              autoMode,
               approval,
               ...(toolHooks !== undefined ? { toolHooks } : {}),
               ...(toolPolicy !== undefined ? { toolPolicy } : {}),
@@ -441,6 +445,7 @@ async function executeToolCall(
   execCtx?: {
     interactive: boolean;
     mode?: PermissionMode;
+    autoMode?: AutoMode | undefined;
     approval?: (request: ApprovalRequest) => Promise<boolean>;
     /** Per-tool hook config (cwd + sandbox come from the caller's execution context). */
     toolHooks?: ToolHookConfig;
@@ -487,6 +492,8 @@ async function executeToolCall(
   // They run BEFORE the permission gate: a hook deny short-circuits the call,
   // and rewrites merge into the input that executes AND that the gate matches.
   let input = block.input;
+  /** The person already said yes to this call. */
+  let consented = false;
   let preContext: string | undefined;
   const toolHooks = execCtx?.toolHooks;
   if (toolHooks !== undefined && (toolHooks.pre ?? []).length > 0) {
@@ -527,7 +534,9 @@ async function executeToolCall(
           resource,
           reason: pre.reason ?? "a PreToolUse hook requires user approval for this action",
         });
+        consented = granted;
         if (!granted) {
+          execCtx.autoMode?.heard({ kind: "declined", tool: block.name, input: resource });
           onEvent?.({ type: "tool.result", runId, tool: block.name, ok: false, at: now() });
           return errorResult(
             block.id,
@@ -562,29 +571,66 @@ async function executeToolCall(
 
   // Permission gate before execution (policy-as-config; unattended ask→deny,
   // interactive ask→user via the approval seam).
-  const decision = evaluatePermission(permissions, block.name, resource, {
+  const auto = execCtx?.autoMode;
+  // Auto mode needs someone to fall back to, so it exists only in interactive runs.
+  const reviewing =
+    auto !== undefined && execCtx?.mode === "auto" && execCtx.interactive && execCtx.approval !== undefined;
+  const rules = reviewing ? narrowRules(permissions) : permissions;
+  const decision = evaluatePermission(rules, block.name, resource, {
     interactive: execCtx?.interactive === true,
     mode: execCtx?.mode,
-    cwd: tools.find((t) => t.name === block.name)?.root,
+    cwd: tool.root,
   });
-  if (decision.effect === "ask" && execCtx?.approval !== undefined) {
-    // M5 interactive seam: the user decides. Granted → execute; declined → feedback.
-    const granted = await execCtx.approval({
+  let ask: string | null = null;
+  /** The classifier's yes, which stands in for the person's. */
+  let cleared = false;
+  if (decision.effect === "ask") {
+    ask =
+      decision.rule !== undefined
+        ? "a configured permission rule requires approval for this action"
+        : "this command is not in the safe-command list and no config rule matched — user approval requested";
+  }
+  if (
+    reviewing &&
+    !consented &&
+    needsReview(rules, decision, {
       tool: block.name,
       resource,
-      reason:
-        decision.rule !== undefined
-          ? "a configured permission rule requires approval for this action"
-          : "this command is not in the safe-command list and no config rule matched — user approval requested",
-    });
+      root: tool.root ?? process.cwd(),
+      external: auto.isExternal(block.name),
+    })
+  ) {
+    const verdict = await auto.review(block.name, input);
+    if (verdict.kind === "allow") {
+      ask = null;
+      cleared = true;
+    } else {
+      onEvent?.({ type: "auto.held", runId, tool: block.name, verdict: verdict.kind, reason: verdict.reason, at: now() });
+      if (verdict.kind === "block") {
+        auto.sawCall(block.name, input);
+        onEvent?.({ type: "tool.result", runId, tool: block.name, ok: false, at: now() });
+        return errorResult(
+          block.id,
+          `blocked by auto mode: ${verdict.reason}. Do not work around this. Take a safer route, or tell the user what you wanted to do and why.`,
+        );
+      }
+      ask = verdict.reason;
+    }
+  }
+  auto?.sawCall(block.name, input);
+  if (ask !== null && execCtx?.approval !== undefined) {
+    // M5 interactive seam: the user decides. Granted → execute; declined → feedback.
+    const granted = await execCtx.approval({ tool: block.name, resource, reason: ask });
     if (!granted) {
+      auto?.heard({ kind: "declined", tool: block.name, input: resource });
       onEvent?.({ type: "tool.result", runId, tool: block.name, ok: false, at: now() });
       return errorResult(
         block.id,
         "the user declined this action. Do not retry it; find another way within policy, or stop and explain why the task cannot proceed.",
       );
     }
-  } else if (decision.effect !== "allow") {
+    auto?.approved();
+  } else if (decision.effect !== "allow" && !cleared) {
     const feedback = decisionFeedback(decision);
     onEvent?.({ type: "tool.result", runId, tool: block.name, ok: false, at: now() });
     // Denials are fed back as CorrectedError-style feedback.

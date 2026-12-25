@@ -215,10 +215,11 @@ test("modeAutoApproves: edits covers file-edit tools only; plan auto-approves no
   expect(modeAutoApproves("bypass", "mcp_anything")).toBe(true);
 });
 
-test("cyclePermissionMode cycles default → edits → plan → bypass → default", () => {
+test("cyclePermissionMode cycles default → edits → plan → auto → bypass → default", () => {
   expect(cyclePermissionMode("default")).toBe("edits");
   expect(cyclePermissionMode("edits")).toBe("plan");
-  expect(cyclePermissionMode("plan")).toBe("bypass");
+  expect(cyclePermissionMode("plan")).toBe("auto");
+  expect(cyclePermissionMode("auto")).toBe("bypass");
   expect(cyclePermissionMode("bypass")).toBe("default");
 });
 

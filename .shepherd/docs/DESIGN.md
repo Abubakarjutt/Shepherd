@@ -182,13 +182,28 @@ when a turn completed:
    as a SessionEvent `{type: "hook", event: "stop", decision}` so the audit
    trail shows every stop pass.
 
-**Plan mode (C6)** adds a fourth permission mode — read-only exploration
+**Auto mode** (spec auto-mode, src/permissions/autoMode.ts) puts a classifier
+where the person would be prompted, in interactive runs only:
+
+1. **Routing** — the loop evaluates the policy with code-running allow rules
+   removed (`narrowRules`), then `needsReview` picks the calls a model must
+   see. Rails, deny rules and ask rules are answered by the policy as before.
+2. **Record** — `AutoMode` keeps its own list of typed words, refusals,
+   approved plans and tool calls. It never reads chat history, whose "user"
+   messages also carry file contents, command bodies and summaries. The words
+   are logged as `session.intent` events, so they survive resume and fork.
+3. **Two stages** — a one-word check, then a reasoned one only if it did not
+   say ALLOW; both share a prompt prefix. No clear verdict asks the person.
+4. **Pause** — 3 blocks in a row or 20 in all sends calls to the person until
+   one is approved.
+
+**Plan mode (C6)** adds another permission mode — read-only exploration
 with a proposed-plan approval gate — so the agent can survey the codebase and
 present a plan before touching anything:
 
 1. **Mode surface** (src/types.ts, src/permissions/policy.ts) —
-   `PermissionMode` is `"default" | "edits" | "plan" | "bypass"`; Shift+Tab and
-   `/mode` cycle `default → edits → plan → bypass`. `modeAutoApproves` returns
+   `PermissionMode` is `"default" | "edits" | "plan" | "auto" | "bypass"`; Shift+Tab
+   and `/mode` cycle `default → edits → plan → auto → bypass`. `modeAutoApproves` returns
    false for plan: it restricts capability instead of relaxing approval, so
    ask rules stay asks in plan mode.
 2. **Toolset filtering** (src/chat/planMode.ts) — `PLAN_MODE_READ_ONLY_TOOLS`

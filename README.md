@@ -33,7 +33,7 @@ same engine, permission policy, and guards as the gate.
 | M6 | Harness parity: streaming display, `/model` provider switching, context compaction, AGENTS.md discovery, session persistence + `--resume`/`/resume`, skills, MCP servers | **done** |
 | — | Config resolution: project `.shepherd.yaml` → global `~/.shepherd.yaml` fallback (`shepherd init --global`) — `shepherd` works from any directory | **done** |
 | — | TUI redesign: Claude Code-class interface — bottom-rail live context meter, slash hints + Tab completion, braille spinner, safer approval keys | **done** |
-| — | Permissions interface + auto modes: approval with persisted "always allow" rules (plus command-family and all-bash category grants), `/permissions` view, Shift+Tab auto modes (edits / bypass) | **done** |
+| — | Permissions interface + auto modes: approval with persisted "always allow" rules (plus command-family and all-bash category grants), `/permissions` view, Shift+Tab modes (edits / plan / auto / bypass) | **done** |
 | — | Docs-driven development: validated PRD/DESIGN/PLAN docset, write-blocking tool policy, mandated docs-conformance gate stage, `shepherd docs init\|check`, docs-first/test-driven prompt mandates | **done** |
 
 ## Install
@@ -159,13 +159,40 @@ shepherd gate                   # runs the gates, prints the verdict
   command, not a chain. Tool calls can never write `.shepherd/permissions.json`,
   `.shepherd/overrides.jsonl` or `.git/`, and editing `.shepherd.yaml` asks first. These
   rails match command text; they are not a sandbox.
-- **Auto modes:** Shift+Tab (or `/mode <name>`) cycles `default → auto-edits → plan →
-  bypass`. auto-edits approves file-edit prompts (`write_file` / `edit_file`) without
+- **Permission modes:** Shift+Tab (or `/mode <name>`) cycles `default → auto-edits → plan →
+  auto → bypass`. auto-edits approves file-edit prompts (`write_file` / `edit_file`) without
   asking — commands still prompt; plan restricts the toolset to read-only exploration
-  with a plan-approval gate (above); bypass approves every prompt. The active mode shows
-  under the input (`⏵⏵ accept edits on`, `⏸ plan mode on`, `⏵⏵ bypass permissions on`). Hard rails never
+  with a plan-approval gate (above); auto lets a classifier answer (below); bypass approves every prompt. The active mode shows
+  under the input (`⏵⏵ accept edits on`, `⏸ plan mode on`, `⏵⏵ auto mode on`, `⏵⏵ bypass permissions on`). Hard rails never
   bend: banned wrappers and deny rules stay denied, and unattended runs (CI, `--print`)
   ignore modes entirely — an `ask` there still degrades to deny.
+- **Auto mode:** modelled on Claude Code's. A second model call judges each action that would
+  otherwise need your yes, and blocks what you did not ask for: destroying work, sending data
+  away, weakening security, pushing to the default branch, deploying. A blocked call goes back
+  to the agent with the reason. After 3 blocks in a row or 20 in all, you are asked instead,
+  and saying yes resumes auto mode. If the classifier cannot answer, you are asked.
+  - *Not judged:* reads, the safe-command list (including the repo's test commands), your narrow
+    allow rules and ordinary edits inside the workspace. Rules that would run any code (all
+    commands, `python3`, `npx`, `npm run`, `env`…) are ignored while the mode is on.
+  - *Judged:* other commands, `web_fetch`, subagent tasks, MCP and plugin tools, and writes to
+    files that run code or steer agents (`package.json`, `.github/`, `AGENTS.md`, hooks…).
+  - *What it sees:* what you typed, your answers and refusals, approved plans and the agent's
+    calls. Never the agent's prose, tool output, or the contents behind `@file`, skills and
+    commands, so text in a file cannot grant permission. State limits plainly ("don't push").
+  - *Settings* are read from `~/.shepherd.yaml` (or `--config`), never from a project:
+
+    ```yaml
+    autoMode:
+      provider: local          # optional: which provider judges; default is the session's model
+      model: local/qwen4       # optional, needs provider
+      environment: ["our staging bucket s3://acme-staging"]
+      allow: ["writing to the staging bucket"]
+      softDeny: ["database migrations"]      # a direct request lifts these
+      hardDeny: ["uploading repository files"]  # nothing lifts these
+    ```
+  - It is a model's judgement, not a guarantee. It costs extra model calls (`/cost` counts them),
+    does not screen tool output for injected instructions, and applies to chat only: `--print`
+    and `shepherd task` behave as before.
 - **Switching models on a one-model server:** servers like Splash hold one model at a time. List
   how to start each under `localModels:` in `~/.shepherd.yaml` and `/model` offers them all;
   picking one that is not loaded asks first, restarts the local server and switches.

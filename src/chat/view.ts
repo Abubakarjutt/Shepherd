@@ -86,6 +86,7 @@ export const FOOTER_HINT = "/help for commands";
 const MODE_LABELS: Readonly<Record<string, string>> = {
   edits: "⏵⏵ accept edits on",
   plan: "⏸ plan mode on",
+  auto: "⏵⏵ auto mode on",
   bypass: "⏵⏵ bypass permissions on",
 };
 
