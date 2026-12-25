@@ -519,7 +519,7 @@ function runCommandTool(root: string, sandbox: SandboxConfig, jobs?: BackgroundJ
       }
       let text = `exit code: ${res.exitCode ?? "unknown"}\n${res.output}`;
       if (text.length > MAX_COMMAND_OUTPUT_CHARS) {
-        text = `[output truncated]\n${text.slice(-MAX_COMMAND_OUTPUT_CHARS)}`;
+        text = `[output truncated] exit code: ${res.exitCode ?? "unknown"}\n${text.slice(-MAX_COMMAND_OUTPUT_CHARS)}`;
       }
       return { content: text };
     },

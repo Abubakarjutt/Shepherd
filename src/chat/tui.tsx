@@ -240,6 +240,8 @@ export interface ChatLaunchOptions {
   notify?: NotifyFn;
   /** How long one turn may work (config chat.turnTimeoutMs). */
   turnTimeoutMs?: number;
+  /** The gate's test and typecheck commands, for the unchecked-edit notice. */
+  checkCommands?: readonly string[];
   /** auto mode: the user's own settings and classifier (never the project's). */
   autoMode?: ChatSessionOptions["autoMode"];
   /**
@@ -1271,6 +1273,7 @@ export function ChatApp({
             nextItem("system", `turn ended (${result.status})${result.reason !== undefined ? `: ${result.reason}` : ""}`),
           );
         }
+        if (result.unchecked !== undefined) additions.push(nextItem("system", result.unchecked));
         if (additions.length > 0) setItems((prev) => [...prev, ...additions]);
       } catch (err) {
         // Nothing was sent: the queued images stay queued.
@@ -2527,6 +2530,7 @@ export function launchChat(options: ChatLaunchOptions): Instance {
       ...(options.notify !== undefined ? { notify: options.notify } : {}),
       ...(options.autoMode !== undefined ? { autoMode: options.autoMode } : {}),
       ...(options.turnTimeoutMs !== undefined ? { turnTimeoutMs: options.turnTimeoutMs } : {}),
+      ...(options.checkCommands !== undefined ? { checkCommands: options.checkCommands } : {}),
       // C7: the interactive chat enables checkpoints for every session it
       // builds — fresh AND resumed alike (the resumed store rehydrates).
       ...(options.checkpoints === true ? { checkpoints: true } : {}),

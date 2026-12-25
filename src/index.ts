@@ -1612,6 +1612,7 @@ async function cmdChat(opts: CliOptions): Promise<void> {
   const autoMode = chatAutoMode(opts, cwd, mcp.notes);
   const instance = launchChat({
     autoMode,
+    checkCommands: [config.gates.tests?.command, config.gates.typecheck?.command].filter((c) => c !== undefined),
     ...(config.chat?.turnTimeoutMs !== undefined ? { turnTimeoutMs: config.chat.turnTimeoutMs } : {}),
     provider: resolved.provider,
     providerName: resolved.name,
@@ -1706,6 +1707,7 @@ async function cmdChatPrint(opts: CliOptions): Promise<void> {
     cwd,
     permissions: [...config.permissions, ...persisted],
     persist: true,
+    checkCommands: [config.gates.tests?.command, config.gates.typecheck?.command].filter((c) => c !== undefined),
     ...(config.chat?.turnTimeoutMs !== undefined ? { turnTimeoutMs: config.chat.turnTimeoutMs } : {}),
     ...(resumeFrom !== undefined ? { resumeFrom } : {}),
     ...(resolved.contextWindow !== undefined ? { contextWindow: resolved.contextWindow } : {}),
@@ -1738,6 +1740,7 @@ async function cmdChatPrint(opts: CliOptions): Promise<void> {
   }
   // replyText is compaction-immune (history indices may have shifted mid-turn).
   const reply = result.replyText;
+  if (result.unchecked !== undefined) log(result.unchecked);
   await stopMcpServers(mcp.clients);
   if (lsp !== undefined) await lsp.registry.dispose();
   if (result.status === "completed") {
