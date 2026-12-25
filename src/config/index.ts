@@ -1,4 +1,4 @@
-import { REASONING_EFFORTS } from "../types";
+import { PROVIDER_KINDS, REASONING_EFFORTS } from "../types";
 /**
  * Shepherd config loader — `.shepherd.yaml`, parsed with Bun's native YAML
  * and validated STRICTLY: a gate tool must not let a typo silently disable
@@ -23,6 +23,7 @@ import type {
   PermissionRule,
   PluginSpec,
   ProviderEntryConfig,
+  ProviderKind,
   RuntimeProbe,
   RuntimeReadyProbe,
   ShepherdConfig,
@@ -971,8 +972,12 @@ export function validateConfig(raw: Record<string, unknown>, path = "<config>"):
       const kind = optString(rec, "kind", p);
       const model = optString(rec, "model", p);
       const contextWindow = optNumber(rec, "contextWindow", p);
-      if (kind !== undefined && kind !== "anthropic" && kind !== "openai") {
-        throw new ConfigError(`${p}: kind must be "anthropic" or "openai" (got "${kind}")`);
+      if (kind !== undefined && !PROVIDER_KINDS.some((k) => k === kind)) {
+        throw new ConfigError(`${p}: kind must be "anthropic" or "openai" (or openai-responses, chatgpt) (got "${kind}")`);
+      }
+      // The sign-in's tokens go to OpenAI and nowhere a config file chooses.
+      if (kind === "chatgpt" && (baseUrl !== undefined || apiKeyEnv !== undefined)) {
+        throw new ConfigError(`${p}: kind "chatgpt" takes no baseUrl or apiKeyEnv — sign in with: shepherd login chatgpt`);
       }
       if (contextWindow !== undefined && !Number.isInteger(contextWindow)) {
         throw new ConfigError(`${p}: contextWindow must be an integer token count (got ${contextWindow})`);
@@ -986,7 +991,7 @@ export function validateConfig(raw: Record<string, unknown>, path = "<config>"):
       if (reasoningEffort !== undefined) out[name].reasoningEffort = reasoningEffort;
       if (apiKeyEnv !== undefined) out[name].apiKeyEnv = apiKeyEnv;
       if (baseUrl !== undefined) out[name].baseUrl = baseUrl;
-      if (kind !== undefined) out[name].kind = kind as "anthropic" | "openai";
+      if (kind !== undefined) out[name].kind = kind as ProviderKind;
       if (model !== undefined) out[name].model = model;
       if (contextWindow !== undefined) out[name].contextWindow = contextWindow;
     }

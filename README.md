@@ -568,6 +568,26 @@ Without a provider, or with `enforcement: report-only` (the default), the fix lo
 and the verdict says exactly why (`auto-fix skipped: …` / `auto-fix unavailable: …`).
 `--no-fix` skips the block entirely.
 
+### OpenAI API and ChatGPT plans
+
+Both use OpenAI's Responses API.
+
+```yaml
+providers:
+  openai:
+    kind: openai-responses      # key from OPENAI_API_KEY (or apiKeyEnv)
+    model: <model id>           # or leave out and pick with /model openai
+  chatgpt:
+    kind: chatgpt               # your ChatGPT plan pays; no key
+```
+
+For the plan, run `shepherd login chatgpt` once: it opens OpenAI's sign-in in your browser and
+registers Shepherd as an app on your account. Tokens are kept in `~/.shepherd/auth/chatgpt.json`
+(readable by you only) and refresh themselves. `shepherd logout chatgpt` revokes them. Usage counts
+against your plan's limits (see ChatGPT Settings → Usage). One account at a time. This is OpenAI's
+[preview for local open-source tools](https://developers.openai.com/siwc/token-sharing-open-source),
+so it can change. A config file cannot point the sign-in at any other address.
+
 ## Verification gates (M3)
 
 **Coverage gate (G3).** `gates.coverage` runs your coverage command and measures the result
