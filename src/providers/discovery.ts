@@ -24,7 +24,13 @@ export async function listServedModels(
     throw new Error(`not reachable at ${baseUrl}`);
   }
   if (!res.ok) throw new Error(`${baseUrl}/models answered HTTP ${res.status}`);
-  const body = (await res.json().catch(() => null)) as { data?: unknown } | null;
+  const body = (await res.json().catch(() => null)) as { data?: unknown; models?: unknown } | null;
+  // A ChatGPT sign-in answers with its account's catalog instead: keep what it says to list.
+  if (Array.isArray(body?.models)) {
+    return (body.models as Array<Record<string, unknown>>).flatMap((row) =>
+      typeof row?.["slug"] === "string" && row["visibility"] === "list" ? [{ id: row["slug"] }] : [],
+    );
+  }
   if (!Array.isArray(body?.data)) throw new Error(`${baseUrl}/models returned no model list`);
   const out: ServedModel[] = [];
   for (const row of body.data as Array<Record<string, unknown>>) {

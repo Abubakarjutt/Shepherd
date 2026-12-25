@@ -67,6 +67,7 @@ import { routeFixVerdict, runFixLoop } from "./loop/fixLoop";
 import { runRetro, meditateRetros, pruneMeditateDebt, applySkillProposals } from "./loop/retro";
 import { loadPermissionRules } from "./permissions/store";
 import { ProviderResolutionError, providerModels, resolveProvider, resolveProviderEntry } from "./providers";
+import { login as chatgptLogin, logout as chatgptLogout } from "./providers/chatgpt";
 import type { AutoModeConfig } from "./types";
 import type { ProviderCatalogEntry } from "./chat/tui";
 import { loadLocalModels, type LocalModel } from "./providers/localModels";
@@ -96,7 +97,7 @@ import type {
 /** Every command the CLI dispatches — the single source of truth: the CliOptions
  * cmd union, parseArgs, and the runner table all key off this list, so adding a
  * command is one edit here (the `Command` type then forces the runner entry). */
-const COMMANDS = ["gate", "init", "override", "audit", "chat", "task", "index", "docs", "lint-skills", "retro", "ablate", "eval"] as const;
+const COMMANDS = ["gate", "init", "override", "audit", "chat", "task", "index", "docs", "lint-skills", "retro", "ablate", "eval", "login", "logout"] as const;
 type Command = (typeof COMMANDS)[number];
 
 interface CliOptions {
@@ -176,6 +177,8 @@ Usage:
                              Exit 0 completed · 1 verification failed ·
                              2 needs-human · 3 config error.
   shepherd gate    [flags]   run mandatory quality gates, emit GateVerdict JSON
+  shepherd login chatgpt     sign in so your ChatGPT plan serves a kind: chatgpt provider
+  shepherd logout chatgpt    revoke that sign-in and delete its tokens
   shepherd init    [flags]   write a starter config — project .shepherd.yaml, or --global
   shepherd override <40-char-sha> <reason> --approver <name>
                              record an override downgrading a fail verdict for that commit
@@ -2397,6 +2400,41 @@ async function cmdEvalAblation(opts: CliOptions): Promise<void> {
   process.exit(debtCount > 0 ? 1 : 0);
 }
 
+// ── sign-in ──────────────────────────────────────────────────────────────
+
+function needChatGpt(command: string, what: string | undefined): void {
+  if (what === "chatgpt") return;
+  log(`usage: shepherd ${command} chatgpt   (API keys come from environment variables; nothing to sign in to)`);
+  process.exit(EXIT_CONFIG_ERROR);
+}
+
+async function cmdLogin(what: string | undefined): Promise<void> {
+  needChatGpt("login", what);
+  try {
+    const { email } = await chatgptLogin({
+      open: (url) => {
+        log(`Continue with ChatGPT in your browser:\n\n  ${url}\n`);
+        const opener = process.platform === "darwin" ? "open" : "xdg-open";
+        try {
+          Bun.spawn([opener, url], { stdout: "ignore", stderr: "ignore" });
+        } catch {
+          // no opener: the address is printed above
+        }
+      },
+    });
+    log(`signed in as ${email}. Add this to ~/.shepherd.yaml, then pick a model with /model chatgpt:\n\nproviders:\n  chatgpt:\n    kind: chatgpt\n`);
+  } catch (err) {
+    log(err instanceof Error ? err.message : String(err));
+    process.exit(EXIT_CONFIG_ERROR);
+  }
+}
+
+async function cmdLogout(what: string | undefined): Promise<void> {
+  needChatGpt("logout", what);
+  const { revoked } = await chatgptLogout();
+  log(revoked ? "signed out of ChatGPT" : "signed out here, but OpenAI did not confirm it — disconnect Shepherd in ChatGPT Settings");
+}
+
 // ── main ─────────────────────────────────────────────────────────────────
 
 /** Command → runner. Record<Command, …> is exhaustively typed: a command in
@@ -2415,6 +2453,8 @@ const RUNNERS: Record<Command, (opts: CliOptions) => Promise<void> | void> = {
   eval: cmdEval,
   chat: (opts) => (opts.print !== undefined ? cmdChatPrint(opts) : cmdChat(opts)),
   task: cmdTask,
+  login: (opts) => cmdLogin(opts.positional?.[0]),
+  logout: (opts) => cmdLogout(opts.positional?.[0]),
 };
 
 async function main(): Promise<void> {

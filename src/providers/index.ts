@@ -13,8 +13,10 @@
  *   as "no fix attempted").
  */
 
-import type { ReasoningEffort, ShepherdConfig } from "../types";
+import type { ProviderEntryConfig, ReasoningEffort, ShepherdConfig } from "../types";
 import { listServedModels, type ServedModel } from "./discovery";
+import { accessToken, CHATGPT_API } from "./chatgpt";
+import { ResponsesProvider } from "./responses";
 import { AnthropicProvider, DEFAULT_MODEL } from "./anthropic";
 import { OpenAICompatProvider } from "./openai";
 import type { Provider } from "./types";
@@ -82,9 +84,17 @@ export function resolveProviderEntry(config: ShepherdConfig, name: string): Reso
     return { name, provider, ...withWindow };
   }
 
+  if (kind === "openai-responses" || kind === "chatgpt") {
+    const own = ownModel(config, name);
+    if (own === undefined) {
+      throw new ProviderResolutionError(`provider '${name}': set the entry's \`model\`, or pick one with /model ${name}`);
+    }
+    return { name, provider: responsesProvider(entry, name, own), ...withWindow };
+  }
+
   if (kind !== "anthropic") {
     throw new ProviderResolutionError(
-      `provider '${name}': unknown kind '${kind}' — expected "anthropic" or "openai"`,
+      `provider '${name}': unknown kind '${kind}' — expected anthropic, openai, openai-responses or chatgpt`,
     );
   }
 
@@ -102,6 +112,33 @@ export function resolveProviderEntry(config: ShepherdConfig, name: string): Reso
     ...(model !== undefined ? { model } : {}),
   });
   return { name, provider, ...withWindow };
+}
+
+/** The entry's model; `defaultModel` belongs to the default provider only. */
+function ownModel(config: ShepherdConfig, name: string): string | undefined {
+  const isDefault = name === (config.defaultProvider ?? Object.keys(config.providers)[0]);
+  return config.providers[name]?.model ?? (isDefault ? config.defaultModel : undefined);
+}
+
+/** The key for an OpenAI API entry; resolution fails loudly without it. */
+function openaiKey(entry: ProviderEntryConfig, name: string): string {
+  const variable = entry.apiKeyEnv ?? "OPENAI_API_KEY";
+  const key = process.env[variable];
+  if (key === undefined || key === "") {
+    throw new ProviderResolutionError(`provider '${name}': environment variable ${variable} is not set`);
+  }
+  return key;
+}
+
+function responsesProvider(entry: ProviderEntryConfig, name: string, model: string, effort?: ReasoningEffort): Provider {
+  const reasoningEffort = effort ?? entry.reasoningEffort;
+  return new ResponsesProvider({
+    model,
+    ...(entry.kind === "chatgpt"
+      ? { baseUrl: CHATGPT_API, token: (stale?: string) => accessToken({}, stale) }
+      : { baseUrl: entry.baseUrl ?? CHATGPT_API, apiKey: openaiKey(entry, name) }),
+    ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+  });
 }
 
 export function resolveProvider(config: ShepherdConfig): ResolvedProvider | null {
@@ -141,6 +178,20 @@ export function providerModels(
   if (entry === undefined) return {};
   const model = entry.model ?? config.defaultModel;
   const known = model !== undefined && model !== "" ? { model } : {};
+  if (entry.kind === "chatgpt" || entry.kind === "openai-responses") {
+    const own = ownModel(config, name);
+    const chatgpt = entry.kind === "chatgpt";
+    const base = chatgpt ? CHATGPT_API : (entry.baseUrl ?? CHATGPT_API);
+    const key = chatgpt ? undefined : process.env[entry.apiKeyEnv ?? "OPENAI_API_KEY"];
+    if (!chatgpt && (key === undefined || key === "")) return own !== undefined ? { model: own } : {};
+    return {
+      ...(own !== undefined ? { model: own } : {}),
+      baseUrl: base,
+      ...(entry.reasoningEffort !== undefined ? { reasoningEffort: entry.reasoningEffort } : {}),
+      listModels: async () => listServedModels(base, chatgpt ? await accessToken() : key),
+      withModel: (id, effort) => responsesProvider(entry, name, id, effort),
+    };
+  }
   const baseUrl = entry.baseUrl;
   if (entry.kind !== "openai" || baseUrl === undefined || baseUrl === "") return known;
   const apiKey = entry.apiKeyEnv !== undefined ? process.env[entry.apiKeyEnv] : undefined;
