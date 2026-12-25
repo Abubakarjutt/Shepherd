@@ -40,6 +40,68 @@ export interface Skill {
   path: string;
   /** Which source this skill came from — shown by /skills. */
   source: SkillSource;
+  /** Folder whose other files the skill may read; unset when it has none to offer. */
+  dir?: string;
+  /** The plugin it came with, if any. */
+  plugin?: string;
+  /** Plugin skills of this name, by plugin: `plugin:name` reaches them. */
+  qualified?: ReadonlyMap<string, Skill>;
+}
+
+const MAX_SKILL_FILES = 50;
+const MAX_SKILL_FILE_CHARS = 100_000;
+
+const inside = (dir: string, target: string): boolean => target.startsWith(dir + path.sep);
+
+/** The skill folder's other files, relative, hidden ones left out. */
+function skillFiles(dir: string): string[] {
+  const found: string[] = [];
+  const walk = (sub: string, depth: number): void => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(path.join(dir, sub), { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+      if (found.length >= MAX_SKILL_FILES || entry.name.startsWith(".")) continue;
+      const rel = sub === "" ? entry.name : `${sub}/${entry.name}`;
+      if (entry.isDirectory() && depth < 3) walk(rel, depth + 1);
+      else if (entry.isFile() && rel !== "SKILL.md") found.push(rel);
+    }
+  };
+  walk("", 0);
+  return found;
+}
+
+/** A file of the skill's own folder; nothing outside it, links included. */
+function readSkillFile(skill: Skill, file: string): ToolResult {
+  const refuse = (why: string): ToolResult => ({ content: `cannot read "${file}" of skill ${skill.name}: ${why}`, isError: true });
+  if (skill.dir === undefined) return refuse("this skill has no files");
+  if (file.split(/[\\/]/).some((part) => part.startsWith("."))) {
+    return refuse("only the skill's own files; for another skill's file, call use_skill with that skill's name");
+  }
+  try {
+    const root = fs.realpathSync(skill.dir);
+    const target = fs.realpathSync(path.resolve(root, file));
+    if (!inside(root, target)) return refuse("it is outside the skill's folder");
+    const stat = fs.statSync(target);
+    if (!stat.isFile()) return refuse("it is not a file");
+    if (stat.size > MAX_SKILL_FILE_CHARS) return refuse("it is too large");
+    return { content: `[skill: ${skill.name} · ${file}]\n\n${fs.readFileSync(target, "utf8")}` };
+  } catch {
+    return refuse("no such file");
+  }
+}
+
+/** The skill's text, followed by what else its folder holds. */
+function skillText(skill: Skill): string {
+  const files = skill.dir === undefined ? [] : skillFiles(skill.dir);
+  const note =
+    files.length === 0
+      ? ""
+      : `\n\nFiles in this skill (read one with use_skill, name "${skill.name}" and file): ${files.join(", ")}`;
+  return `[skill: ${skill.name}]\n\n${skill.content}${note}`;
 }
 
 export function skillsDir(cwd: string): string {
@@ -114,7 +176,7 @@ function loadBuiltinSkills(): Skill[] {
  * Claude Code skill directory: each skill is `<dir>/<name>/SKILL.md`. A missing
  * dir, non-directory entry, or unreadable/empty SKILL.md is skipped, never fatal.
  */
-function loadClaudeSkillsDir(dir: string, source: SkillSource): Skill[] {
+function loadClaudeSkillsDir(dir: string, source: SkillSource, plugin?: string): Skill[] {
   let entries: string[];
   try {
     entries = fs.readdirSync(dir);
@@ -138,7 +200,15 @@ function loadClaudeSkillsDir(dir: string, source: SkillSource): Skill[] {
     // Frontmatter `name` overrides the directory name; both sanitized.
     const skillName = sanitizeSkillName(fields["name"] ?? entry);
     if (skillName === "") continue;
-    skills.push({ name: skillName, description: descriptionOf(fields, content), content, path: skillPath, source });
+    skills.push({
+      name: skillName,
+      description: descriptionOf(fields, content),
+      content,
+      path: skillPath,
+      source,
+      dir: path.dirname(skillPath),
+      ...(plugin !== undefined ? { plugin } : {}),
+    });
   }
   return skills;
 }
@@ -159,6 +229,14 @@ const readJson = (file: string): unknown => {
   }
 };
 
+const realPath = (file: string): string => {
+  try {
+    return fs.realpathSync(file);
+  } catch {
+    return path.resolve(file);
+  }
+};
+
 /** Skills of the Claude Code plugins the user has switched on. */
 function claudePluginSkills(homeDir: string): Skill[] {
   const root = path.join(homeDir, ".claude");
@@ -171,7 +249,7 @@ function claudePluginSkills(homeDir: string): Skill[] {
     const installs = installed?.plugins?.[id];
     const install = Array.isArray(installs) ? (installs.find((i) => i.scope === "user") ?? installs[0]) : undefined;
     return typeof install?.installPath === "string"
-      ? loadClaudeSkillsDir(path.join(install.installPath, "skills"), "claude-plugin")
+      ? loadClaudeSkillsDir(path.join(install.installPath, "skills"), "claude-plugin", id.split("@")[0])
       : [];
   });
 }
@@ -179,7 +257,10 @@ function claudePluginSkills(homeDir: string): Skill[] {
 /** Codex's own skills and those of its enabled plugins (newest cached version). */
 function codexSkills(homeDir: string): Skill[] {
   const root = path.join(homeDir, ".codex");
-  const dirs = [path.join(root, "skills", ".system"), path.join(root, "skills")];
+  const dirs: Array<{ dir: string; plugin?: string }> = [
+    { dir: path.join(root, "skills", ".system") },
+    { dir: path.join(root, "skills") },
+  ];
   // `[plugins."name@marketplace"]` followed by its keys, up to the next table.
   for (const table of readText(path.join(root, "config.toml")).split(/^(?=\[)/m)) {
     const id = /^\[plugins\."([\w.-]+)@([\w.-]+)"\]/.exec(table);
@@ -193,9 +274,9 @@ function codexSkills(homeDir: string): Skill[] {
       continue; // enabled but not downloaded
     }
     const latest = found.at(-1);
-    if (latest !== undefined) dirs.push(path.join(versions, latest, "skills"));
+    if (latest !== undefined) dirs.push({ dir: path.join(versions, latest, "skills"), plugin: name });
   }
-  return dirs.flatMap((dir) => loadClaudeSkillsDir(dir, "codex"));
+  return dirs.flatMap(({ dir, plugin }) => loadClaudeSkillsDir(dir, "codex", plugin));
 }
 
 /** Shepherd-native workspace skills: flat `<cwd>/.shepherd/skills/*.md|.markdown`. */
@@ -249,7 +330,23 @@ export function loadSkills(cwd: string, homeDir: string = os.homedir()): Skill[]
     loadClaudeSkillsDir(path.join(cwd, ".claude", "skills"), "claude-project"),
     loadWorkspaceSkills(cwd),
   ];
-  for (const list of ordered) for (const skill of list) byName.set(skill.name, skill);
+  const qualified = new Map<string, Map<string, Skill>>();
+  for (const list of ordered) {
+    for (const skill of list) {
+      byName.set(skill.name, skill);
+      if (skill.plugin !== undefined) {
+        const plugins = qualified.get(skill.name) ?? new Map<string, Skill>();
+        qualified.set(skill.name, plugins.set(skill.plugin, skill));
+      }
+    }
+  }
+  // A repository's own skill folder may link anywhere: offer its files only from inside the workspace.
+  const workspace = realPath(cwd);
+  for (const skill of byName.values()) {
+    if (skill.source === "claude-project" && skill.dir !== undefined && !inside(workspace, realPath(skill.dir))) delete skill.dir;
+    const plugins = qualified.get(skill.name);
+    if (plugins !== undefined) skill.qualified = plugins;
+  }
   return [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
 }
 
@@ -300,12 +397,13 @@ export function createUseSkillTool(skills: Skill[]): ToolExecutor {
     definition: {
       name: "use_skill",
       description:
-        "Load the full instructions of a skill by name. Available names are listed in the Skills catalog in your instructions. Call this when a skill is relevant to the task; it returns the skill's markdown to follow. Load only skills you need.",
+        "Load the full instructions of a skill by name. Available names are listed in the Skills catalog in your instructions. Call this when a skill is relevant to the task; it returns the skill's markdown to follow. Pass file to read one of the other files it lists. Load only skills you need.",
       strict: true,
       input_schema: {
         type: "object",
         properties: {
-          name: { type: "string", description: "Skill name from the catalog" },
+          name: { type: "string", description: "Skill name from the catalog; plugin:name also works" },
+          file: { type: ["string", "null"], description: "A file the loaded skill lists, or null for the skill itself" },
         },
         required: ["name"],
         additionalProperties: false,
@@ -314,11 +412,17 @@ export function createUseSkillTool(skills: Skill[]): ToolExecutor {
     async execute(input: unknown): Promise<ToolResult> {
       const rec = input as Record<string, unknown>;
       const name = typeof rec["name"] === "string" ? rec["name"].trim() : "";
-      const skill = byName.get(name);
+      // Plugin skills name each other as `plugin:skill`.
+      const colon = name.indexOf(":");
+      const skill =
+        byName.get(name) ??
+        (colon > 0 ? byName.get(name.slice(colon + 1))?.qualified?.get(name.slice(0, colon)) : undefined);
       if (skill === undefined) {
         return { content: `unknown skill "${name}" — check the Skills catalog for valid names`, isError: true };
       }
-      return { content: `[skill: ${skill.name}]\n\n${skill.content}` };
+      const file = rec["file"];
+      if (typeof file === "string" && file.trim() !== "") return readSkillFile(skill, file.trim().replace(/^(?:\.\/)+/, ""));
+      return { content: skillText(skill) };
     },
   };
 }
@@ -331,5 +435,5 @@ export function createUseSkillTool(skills: Skill[]): ToolExecutor {
 export function buildSkillMessage(skill: Skill, args: string): string {
   const request =
     args.trim() === "" ? "(no arguments given — ask the user what they want before proceeding)" : args.trim();
-  return `[skill: ${skill.name}]\n\n${skill.content}\n\n---\nUser request: ${request}`;
+  return `${skillText(skill)}\n\n---\nUser request: ${request}`;
 }

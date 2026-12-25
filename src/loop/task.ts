@@ -93,6 +93,8 @@ export interface TaskToolOptions {
   getMode: () => PermissionMode;
   /** Shared with the session: the person's words, not the delegate's prompt, authorize. */
   autoMode?: AutoMode;
+  /** The parent's watch on what ran: a delegate's edits and checks count too. */
+  onExecuted?: (tool: string, input: unknown, content: string, isError: boolean) => void;
   /** The session's time-spent-waiting total: a delegate's clock skips it too. */
   waited?: () => number;
   /** Workspace root — the subagent's tools are confined to it. */
@@ -235,6 +237,7 @@ export function createTaskTool(options: TaskToolOptions): TaskToolHandle {
         interactive: options.approval !== undefined,
         permissionMode: options.getMode(),
         ...(options.autoMode !== undefined ? { autoMode: options.autoMode } : {}),
+        ...(options.onExecuted !== undefined ? { onExecuted: options.onExecuted } : {}),
         ...(options.approval !== undefined ? { approval: options.approval } : {}),
         ...(options.toolHooks !== undefined ? { toolHooks: options.toolHooks } : {}),
         ...(options.toolPolicy !== undefined ? { toolPolicy: options.toolPolicy } : {}),

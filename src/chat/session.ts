@@ -67,6 +67,7 @@ import { expandMentions } from "./mentions";
 import { CheckpointStore, type CheckpointEntry } from "./checkpoints";
 import type { Skill } from "./skills";
 import { buildSkillCatalog, createUseSkillTool } from "./skills";
+import { CheckWatch } from "./unchecked";
 import {
   buildReplacement,
   buildTruncationNote,
@@ -101,6 +102,8 @@ export interface ChatSessionOptions {
   permissionMode?: PermissionMode;
   /** How long one turn may work, not counting waits for the person (chat.turnTimeoutMs). */
   turnTimeoutMs?: number;
+  /** The project's own check commands, on top of the usual test runners. */
+  checkCommands?: readonly string[];
   /** auto mode: the user's own settings and classifier; unset = judge with the session's model. */
   autoMode?: { settings?: AutoModeConfig | undefined; classifier?: (() => Provider) | undefined };
   /**
@@ -257,6 +260,9 @@ export class ChatSession {
   private readonly turnTimeoutMs: number | undefined;
   /** Total time spent waiting for the person's answers. */
   private waitedMs = 0;
+  private readonly checkCommands: readonly string[];
+  /** What this turn edited and checked. */
+  private watch = new CheckWatch();
   /** auto mode's record and judge — kept in every mode, so switching to it mid-session works. */
   readonly auto: AutoMode;
   /** Steering already recorded when it was typed. */
@@ -430,6 +436,7 @@ export class ChatSession {
     this.permissions = options.permissions ?? [];
     this.currentMode = options.permissionMode ?? "default";
     this.turnTimeoutMs = options.turnTimeoutMs ?? CHAT_GUARD_CONFIG.wallClockTimeoutMs;
+    this.checkCommands = options.checkCommands ?? [];
     this.notify = options.notify;
     // C11: when a notifier is present, the approval seam is wrapped so
     // approval-needed fires BEFORE the prompt is presented. The wrapped seam is
@@ -552,6 +559,7 @@ export class ChatSession {
         getMode: () => this.currentMode,
         autoMode: this.auto,
         waited: () => this.waitedMs,
+        onExecuted: (...ran) => this.watch.saw(...ran),
         cwd: options.cwd,
         sandbox: CHAT_SANDBOX,
         permissions: this.permissions,
@@ -755,6 +763,7 @@ export class ChatSession {
         console.error(`chat: checkpoint capture failed (${err instanceof Error ? err.message : String(err)})`);
       }
     }
+    this.watch = new CheckWatch(this.checkCommands);
     const startIdx = this.messages.length;
     this.messages.push({
       role: "user",
@@ -807,6 +816,7 @@ export class ChatSession {
       interactive: this.approval !== undefined,
       permissionMode: this.currentMode,
       autoMode: this.auto,
+      onExecuted: (...ran) => this.watch.saw(...ran),
       ...(this.approval !== undefined ? { approval: this.approval } : {}),
       ...(onDelta !== undefined ? { onDelta } : {}),
       ...(onThinking !== undefined ? { onThinking } : {}),
@@ -877,6 +887,8 @@ export class ChatSession {
       if (result.status !== "interrupted") {
         this.notifySafe({ event: "turn-complete", status: result.status });
       }
+      const unchecked = this.watch.notice();
+      if (unchecked !== undefined) result = { ...result, unchecked };
       return result;
     } finally {
       // Steering drained during this turn was part of it: only a later drain dedups.

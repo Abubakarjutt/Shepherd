@@ -120,6 +120,8 @@ export interface AgentTurnOptions {
    *  PreToolUse hooks (on the final merged input/resource) and BEFORE the
    *  permission gate. null = allow; a string = block reason fed back to the model. */
   toolPolicy?: ToolPolicy;
+  /** Told about every tool that actually ran (not declined or blocked ones). */
+  onExecuted?: (tool: string, input: unknown, content: string, isError: boolean) => void;
   /** Measured context tokens: provider-reported usage (input + cache tokens) after each step. */
   onUsage?: (usage: Anthropic.Beta.BetaUsage, info?: { discarded: boolean }) => void;
   /** Mid-turn compaction seam: runs between loop iterations, after tool results are appended. */
@@ -137,6 +139,8 @@ export interface AgentTurnResult {
    * compaction shifting history indices (TUI/print render this instead).
    */
   replyText: string;
+  /** Chat only: set when code was edited and nothing checked it afterwards. */
+  unchecked?: string;
   /**
    * New-work tokens this turn consumed (input + cache-creation + output;
    * cache_read excluded — same formula as the loop guards). Counted even for
@@ -162,7 +166,7 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
   const {
     provider, system, messages, tools, permissions, guards, runId, sessionId, onEvent,
     interactive, permissionMode, autoMode, approval, onDelta, onThinking, interrupted, takeSteering, planApproved,
-    toolHooks, toolPolicy, stopHooks, onUsage, onContextPressure,
+    toolHooks, toolPolicy, stopHooks, onUsage, onContextPressure, onExecuted,
   } = options;
   const maxRetries = options.maxConsecutiveRetries ?? 2;
   const toolDefs: Anthropic.Beta.BetaTool[] = tools.map((t) => t.definition);
@@ -381,6 +385,7 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
               approval,
               ...(toolHooks !== undefined ? { toolHooks } : {}),
               ...(toolPolicy !== undefined ? { toolPolicy } : {}),
+              ...(onExecuted !== undefined ? { onExecuted } : {}),
               sessionId,
             }),
           );
@@ -453,6 +458,7 @@ async function executeToolCall(
     toolPolicy?: ToolPolicy;
     /** Session id handed to hooks via stdin. */
     sessionId: string;
+    onExecuted?: AgentTurnOptions["onExecuted"];
   },
 ): Promise<Anthropic.Beta.BetaToolResultBlockParam> {
   const tool = tools.find((t) => t.name === block.name);
@@ -639,6 +645,7 @@ async function executeToolCall(
 
   try {
     const result = await tool.execute(input);
+    execCtx?.onExecuted?.(block.name, input, result.content, result.isError === true);
     onEvent?.({ type: "tool.result", runId, tool: block.name, ok: !result.isError, at: now() });
     return await withPostHooks(block, input, result.content, result.isError === true, preContext, execCtx, runId, onEvent);
   } catch (err) {
