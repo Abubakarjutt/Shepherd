@@ -604,6 +604,17 @@ providers:
 Any other OpenAI-compatible service works with `kind: openai`, its `baseUrl` and `apiKeyEnv`.
 Keys are read from the environment and never written to a config file.
 
+### Setting up from chat
+
+Type `/setup` to add a service without editing files: sign in to ChatGPT, or choose OpenAI,
+Anthropic, Google, Ollama Cloud, OpenRouter or another OpenAI-compatible server and paste its key
+into the masked field. Shepherd adds the entry to `~/.shepherd.yaml` (keeping a `.bak`), saves the
+key in `~/.shepherd/auth/keys.json` (readable by you only, not encrypted) and offers that service's
+models. An environment variable of the same name wins over a saved key, and a saved key is only
+sent to the address it was saved for. `/setup remove <provider>` forgets one. Chat also adds your
+`~/.shepherd.yaml` providers to a project that has its own config, and opens even when no
+provider has a key yet.
+
 ## Verification gates (M3)
 
 **Coverage gate (G3).** `gates.coverage` runs your coverage command and measures the result

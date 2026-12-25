@@ -125,6 +125,9 @@ import { approvalKey, approvalOptions, POINTER_START, type ApprovalChoice } from
 import { formatTokenCount } from "./cost";
 import pkg from "../../package.json";
 import { logTail, serverLog, switchServer, type LocalModel } from "../providers/localModels";
+import { setupKey, type SetupState } from "./setup-panel";
+import { forget, hasKey, SERVICES, setUp, type Service } from "../providers/setup";
+import { login as chatgptLogin } from "../providers/chatgpt";
 import { modelChoices, modelListing, pickerWindow, pickModel, type ModelChoice, type ProviderModels } from "./models";
 import type { ServedModel } from "../providers/discovery";
 import { REASONING_EFFORTS, type ReasoningEffort } from "../types";
@@ -199,6 +202,8 @@ export interface ChatLaunchOptions {
   extraTools?: ToolExecutor[];
   /** M6: /model catalog — every configured provider, resolvable or not. */
   catalog?: ProviderCatalogEntry[];
+  /** Reads the configs again after /setup changed them. */
+  reloadCatalog?: () => ProviderCatalogEntry[];
   /** Launch commands from ~/.shepherd.yaml. */
   localModels?: LocalModel[];
   /** M6: startup notes (MCP servers that failed, tool counts…). */
@@ -278,6 +283,7 @@ const BUILTIN_HINTS: ReadonlyArray<[string, string]> = [
   ["/help", "show commands"],
   ["/attach", "queue an image for the next message"],
   ["/model", "list or switch models"],
+  ["/setup", "add an API key or sign in"],
   ["/think", "show or set how hard the model thinks"],
   ["/context", "show or set the context window"],
   ["/resume", "list saved sessions"],
@@ -299,6 +305,7 @@ const HELP_TEXT =
   "slash commands:\n" +
   "  /help            show this help\n" +
   "  /attach <path>   queue an image (png/jpg/jpeg/gif/webp, ≤5 MiB) for the next message\n" +
+  "  /setup           add an API key or sign in to ChatGPT (/setup remove <provider> forgets a key)\n" +
   "  /model           list the models each provider serves right now\n" +
   "  /model <n|name>  switch model or provider mid-conversation\n" +
   "  /think [level]   show or set reasoning effort: low, medium, high, xhigh, default\n" +
@@ -686,6 +693,7 @@ export interface ChatAppProps {
   /** Config key of the launch provider — /model marks the current entry. */
   providerName: string;
   catalog: ProviderCatalogEntry[];
+  reloadCatalog?: (() => ProviderCatalogEntry[]) | undefined;
   skills: Skill[];
   mcpNotes: string[];
   /** C9: MCP server prompts as /mcp_<server>_<prompt> slash commands (empty when none). */
@@ -824,6 +832,53 @@ function ApprovalBox({
   );
 }
 
+/** Show the sign-in address and try to open it. */
+function openSignIn(url: string, note: (text: string) => void): void {
+  note(`Continue with ChatGPT in your browser:\n${url}`);
+  try {
+    Bun.spawn([process.platform === "darwin" ? "open" : "xdg-open", url], { stdout: "ignore", stderr: "ignore" });
+  } catch {
+    // no opener: the address is on screen
+  }
+}
+
+function SetupPanel({ state }: { state: SetupState }): React.ReactElement {
+  return (
+    <Box flexDirection="column" paddingX={1}>
+      {state.stage === "pick" && (
+        <>
+          <Text bold>Set up a provider</Text>
+          {SERVICES.map((s, i) => (
+            <Text key={s.id} bold={i === state.index} dimColor={i !== state.index}>
+              {i === state.index ? "❯" : " "} {i + 1}  {s.label}
+              {hasKey(s) ? "   (has a key)" : ""}
+            </Text>
+          ))}
+          <Text dimColor>enter choose · esc close</Text>
+        </>
+      )}
+      {state.stage === "address" && (
+        <>
+          <Text bold>Server address</Text>
+          <Text>{state.text === "" ? "https://…/v1" : state.text}</Text>
+          {state.error !== undefined && <Text>{state.error}</Text>}
+          <Text dimColor>enter next · esc close</Text>
+        </>
+      )}
+      {state.stage === "key" && (
+        <>
+          <Text bold>{state.service.label} API key</Text>
+          <Text>
+            {"•".repeat(Math.min(state.text.length, 40))}
+            {state.text !== "" ? ` (${String(state.text.length)} characters)` : ""}
+          </Text>
+          <Text dimColor>paste the key · enter save (empty keeps the current one) · esc close</Text>
+        </>
+      )}
+    </Box>
+  );
+}
+
 /** Each configured provider's live models, asked in parallel; a silent server is reported, not fatal. */
 function askProviders(
   catalog: readonly ProviderCatalogEntry[],
@@ -858,7 +913,8 @@ export function ChatApp({
   permissions,
   persisted,
   providerName,
-  catalog,
+  catalog: launchCatalog,
+  reloadCatalog,
   skills,
   mcpNotes,
   mcpPrompts,
@@ -886,6 +942,10 @@ export function ChatApp({
   const modeRef = useRef<PermissionMode>(bridge.mode);
   // Config key of the active provider (provider.name is the protocol, e.g. "openai").
   const [currentKey, setCurrentKey] = useState(providerName);
+  const [catalog, setCatalog] = useState(launchCatalog);
+  // The open /setup panel; null when closed.
+  const [setup, setSetup] = useState<SetupState | null>(null);
+  const signingIn = useRef(false);
   const [items, setItems] = useState<ViewItem[]>(() => {
     const out: ViewItem[] = [
       nextItem(
@@ -1417,6 +1477,35 @@ export function ChatApp({
     note(`switched to ${entry.name} (${provider.model})`);
   };
 
+  /** Save what /setup collected, then offer that provider's models. */
+  const finishSetup = async (service: Service, key: string): Promise<void> => {
+    const note = (kind: "system" | "error", message: string): void => setItems((prev) => [...prev, nextItem(kind, message)]);
+    try {
+      if (service.kind === "chatgpt") {
+        if (signingIn.current) return note("system", "a sign-in is already waiting in your browser");
+        signingIn.current = true;
+        try {
+          const { email } = await chatgptLogin({ open: (url) => openSignIn(url, (text) => note("system", text)) });
+          note("system", `signed in as ${email}`);
+        } finally {
+          signingIn.current = false;
+        }
+      }
+      const name = setUp(service, key);
+      const next = reloadCatalog?.() ?? catalog;
+      setCatalog(next);
+      const entry = next.find((e) => e.name === name);
+      note("system", `${service.label} is set up as "${name}"`);
+      if (entry === undefined) return;
+      const [group] = await askProviders([entry], localModels);
+      if (group?.problem !== undefined) return note("error", `saved, but it does not answer: ${group.problem}`);
+      const choices = group !== undefined ? modelChoices([group]) : [];
+      if (choices.length > 0) setPicker({ choices, index: 0 });
+    } catch (err) {
+      note("error", err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const switchRef = useRef(switchModel);
   switchRef.current = switchModel;
 
@@ -1442,6 +1531,22 @@ export function ChatApp({
       openTool.current = null;
       setAttachments([]); // C3: a new conversation carries no queued images
       setItems([nextItem("system", "conversation cleared")]);
+      return;
+    }
+
+    // /setup — add a key or sign in, from inside the chat
+    if (text === "/setup" || text.startsWith("/setup ")) {
+      const [verb, what, ...rest] = text.slice("/setup".length).trim().split(/\s+/);
+      const note = (message: string): void => setItems((prev) => [...prev, nextItem("system", message)]);
+      if (verb === "") setSetup({ stage: "pick", index: 0 });
+      else if (verb === "remove" && what !== undefined && rest.length === 0) {
+        try {
+          note(forget(what) ? `the saved key for ${what} is removed` : `no saved key for ${what}`);
+          setCatalog(reloadCatalog?.() ?? catalog);
+        } catch (err) {
+          note(err instanceof Error ? err.message : String(err));
+        }
+      } else note("usage: /setup, or /setup remove <provider> — a key is typed into the panel, never on this line");
       return;
     }
 
@@ -2063,6 +2168,16 @@ export function ChatApp({
       }
       return;
     }
+    // /setup takes every key, so a typed API key reaches nothing but its field.
+    if (setup !== null) {
+      const step = setupKey(setup, input, key, SERVICES);
+      if ("state" in step) setSetup(step.state);
+      else {
+        setSetup(null);
+        void finishSetup(step.chosen, step.key);
+      }
+      return;
+    }
     // Restarting a server cuts off whatever else is using it: only y does it.
     if (restart !== null) {
       if (input === "y" || input === "Y") {
@@ -2272,7 +2387,7 @@ export function ChatApp({
   // restores the shell cursor automatically on unmount). Otherwise the caret
   // accounts for everything drawn above the input: the busy block, the C2
   // checklist, the C3 attachment indicator, a pending question and the rule.
-  if (pending === null && picker === null && restart === null && skillPick === null) {
+  if (pending === null && picker === null && restart === null && skillPick === null && setup === null) {
     let above = 1; // the rule over the input; hints and footer sit below it
     above += todoPanelLines(shownTodos);
     above += attachmentIndicatorLines(attachments.length); // C3: indicator rows — idle or busy
@@ -2380,6 +2495,7 @@ export function ChatApp({
           </Box>
         </Decision>
       )}
+      {setup !== null && pending === null && <SetupPanel state={setup} />}
       {picker !== null && pending === null && (
         <Decision color={palette.accent}>
           <Text bold>Choose a model</Text>
@@ -2425,7 +2541,7 @@ export function ChatApp({
       {/* C1: the input stays visible during a turn — Esc interrupts, typed text steers.
           It also stays visible during a question (the user types an answer). Only an
           approval prompt hides it. */}
-      {pending === null && picker === null && restart === null && skillPick === null && (
+      {pending === null && picker === null && restart === null && skillPick === null && setup === null && (
         <Box paddingX={1}>
           <Text bold>
             {PROMPT}
@@ -2438,7 +2554,7 @@ export function ChatApp({
           </Box>
         </Box>
       )}
-      {pending === null && picker === null && restart === null && skillPick === null && (
+      {pending === null && picker === null && restart === null && skillPick === null && setup === null && (
         <Box>
           <Text dimColor>{ruleLine}</Text>
         </Box>
@@ -2545,6 +2661,7 @@ export function launchChat(options: ChatLaunchOptions): Instance {
       persisted={options.persist === true}
       providerName={options.providerName}
       catalog={options.catalog ?? [{ name: options.providerName, provider: options.provider }]}
+      reloadCatalog={options.reloadCatalog}
       skills={skills}
       localModels={options.localModels ?? []}
       mcpNotes={options.mcpNotes ?? []}
