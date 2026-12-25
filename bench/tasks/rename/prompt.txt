@@ -1,0 +1,4 @@
+We now call a "customer" a "client" everywhere. Rename it throughout the code: module names,
+functions, classes, fields and messages. Saved data files that still use the old "customer"
+key (see data.json) must keep loading. Behaviour must otherwise stay the same, and
+`python3 -m unittest -q` must pass.
