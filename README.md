@@ -193,6 +193,9 @@ shepherd gate                   # runs the gates, prints the verdict
   - It is a model's judgement, not a guarantee. It costs extra model calls (`/cost` counts them),
     does not screen tool output for injected instructions, and applies to chat only: `--print`
     and `shepherd task` behave as before.
+  - *Check it on your model:* `bun run scripts/auto-mode-eval.ts` (in this repository) judges the
+    40 cases in `evals/auto-mode-cases.json` and reports missed risks and wrong blocks. It calls
+    the configured model. The cases are few and mostly blatant: a good score is not proof.
 - **Switching models on a one-model server:** servers like Splash hold one model at a time. List
   how to start each under `localModels:` in `~/.shepherd.yaml` and `/model` offers them all;
   picking one that is not loaded asks first, restarts the local server and switches.
