@@ -13,6 +13,7 @@ The same five tasks can be run before and after a change, and graded without tru
 - R3: **Confinement.** The agent runs with tools pre-approved and can write only inside a temporary folder.
 - R4: **Comparison.** The runner can grade another checkout of Shepherd on the same tasks.
 - R5: Untested code: `bench/run.ts`.
+- R6: Untested code: `bench/tasks/**` is task fixtures, some deliberately broken; `tests/bench.test.ts` checks that each start fails and each answer passes.
 
 ## Out of scope
 
@@ -21,7 +22,7 @@ The same five tasks can be run before and after a change, and graded without tru
 
 ## Expected places
 
-- bench/
+- bench/**
 - tests/bench.test.ts
 - .gitignore
 
