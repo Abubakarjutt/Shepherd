@@ -25,15 +25,26 @@ export function usageTokens(usage: {
   return usage.input_tokens + usage.output_tokens + (usage.cache_creation_input_tokens ?? 0);
 }
 
+export interface GuardClock {
+  /** Running total of time spent waiting for a person; it does not count. */
+  waited?: () => number;
+  /** What to say when time runs out. */
+  reason?: (limitMs: number) => string;
+}
+
 export class LoopGuards {
   private readonly config: Pick<FixLoopConfig, "loopWindow" | "loopMaxRepeats" | "tokenBudget" | "wallClockTimeoutMs">;
   private readonly startedAt: number;
   private readonly fingerprints: string[] = [];
   private tokensUsed = 0;
+  private readonly clock: GuardClock;
+  private readonly waitedBefore: number;
 
-  constructor(config: FixLoopConfig, startedAt: number = Date.now()) {
+  constructor(config: FixLoopConfig, startedAt: number = Date.now(), clock: GuardClock = {}) {
     this.config = config;
     this.startedAt = startedAt;
+    this.clock = clock;
+    this.waitedBefore = clock.waited?.() ?? 0;
   }
 
   tokensSoFar(): number {
@@ -80,8 +91,9 @@ export class LoopGuards {
   /** Wall-clock timeout measured from loop construction. */
   checkWallClock(): GuardCheck {
     const limit = this.config.wallClockTimeoutMs;
-    if (limit !== undefined && Date.now() - this.startedAt > limit) {
-      return { ok: false, reason: `wall-clock timeout (${limit}ms) — stopping fix loop` };
+    const waited = (this.clock.waited?.() ?? 0) - this.waitedBefore;
+    if (limit !== undefined && Date.now() - this.startedAt - waited > limit) {
+      return { ok: false, reason: this.clock.reason?.(limit) ?? `wall-clock timeout (${limit}ms) — stopping fix loop` };
     }
     return { ok: true };
   }

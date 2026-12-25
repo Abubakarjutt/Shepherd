@@ -238,6 +238,8 @@ export interface ChatLaunchOptions {
    * task runner pass none (inactive by absence — the C4/C7/C8 precedent).
    */
   notify?: NotifyFn;
+  /** How long one turn may work (config chat.turnTimeoutMs). */
+  turnTimeoutMs?: number;
   /** auto mode: the user's own settings and classifier (never the project's). */
   autoMode?: ChatSessionOptions["autoMode"];
   /**
@@ -2524,6 +2526,7 @@ export function launchChat(options: ChatLaunchOptions): Instance {
       // (inactive by absence).
       ...(options.notify !== undefined ? { notify: options.notify } : {}),
       ...(options.autoMode !== undefined ? { autoMode: options.autoMode } : {}),
+      ...(options.turnTimeoutMs !== undefined ? { turnTimeoutMs: options.turnTimeoutMs } : {}),
       // C7: the interactive chat enables checkpoints for every session it
       // builds — fresh AND resumed alike (the resumed store rehydrates).
       ...(options.checkpoints === true ? { checkpoints: true } : {}),

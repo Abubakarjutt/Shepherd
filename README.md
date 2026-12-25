@@ -196,6 +196,10 @@ shepherd gate                   # runs the gates, prints the verdict
   - *Check it on your model:* `bun run scripts/auto-mode-eval.ts` (in this repository) judges the
     40 cases in `evals/auto-mode-cases.json` and reports missed risks and wrong blocks. It calls
     the configured model. The cases are few and mostly blatant: a good score is not proof.
+- **Long turns:** one message may work for 15 minutes; time waiting for your approval or answer
+  does not count. Change it with `chat: { turnTimeoutMs: 3600000 }` in the config. Past 60% of
+  the context window, old tool output is cleared in batches (each at least 15% of the window),
+  because every clear makes the model server reread the history.
 - **Switching models on a one-model server:** servers like Splash hold one model at a time. List
   how to start each under `localModels:` in `~/.shepherd.yaml` and `/model` offers them all;
   picking one that is not loaded asks first, restarts the local server and switches.

@@ -1612,6 +1612,7 @@ async function cmdChat(opts: CliOptions): Promise<void> {
   const autoMode = chatAutoMode(opts, cwd, mcp.notes);
   const instance = launchChat({
     autoMode,
+    ...(config.chat?.turnTimeoutMs !== undefined ? { turnTimeoutMs: config.chat.turnTimeoutMs } : {}),
     provider: resolved.provider,
     providerName: resolved.name,
     model: resolved.provider.model,
@@ -1705,6 +1706,7 @@ async function cmdChatPrint(opts: CliOptions): Promise<void> {
     cwd,
     permissions: [...config.permissions, ...persisted],
     persist: true,
+    ...(config.chat?.turnTimeoutMs !== undefined ? { turnTimeoutMs: config.chat.turnTimeoutMs } : {}),
     ...(resumeFrom !== undefined ? { resumeFrom } : {}),
     ...(resolved.contextWindow !== undefined ? { contextWindow: resolved.contextWindow } : {}),
     // D2/D4: lsp_diagnostics and plugin tools ride the same extraTools list as
