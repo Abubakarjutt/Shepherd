@@ -14,6 +14,7 @@ The same five tasks can be run before and after a change, and graded without tru
 - R4: **Comparison.** The runner can grade another checkout of Shepherd on the same tasks.
 - R5: Untested code: `bench/run.ts`.
 - R6: Untested code: `bench/tasks/**` is task fixtures, some deliberately broken; `tests/bench.test.ts` checks that each start fails and each answer passes.
+- R7: Changes existing tests: `tests/bench.test.ts` skips grading only where `python3` is missing, as in the gate's container; CI's test job and dev machines run it.
 
 ## Out of scope
 
