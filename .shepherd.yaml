@@ -13,6 +13,8 @@ gates:
     command: "bun test --path-ignore-patterns 'research/**'"
   typecheck:
     command: "bun run typecheck"
+  lint:
+    command: "bun run lint"
   security:
     enabled: true
     allowlist:

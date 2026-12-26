@@ -162,14 +162,6 @@ export interface PostToolUseOutcome {
   feedbackMessage?: string;
 }
 
-/** Stop-hook gating: block "done" until the gate passes (Codex stop.rs). */
-export interface StopOutcome {
-  shouldStop: boolean;
-  shouldBlock: boolean;
-  blockReason?: string;
-  continuationFragments?: string[];
-}
-
 // ── Run-level hooks (M4 — Claude Code-compatible gate substrate) ─────────
 
 /** Hook events around a gate run: pre-gate can block, post-gate annotates. */

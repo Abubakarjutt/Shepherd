@@ -19,7 +19,7 @@ import { accessToken, CHATGPT_API } from "./chatgpt";
 import { ResponsesProvider } from "./responses";
 import { presetOf, type Preset } from "./presets";
 import { apiKeyFor } from "./keys";
-import { AnthropicProvider, DEFAULT_MODEL } from "./anthropic";
+import { AnthropicProvider } from "./anthropic";
 import { OpenAICompatProvider } from "./openai";
 import type { Provider } from "./types";
 
@@ -182,12 +182,9 @@ export function resolveProvider(config: ShepherdConfig): ResolvedProvider | null
   return resolveProviderEntry(config, name);
 }
 
-export { DEFAULT_MODEL };
-export { OpenAICompatProvider, DEFAULT_MAX_TOKENS } from "./openai";
-export type { OpenAICompatProviderOptions } from "./openai";
 export type { Provider } from "./types";
 export { ProviderError } from "./types";
-export type { ProviderStepOptions, ProviderStepResult, StreamMessagesClient } from "./types";
+export type { ProviderStepOptions, ProviderStepResult } from "./types";
 /**
  * For runs with no screen to learn it later: with no configured window, take the
  * one the server lists for this model. Unlisted or unreachable changes nothing.

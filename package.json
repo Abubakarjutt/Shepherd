@@ -31,6 +31,7 @@
     "init": "bun run src/index.ts init",
     "typecheck": "tsc --noEmit",
     "lint": "biome lint --error-on-warnings",
+    "deadcode": "knip",
     "test": "bun test --path-ignore-patterns 'research/**'"
   },
   "devDependencies": {
@@ -38,6 +39,7 @@
     "@types/bun": "latest",
     "@types/react": "^19.3.4",
     "@vscode/tree-sitter-wasm": "^0.3.1",
+    "knip": "6.58.0",
     "typescript": "^5.7.0"
   },
   "dependencies": {

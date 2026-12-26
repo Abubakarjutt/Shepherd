@@ -30,11 +30,6 @@ export interface PluginTool {
   execute: (input: unknown) => Promise<ToolResult> | ToolResult;
 }
 
-/** A plugin module's default export — closed keys (only `tools`). */
-export interface PluginDescriptor {
-  tools: PluginTool[];
-}
-
 /** Closed key sets — the strict-config philosophy applied to plugin code. */
 const PLUGIN_DESCRIPTOR_KEYS = new Set(["tools"]);
 const PLUGIN_TOOL_KEYS = new Set(["name", "description", "inputSchema", "execute"]);
