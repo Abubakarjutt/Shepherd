@@ -92,8 +92,6 @@ function sessionFile(cwd: string, sessionId: string): string {
   return path.join(sessionsDir(cwd), `${sessionId}.jsonl`);
 }
 
-const now = (): string => new Date().toISOString();
-
 /** Append one event. Creates the sessions directory on first write. */
 export function appendSessionEvent(cwd: string, sessionId: string, event: SessionLogEvent): void {
   const file = sessionFile(cwd, sessionId);

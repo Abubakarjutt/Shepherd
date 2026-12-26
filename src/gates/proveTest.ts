@@ -79,7 +79,7 @@ export function gitRunner(cwd: string): GitRunner {
  * unreachable — not a git repo, or git failed). Sequential, fixed command
  * order, so injected test runners can key off the call sequence.
  */
-export async function captureSnapshot(cwd: string, git: GitRunner): Promise<AttributionSnapshot | null> {
+export async function captureSnapshot(_cwd: string, git: GitRunner): Promise<AttributionSnapshot | null> {
   const head = await git(["rev-parse", "HEAD"]);
   if (head.code !== 0) return null;
   const porcelain = await git(["status", "--porcelain"]);

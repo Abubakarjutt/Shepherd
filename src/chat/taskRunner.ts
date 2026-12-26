@@ -243,7 +243,6 @@ async function verifyCompletion(
   replyText: string,
   runId: string,
 ): Promise<TaskResult> {
-  const todos = session.getTodos();
   if (!cfg.verify) {
     options.log("verification: skipped (task.verify: false / --no-verify) — completion rests on the checklist alone");
     return makeResult(runId, session, turns, tokensUsed, replyText, "completed", "completed",

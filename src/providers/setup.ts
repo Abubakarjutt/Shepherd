@@ -70,7 +70,7 @@ function existing(providers: Record<string, ProviderEntryConfig>, service: Servi
 /** Put one entry at the end of `providers:`, leaving the rest of the file as written. */
 export function addEntry(text: string, name: string, fields: Array<[string, string]>): string {
   const lines = text.split("\n");
-  let start = lines.findIndex((l) => /^providers:\s*(#.*)?$/.test(l));
+  const start = lines.findIndex((l) => /^providers:\s*(#.*)?$/.test(l));
   if (start === -1) {
     if (lines.some((l) => /^providers:/.test(l))) throw new Error("`providers:` is written on one line — add the entry by hand");
     const lead = text === "" || text.endsWith("\n") ? text : `${text}\n`;

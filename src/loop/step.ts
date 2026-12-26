@@ -42,7 +42,7 @@ import { runPreToolHooks, runPostToolHooks } from "../hooks/tools";
 import type { StopHookConfig } from "../hooks/stop";
 import { runStopHooks } from "../hooks/stop";
 import { decisionFeedback, evaluatePermission } from "../permissions/policy";
-import { LoopGuards, toolCallFingerprint, usageTokens } from "./guards";
+import { type LoopGuards, toolCallFingerprint, usageTokens } from "./guards";
 import { boundOutput, MAX_TOOL_RESULT_CHARS } from "../tools/output";
 import { narrowRules, needsReview, type AutoMode } from "../permissions/autoMode";
 import * as history from "./history";
@@ -291,7 +291,10 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
         system,
         messages,
         tools: toolDefs,
-        ...(onDelta !== undefined ? { onDelta: (text: string) => ((shown = true), onDelta(text)) } : {}),
+        ...(onDelta !== undefined ? { onDelta: (text: string) => {
+          shown = true;
+          onDelta(text);
+        } } : {}),
         ...(onThinking !== undefined ? { onThinking } : {}),
         ...(signal !== undefined ? { signal } : {}),
       }));
