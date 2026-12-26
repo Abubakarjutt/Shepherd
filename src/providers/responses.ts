@@ -218,25 +218,6 @@ export class ResponsesProvider implements Provider {
       clearTimeout(timer);
       timer = setTimeout(() => controller.abort(new DOMException("no data from the server", "TimeoutError")), REQUEST_TIMEOUT_MS);
     };
-    heard();
-    const signal = step.signal === undefined ? controller.signal : AbortSignal.any([controller.signal, step.signal]);
-    let res = await this.post(body, bearer, signal);
-    if (res.status === 401 && subscription) {
-      bearer = await token(bearer);
-      res = await this.post(body, bearer, signal);
-    }
-    if (!res.ok) {
-      const text = await res.text().catch(() => "");
-      let error: { code?: string; message?: string } = {};
-      try {
-        error = (JSON.parse(text) as { error?: typeof error }).error ?? {};
-      } catch {
-        // not JSON: the status and the start of the body say what there is to say
-      }
-      throw failure(error.code ?? "error", error.message ?? text.slice(0, 300), res.status, res.headers.get("retry-after"));
-    }
-    if (res.body === null) throw new ProviderError("api", "responses provider: the response has no body");
-
     const items: Item[] = [];
     let finished: Item | undefined;
     const take = (line: string): void => {
@@ -261,17 +242,38 @@ export class ResponsesProvider implements Provider {
     };
     const decoder = new TextDecoder();
     let buffer = "";
+    heard();
     try {
-      for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
-        heard();
-        buffer += decoder.decode(chunk, { stream: true });
-        const lines = buffer.split("\n");
-        buffer = lines.pop() ?? "";
-        lines.forEach(take);
+      const signal = step.signal === undefined ? controller.signal : AbortSignal.any([controller.signal, step.signal]);
+      let res = await this.post(body, bearer, signal);
+      if (res.status === 401 && subscription) {
+        bearer = await token(bearer);
+        res = await this.post(body, bearer, signal);
       }
-    } catch (err) {
-      if (err instanceof ProviderError) throw err;
-      throw new ProviderError("connection", `responses provider: the stream broke — ${err instanceof Error ? err.message : String(err)}`, { cause: err });
+      if (!res.ok) {
+        const text = await res.text().catch(() => "");
+        let error: { code?: string; message?: string } = {};
+        try {
+          error = (JSON.parse(text) as { error?: typeof error }).error ?? {};
+        } catch {
+          // not JSON: the status and the start of the body say what there is to say
+        }
+        throw failure(error.code ?? "error", error.message ?? text.slice(0, 300), res.status, res.headers.get("retry-after"));
+      }
+      if (res.body === null) throw new ProviderError("api", "responses provider: the response has no body");
+
+      try {
+        for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
+          heard();
+          buffer += decoder.decode(chunk, { stream: true });
+          const lines = buffer.split("\n");
+          buffer = lines.pop() ?? "";
+          lines.forEach(take);
+        }
+      } catch (err) {
+        if (err instanceof ProviderError) throw err;
+        throw new ProviderError("connection", `responses provider: the stream broke — ${err instanceof Error ? err.message : String(err)}`, { cause: err });
+      }
     } finally {
       clearTimeout(timer);
     }

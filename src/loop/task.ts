@@ -31,7 +31,7 @@ import type {
 } from "../types";
 import type { Provider } from "../providers";
 import type { ToolExecutor } from "../tools";
-import { workspaceTools } from "../tools";
+import { workspaceTools, forgetReads, withDiagnostics } from "../tools";
 import type { ToolHookConfig } from "../hooks/tools";
 import { LoopGuards } from "./guards";
 import { runAgentTurn } from "./step";
@@ -88,6 +88,8 @@ export const VERIFY_SYSTEM_PROMPT = [
 ].join("\n");
 
 export interface TaskToolOptions {
+  /** The language-server tool, so a child's edits report their errors too. */
+  diagnostics?: ToolExecutor;
   /** Current provider — read fresh per call so /model hot-swaps reach running subagents. */
   getProvider: () => Provider;
   /** Current permission mode — read fresh per call so Shift+Tab hot-swaps reach running subagents. */
@@ -177,7 +179,10 @@ export function parseVerifyVerdict(report: string): VerifyVerdict {
 
 /** The child's window is full: drop old tool results, and the thinking signed over them. */
 function clearForOverflow(messages: Anthropic.Beta.BetaMessageParam[]): boolean {
-  if (clearStaleToolResults(messages, { keepTokens: 0 }) === 0) return false;
+  // Keep less until something goes: three large results can fill a window.
+  if (![undefined, 1, 0].some((keepRecent) => clearStaleToolResults(messages, { keepTokens: 0, ...(keepRecent !== undefined ? { keepRecent } : {}) }) > 0)) {
+    return false;
+  }
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i];
     if (message === undefined) continue;
@@ -237,19 +242,25 @@ export function createTaskTool(options: TaskToolOptions): TaskToolHandle {
       fanOutUsed += 1;
       // The child's history is local — only the extracted report returns.
       const childMessages: Anthropic.Beta.BetaMessageParam[] = [{ role: "user", content: prompt }];
+      const childTools = withDiagnostics(workspaceTools({ root: options.cwd, sandbox: options.sandbox }), options.diagnostics);
       const result = await runAgentTurn({
         provider: options.getProvider(),
         system: mode === "verify" ? VERIFY_SYSTEM_PROMPT : TASK_SYSTEM_PROMPT,
         messages: childMessages,
         // Structural recursion guard: the subagent's toolset has no `task`.
-        tools: workspaceTools({ root: options.cwd, sandbox: options.sandbox }),
+        tools: childTools,
+        workspaceRoot: options.cwd,
         permissions: options.permissions,
         guards: new LoopGuards(SUBAGENT_GUARD_CONFIG, Date.now(), options.waited !== undefined ? { waited: options.waited } : {}),
         runId: options.runId,
         sessionId: options.sessionId,
         ...(options.onEvent !== undefined ? { onEvent: options.onEvent } : {}),
         ...(signal !== undefined ? { signal, interrupted: () => signal.aborted } : {}),
-        onOverflow: async () => clearForOverflow(childMessages),
+        onOverflow: async () => {
+          const cleared = clearForOverflow(childMessages);
+          if (cleared) forgetReads(childTools);
+          return cleared;
+        },
         interactive: options.approval !== undefined,
         permissionMode: options.getMode(),
         ...(options.autoMode !== undefined ? { autoMode: options.autoMode } : {}),

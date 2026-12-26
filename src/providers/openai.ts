@@ -768,12 +768,20 @@ export class OpenAICompatProvider implements Provider {
     }
     // A stream may run long; only silence ends it.
     const idle = idleSignal(this.requestTimeoutMs);
-    let res = await this.post(options, true, idle.signal);
+    let res: Response;
+    try {
+      res = await this.post(options, true, idle.signal);
+    } catch (err) {
+      idle.done();
+      throw err;
+    }
     if (!res.ok) {
+      idle.done();
       if (res.status === 400 || res.status === 422) return this.stepPlain(options);
       throw await classifyHttpError(res);
     }
     if (res.body === null) {
+      idle.done();
       throw new ProviderError("api", "openai provider: streaming response has no body");
     }
 

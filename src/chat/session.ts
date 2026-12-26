@@ -41,7 +41,7 @@ import { ConfigError, parsePermissionRules } from "../config";
 import { createDocsGate } from "../docs/enforce";
 import type { Provider } from "../providers";
 import type { ToolExecutor } from "../tools";
-import { workspaceTools } from "../tools";
+import { workspaceTools, forgetReads, withDiagnostics } from "../tools";
 import type { BackgroundJobRegistry } from "./jobs";
 import type { NotifyFn, NotifyEvent } from "./notify";
 import { UsageLedger, estimateModelCost, type CostRow } from "./cost";
@@ -241,27 +241,6 @@ function workspaceTrust(cwd: string): string {
     `the workspace ${cwd}` +
     (remotes.length > 0 ? `; its git remotes ${remotes.join(", ")}` : "; no git remotes") +
     `; the default branch is ${branch === "" ? "main or master" : branch}`
-  );
-}
-
-/** With a language server configured, an edit's result carries the errors it left in that file. */
-function withDiagnostics(tools: ToolExecutor[]): ToolExecutor[] {
-  const lsp = tools.find((t) => t.name === "lsp_diagnostics");
-  if (lsp === undefined) return tools;
-  return tools.map((tool) =>
-    tool.name !== "edit_file" && tool.name !== "write_file"
-      ? tool
-      : {
-          ...tool,
-          async execute(input: unknown, signal?: AbortSignal) {
-            const result = await tool.execute(input, signal);
-            if (result.isError === true) return result;
-            const report = await lsp.execute({ paths: [(input as { path?: unknown }).path] });
-            const errors = report.content.split("\n").filter((line) => line.includes("[error]"));
-            if (errors.length === 0) return result;
-            return { ...result, content: `${result.content}\n[errors now in this file]\n${errors.slice(0, 20).join("\n")}` };
-          },
-        },
   );
 }
 
@@ -574,6 +553,7 @@ export class ChatSession {
     if (skills.length > 0 && !seen.has("use_skill")) {
       extra.push(createUseSkillTool(skills));
     }
+    const lsp = extra.find((t) => t.name === "lsp_diagnostics");
     // task: subagent delegation. Provider/mode are read through getters so
     // /model hot-swaps and Shift+Tab reach running delegates; permissions are
     // shared by reference; the approval seam, events, and hooks are forwarded
@@ -581,6 +561,7 @@ export class ChatSession {
     if (!seen.has("task")) {
       const taskTool = createTaskTool({
         getProvider: () => this.provider,
+        ...(lsp !== undefined ? { diagnostics: lsp } : {}),
         getMode: () => this.currentMode,
         autoMode: this.auto,
         waited: () => this.waitedMs,
@@ -624,7 +605,7 @@ export class ChatSession {
     // CHAT_SANDBOX stays network:none: it governs sandboxed commands, and this
     // is a harness service, not a command. Private/local addresses are blocked.
     if (!seen.has("web_fetch")) extra.push(webFetchTool());
-    this.tools = withDiagnostics([...workspace, ...extra]);
+    this.tools = withDiagnostics([...workspace, ...extra], lsp);
     // C6 plan mode: exit_plan_mode exists only when a host approval seam is
     // present — a headless session has no one to approve a plan, so the tool
     // is never offered and plan mode degrades to read-only exploration under
@@ -831,6 +812,7 @@ export class ChatSession {
       provider: this.provider,
       system,
       messages: this.messages,
+      workspaceRoot: this.cwd,
       tools,
       permissions: this.permissions,
       guards,
@@ -962,6 +944,7 @@ export class ChatSession {
   /** Start a new conversation (session/run identity is kept for event attribution). */
   reset(): void {
     this.messages.length = 0;
+    forgetReads(this.tools);
     this.auto.clear();
     this.measuredBase = null;
     this.persisted = 0;
@@ -1001,6 +984,7 @@ export class ChatSession {
     if (entry === undefined) throw new Error(`unknown checkpoint '${checkpointId}'`);
     this.messages.length = 0;
     this.messages.push(...structuredClone(entry.messages));
+    forgetReads(this.tools);
     this.measuredBase = null;
     this.persisted = this.messages.length;
     this.auto.heard({ kind: "note", text: LAPSED_NOTE });
@@ -1217,6 +1201,7 @@ export class ChatSession {
 
   /** Emit the session.compact event and persist the marker carrying the current state. */
   private commitCompaction(mode: CompactionMode, estimatedBefore: number): void {
+    forgetReads(this.tools); // file contents may have left the history
     // Signed thinking is valid only over the history that produced it.
     for (let i = this.messages.length - 1; i >= 0; i--) {
       const m = this.messages[i];
