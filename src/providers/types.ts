@@ -75,11 +75,13 @@ export class ProviderError extends Error {
   readonly retryAfterMs: number | undefined;
   /** The request did not fit the model's context window. */
   readonly overflow: boolean;
+  /** The provider's own client already sent it again; the loop does not. */
+  readonly retried: boolean;
 
   constructor(
     kind: ProviderErrorKind,
     message: string,
-    options?: { cause?: unknown; retryable?: boolean; retryAfterMs?: number | undefined; overflow?: boolean },
+    options?: { cause?: unknown; retryable?: boolean; retryAfterMs?: number | undefined; overflow?: boolean; retried?: boolean },
   ) {
     super(message, options);
     this.name = "ProviderError";
@@ -87,6 +89,7 @@ export class ProviderError extends Error {
     this.retryable = options?.retryable === true;
     this.retryAfterMs = options?.retryAfterMs;
     this.overflow = options?.overflow === true;
+    this.retried = options?.retried === true;
   }
 }
 

@@ -293,7 +293,7 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
       // The user's stop surfaces as whatever the provider throws for an aborted request.
       if (signal?.aborted === true) return settle("interrupted", "the user interrupted the model call");
       // Connection drops may be re-issued (cap 2 consecutive); typed errors surface as provider-error.
-      if (err instanceof ProviderError && err.kind === "connection" && consecutiveRetries < maxRetries) {
+      if (err instanceof ProviderError && !err.retried && err.kind === "connection" && consecutiveRetries < maxRetries) {
         consecutiveRetries++;
         continue;
       }
@@ -301,7 +301,7 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
       // Self-heal: rate-limit and server errors are transient — re-issue with linear
       // backoff (1s, then 2s) under the same consecutive cap. Authentication,
       // api, and unknown errors stay fail-closed: a bad key does not heal.
-      if (err instanceof ProviderError && (err.kind === "rate-limit" || err.retryable) && consecutiveRetries < maxRetries) {
+      if (err instanceof ProviderError && !err.retried && (err.kind === "rate-limit" || err.retryable) && consecutiveRetries < maxRetries) {
         consecutiveRetries++;
         const wait = Math.max(err.retryAfterMs ?? 0, RATE_LIMIT_BACKOFF_MS * consecutiveRetries);
         await pause(wait, signal);
@@ -685,7 +685,11 @@ async function executeToolCall(
       external: auto.isExternal(block.name),
     })
   ) {
-    const verdict = await auto.review(block.name, input);
+    const verdict = await auto.review(block.name, input, execCtx.signal);
+    if (execCtx.signal?.aborted === true) {
+      onEvent?.({ type: "tool.result", runId, tool: block.name, ok: false, at: now() });
+      return errorResult(block.id, "stopped by the user before it ran");
+    }
     if (verdict.kind === "allow") {
       ask = null;
       cleared = true;

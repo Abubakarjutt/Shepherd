@@ -126,8 +126,9 @@ export class AnthropicProvider implements Provider {
 }
 
 /**
- * Typed catch chain, most-specific-first. The SDK's built-in maxRetries
- * (default 2) handles transient retries — no custom retry loop here.
+ * Typed catch chain, most-specific-first. The SDK retries rate limits,
+ * connection failures and 5xx itself (maxRetries, default 2); those are marked
+ * `retried` so the loop does not stack its own attempts on top.
  */
 function classifyAnthropicError(err: unknown): ProviderError {
   if (err instanceof Anthropic.BadRequestError) {
@@ -137,10 +138,10 @@ function classifyAnthropicError(err: unknown): ProviderError {
     return new ProviderError("authentication", err.message, { cause: err });
   }
   if (err instanceof Anthropic.RateLimitError) {
-    return new ProviderError("rate-limit", err.message, { cause: err, retryAfterMs: retryAfterMs(err.headers?.get("retry-after")) });
+    return new ProviderError("rate-limit", err.message, { cause: err, retryAfterMs: retryAfterMs(err.headers?.get("retry-after")), retried: true });
   }
   if (err instanceof Anthropic.APIConnectionError) {
-    return new ProviderError("connection", err.message, { cause: err });
+    return new ProviderError("connection", err.message, { cause: err, retried: true });
   }
   if (err instanceof Anthropic.APIError) {
     // An overload reported inside the stream has no status.
@@ -148,6 +149,7 @@ function classifyAnthropicError(err: unknown): ProviderError {
     return new ProviderError("api", err.message, {
       cause: err,
       retryable,
+      retried: (err.status ?? 0) >= 500,
       retryAfterMs: retryAfterMs(err.headers?.get("retry-after")),
       overflow: err.status === 413 || isOverflowMessage(err.message),
     });

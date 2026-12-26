@@ -3,7 +3,7 @@
  * and the full text goes to a file the model can read back.
  */
 
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 /** Cap on any one tool result; read_file's own limit sits under it. */
@@ -12,13 +12,28 @@ export const MAX_TOOL_RESULT_CHARS = 60_000;
 /** Where full outputs go, relative to the workspace. */
 export const SPILL_DIR = ".shepherd/tool-output";
 
+/** Saved outputs are for the session that made them; a week is plenty. */
+const KEEP_MS = 7 * 24 * 60 * 60 * 1000;
+
+function expire(dir: string): void {
+  for (const file of readdirSync(dir)) {
+    if (!file.endsWith(".txt")) continue;
+    try {
+      if (Date.now() - statSync(join(dir, file)).mtimeMs > KEEP_MS) rmSync(join(dir, file));
+    } catch {
+      // gone already, or not ours to remove
+    }
+  }
+}
+
 function save(root: string, content: string): string | undefined {
   const name = `${crypto.randomUUID()}.txt`;
   try {
     const dir = join(root, SPILL_DIR);
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, ".gitignore"), "*\n");
-    writeFileSync(join(dir, name), content);
+    expire(dir);
+    writeFileSync(join(dir, name), content, { mode: 0o600 }); // commands print secrets
     return `${SPILL_DIR}/${name}`;
   } catch {
     return undefined; // a read-only workspace still gets the bounded text

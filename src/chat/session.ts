@@ -1139,6 +1139,9 @@ export class ChatSession {
       this.replaceHistory(buildReplacement(`[Compacted conversation summary]\n${summary}`, sel.tail), "summarize");
       return true;
     }
+    // A stopped summary is not a failed one: leave the history alone. True sends
+    // an overflow retry on, where the stop is seen and reported as one.
+    if (this.stopper.signal.aborted) return true;
 
     // Stage 3 — truncation backstop: no LLM, drop the oldest groups at safe
     // boundaries. Never "continue with the full history" — that was the
@@ -1181,7 +1184,12 @@ export class ChatSession {
     ];
     for (let i = 0; i < levels.length; i++) {
       try {
-        const { message } = await this.provider.step({ system: SUMMARY_PROMPT, messages: levels[i] ?? [], tools: [] });
+        const { message } = await this.provider.step({
+          system: SUMMARY_PROMPT,
+          messages: levels[i] ?? [],
+          tools: [],
+          signal: this.stopper.signal,
+        });
         this.ledger.note(this.provider.model, message.usage); // billed like any step
         const summary = message.content
           .map((b) => (b.type === "text" ? b.text : ""))
@@ -1190,6 +1198,7 @@ export class ChatSession {
         if (summary !== "") return summary;
         console.error(`chat: compaction attempt ${i + 1} returned an empty summary — retrying with a shorter transcript`);
       } catch (err) {
+        if (this.stopper.signal.aborted) return null;
         console.error(`chat: compaction attempt ${i + 1} failed (${err instanceof Error ? err.message : String(err)}) — retrying with a shorter transcript`);
       }
     }
