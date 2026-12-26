@@ -2,13 +2,15 @@ import { test, expect, afterAll } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type Anthropic from "@anthropic-ai/sdk";
+import Anthropic from "@anthropic-ai/sdk";
 import { ChatSession } from "../src/chat/session";
 import { isSignedThinking, withoutThinking } from "../src/chat/compaction";
 import { sessionsDir } from "../src/chat/persistence";
 import { ProviderError, isOverflowMessage, retryAfterMs, type ProviderStepOptions } from "../src/providers/types";
 import { OpenAICompatProvider } from "../src/providers/openai";
-import { MockProvider, mockMessage, toolUseBlock } from "./mockProvider";
+import { AnthropicProvider } from "../src/providers/anthropic";
+import { ResponsesProvider } from "../src/providers/responses";
+import { MockProvider, MockStreamClient, mockMessage, toolUseBlock } from "./mockProvider";
 
 const dirs: string[] = [];
 const fixture = (): string => {
@@ -124,4 +126,49 @@ test("a silent stream is a connection error, and a long busy one is not cut", as
   const long = await step(stream(40, 6));
   expect(JSON.stringify(long.message.content)).toContain("aaaaaa");
   await expect(step(stream(400, 1))).rejects.toMatchObject({ kind: "connection" });
+});
+
+
+test("Anthropic failures say whether to retry, how long to wait and whether the window was full", async () => {
+  const classify = async (error: unknown) => {
+    const client = new MockStreamClient();
+    client.enqueueError(error);
+    return new AnthropicProvider({ client })
+      .step({ system: "s", messages: [{ role: "user", content: "hi" }], tools: [] })
+      .then(() => undefined, (e: unknown) => e as ProviderError);
+  };
+  const api = (status: number | undefined, message: string, headers = new Headers()) =>
+    Object.assign(new Anthropic.APIError(status as number, {}, message, headers), { message });
+  expect(await classify(api(529, "busy"))).toMatchObject({ kind: "api", retryable: true, overflow: false });
+  expect(await classify(api(undefined, "overloaded_error"))).toMatchObject({ retryable: true });
+  expect(await classify(api(404, "no such model"))).toMatchObject({ retryable: false, overflow: false });
+  expect(await classify(api(413, "too large"))).toMatchObject({ overflow: true, retryable: false });
+  const full = Object.assign(new Anthropic.BadRequestError(400, {}, "x", new Headers()), { message: "prompt is too long" });
+  expect(await classify(full)).toMatchObject({
+    kind: "bad-request",
+    overflow: true,
+  });
+  expect(
+    await classify(new Anthropic.RateLimitError(429, {}, "rate", new Headers({ "retry-after": "3" }))),
+  ).toMatchObject({ kind: "rate-limit", retryAfterMs: 3000 });
+});
+
+test("Responses failures say whether to retry and whether the window was full", async () => {
+  const fail = (respond: () => Response) =>
+    new ResponsesProvider({ model: "m", baseUrl: "http://x/v1", fetchImpl: (async () => respond()) as unknown as typeof fetch })
+      .step({ system: "s", messages: [{ role: "user", content: "hi" }], tools: [] })
+      .then(() => undefined, (e: unknown) => e as ProviderError);
+  const http = (status: number, code: string, headers: Record<string, string> = {}) => () =>
+    new Response(JSON.stringify({ error: { code, message: "no" } }), { status, headers });
+  expect(await fail(http(503, "x", { "retry-after": "2" }))).toMatchObject({ retryable: true, retryAfterMs: 2000, overflow: false });
+  expect(await fail(http(400, "x"))).toMatchObject({ retryable: false, overflow: false });
+  expect(await fail(http(413, "x"))).toMatchObject({ overflow: true });
+  expect(await fail(http(400, "context_length_exceeded"))).toMatchObject({ overflow: true, retryable: false });
+  const event = (code: string) => () =>
+    new Response(`data: ${JSON.stringify({ type: "error", error: { code, message: "no" } })}\n`);
+  expect(await fail(event("server_error"))).toMatchObject({ retryable: true });
+  expect(await fail(event("invalid_prompt"))).toMatchObject({ retryable: false });
+  const broken = () =>
+    new Response(new ReadableStream({ start: (controller) => controller.error(new Error("reset")) }));
+  expect(await fail(broken)).toMatchObject({ kind: "connection" });
 });
