@@ -96,7 +96,7 @@ export class AnthropicProvider implements Provider {
       messages: withoutForeignFields(options.messages),
     };
     try {
-      const stream = this.client.beta.messages.stream(params);
+      const stream = this.client.beta.messages.stream(params, options.signal !== undefined ? { signal: options.signal } : undefined);
       // M6/C1 live display: when the caller wants deltas, drain the event
       // stream first (text deltas → onDelta, thinking deltas → onThinking;
       // JSON-input deltas stay internal); the SDK stream supports iteration

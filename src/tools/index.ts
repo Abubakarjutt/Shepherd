@@ -19,6 +19,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
 import type Anthropic from "@anthropic-ai/sdk";
 import { runCommand } from "../gates/runner";
 import { boundOutput } from "./output";
+import { FileTracker, replaceLoosely } from "./tracker";
 import { MAX_JOB_OUTPUT_CHARS, type BackgroundJobRegistry, type JobSnapshot } from "../chat/jobs";
 import { indexTools } from "../index/tools";
 import { CodeIndex } from "../index/store";
@@ -49,7 +50,8 @@ export interface ToolResult {
 export interface ToolExecutor {
   name: string;
   definition: Anthropic.Beta.BetaTool;
-  execute(input: unknown): Promise<ToolResult>;
+  /** `signal` aborts when the user stops the turn; commands honour it. */
+  execute(input: unknown, signal?: AbortSignal): Promise<ToolResult>;
   /** The directory a command tool runs in; the permission rail resolves paths against it. */
   root?: string;
 }
@@ -269,7 +271,7 @@ function readScanFile(abs: string): string | null {
 
 // ── Tools ───────────────────────────────────────────────────────────────
 
-function readFileTool(root: string): ToolExecutor {
+function readFileTool(root: string, tracker: FileTracker): ToolExecutor {
   return {
     name: "read_file",
     definition: {
@@ -302,6 +304,7 @@ function readFileTool(root: string): ToolExecutor {
       } catch {
         return { content: `file not found or unreadable: ${String(rec["path"])}`, isError: true };
       }
+      tracker.saw(path);
       const offset = intOrNull(rec, "offset");
       const limit = intOrNull(rec, "limit");
       if (rec["offset"] !== null && rec["offset"] !== undefined && offset === null) {
@@ -331,7 +334,7 @@ function readFileTool(root: string): ToolExecutor {
   };
 }
 
-function writeFileTool(root: string): ToolExecutor {
+function writeFileTool(root: string, tracker: FileTracker): ToolExecutor {
   return {
     root,
     name: "write_file",
@@ -362,18 +365,21 @@ function writeFileTool(root: string): ToolExecutor {
       } catch (err) {
         return { content: err instanceof Error ? err.message : String(err), isError: true };
       }
+      const refused = tracker.refusal(path, String(rec["path"]), true);
+      if (refused !== undefined) return { content: refused, isError: true };
       try {
         mkdirSync(dirname(path), { recursive: true });
         writeFileSync(path, content, "utf8");
       } catch (err) {
         return { content: `failed to write: ${err instanceof Error ? err.message : String(err)}`, isError: true };
       }
+      tracker.saw(path);
       return { content: `wrote ${content.length} chars to ${String(rec["path"])}` };
     },
   };
 }
 
-function editFileTool(root: string): ToolExecutor {
+function editFileTool(root: string, tracker: FileTracker): ToolExecutor {
   return {
     root,
     name: "edit_file",
@@ -419,24 +425,35 @@ function editFileTool(root: string): ToolExecutor {
       } catch {
         return { content: `file not found or unreadable: ${String(rec["path"])}`, isError: true };
       }
+      const refused = tracker.refusal(path, String(rec["path"]), false);
+      if (refused !== undefined) return { content: refused, isError: true };
       const occurrences = content.split(oldString).length - 1;
-      if (occurrences === 0) {
-        return { content: "old_string not found in the file — read it first and copy the exact text", isError: true };
-      }
       const replaceAll = rec["replace_all"] === true;
-      if (occurrences > 1 && !replaceAll) {
-        return {
-          content: `old_string occurs ${occurrences} times — provide a longer unique old_string or set replace_all: true`,
-          isError: true,
-        };
+      let updated: string | undefined;
+      let note = "";
+      if (occurrences === 0) {
+        updated = replaceLoosely(content, oldString, newString);
+        note = " — old_string differed only in trailing space or line endings";
+        if (updated === undefined) {
+          return { content: "old_string not found in the file — read it first and copy the exact text", isError: true };
+        }
+      } else {
+        if (occurrences > 1 && !replaceAll) {
+          return {
+            content: `old_string occurs ${occurrences} times — provide a longer unique old_string or set replace_all: true`,
+            isError: true,
+          };
+        }
+        updated = replaceAll ? content.split(oldString).join(newString) : content.replace(oldString, () => newString);
       }
-      const updated = replaceAll ? content.split(oldString).join(newString) : content.replace(oldString, newString);
       try {
         writeFileSync(path, updated, "utf8");
       } catch (err) {
         return { content: `failed to write: ${err instanceof Error ? err.message : String(err)}`, isError: true };
       }
-      return { content: `edited ${String(rec["path"])} (${replaceAll ? occurrences : 1} occurrence(s) replaced)` };
+      tracker.saw(path);
+      const count = replaceAll && occurrences > 0 ? occurrences : 1;
+      return { content: `edited ${String(rec["path"])} (${count} occurrence(s) replaced)${note}` };
     },
   };
 }
@@ -474,7 +491,7 @@ function runCommandTool(root: string, sandbox: SandboxConfig, jobs?: BackgroundJ
         additionalProperties: false,
       },
     },
-    async execute(input: unknown) {
+    async execute(input: unknown, signal?: AbortSignal) {
       const rec = input as Record<string, unknown>;
       const command = rec["command"];
       if (typeof command !== "string" || command.trim() === "") {
@@ -511,17 +528,20 @@ function runCommandTool(root: string, sandbox: SandboxConfig, jobs?: BackgroundJ
       }
       const sandboxTimeout = sandbox.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS;
       const timeoutMs = Math.min(requested ?? DEFAULT_COMMAND_TIMEOUT_MS, sandboxTimeout);
-      const res = await runCommand(command, { sandbox, timeoutMs, cwd: root });
+      const res = await runCommand(command, { sandbox, timeoutMs, cwd: root, ...(signal !== undefined ? { signal } : {}) });
       if (!res.ok) {
         return { content: `command runner failed: ${res.error ?? "unknown error"}`, isError: true };
       }
       // res.output keeps only the end; the full streams are bounded here.
       const output = [res.stdout, res.stderr].filter((s) => s !== "").join("\n");
-      const status = res.timedOut
-        ? `command timed out after ${timeoutMs}ms`
-        : `exit code: ${res.exitCode ?? "unknown"}`;
+      const stopped = signal?.aborted === true;
+      const status = stopped
+        ? "stopped by the user before it finished"
+        : res.timedOut
+          ? `command timed out after ${timeoutMs}ms`
+          : `exit code: ${res.exitCode ?? "unknown"}`;
       const content = boundOutput(output === "" && res.timedOut ? status : `${status}\n${output}`, MAX_COMMAND_OUTPUT_CHARS, root);
-      return res.timedOut ? { content, isError: true } : { content };
+      return res.timedOut || stopped ? { content, isError: true } : { content };
     },
   };
 }
@@ -572,7 +592,7 @@ function jobsTool(jobs: BackgroundJobRegistry): ToolExecutor {
         additionalProperties: false,
       },
     },
-    async execute(input: unknown) {
+    async execute(input: unknown, signal?: AbortSignal) {
       const rec = input as Record<string, unknown>;
       const rawAction = rec["action"];
       if (rawAction !== undefined && rawAction !== null && typeof rawAction !== "string") {
@@ -1054,10 +1074,11 @@ export function workspaceTools(options: WorkspaceToolsOptions): ToolExecutor[] {
   // One CodeIndex per workspace, shared by grep (group_by_symbol) and the four
   // index tools — a single lazy refresh serves every index-backed tool.
   const codeIndex = new CodeIndex(root);
+  const tracker = new FileTracker();
   return [
-    readFileTool(root),
-    writeFileTool(root),
-    editFileTool(root),
+    readFileTool(root, tracker),
+    writeFileTool(root, tracker),
+    editFileTool(root, tracker),
     globTool(root),
     grepTool(root, codeIndex),
     ...indexTools(root, codeIndex),

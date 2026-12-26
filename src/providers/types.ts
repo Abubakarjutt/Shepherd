@@ -23,7 +23,7 @@ export interface FinalMessageStream {
 export interface StreamMessagesClient {
   beta: {
     messages: {
-      stream(params: Anthropic.Beta.MessageCreateParamsStreaming): FinalMessageStream;
+      stream(params: Anthropic.Beta.MessageCreateParamsStreaming, options?: { signal?: AbortSignal }): FinalMessageStream;
     };
   };
 }
@@ -49,6 +49,8 @@ export interface ProviderStepOptions {
    * must behave identically without it.
    */
   onThinking?: (text: string) => void;
+  /** Aborts the request: the user stopped the turn. */
+  signal?: AbortSignal;
 }
 
 export interface ProviderStepResult {
