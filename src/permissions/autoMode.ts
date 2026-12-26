@@ -233,9 +233,9 @@ export class AutoMode {
   }
 
   /** `block` goes back to the agent; `ask` goes to the person. */
-  async review(tool: string, input: unknown): Promise<{ kind: "allow" } | { kind: "block" | "ask"; reason: string }> {
+  async review(tool: string, input: unknown, signal?: AbortSignal): Promise<{ kind: "allow" } | { kind: "block" | "ask"; reason: string }> {
     if (this.tripped) return { kind: "ask", reason: "auto mode is paused after repeated blocks" };
-    const verdict = await this.classify(tool, input);
+    const verdict = await this.classify(tool, input, signal);
     if (verdict.kind === "allow") {
       this.consecutive = 0;
       return verdict;
@@ -294,7 +294,7 @@ export class AutoMode {
     );
   }
 
-  async classify(tool: string, input: unknown): Promise<Verdict> {
+  async classify(tool: string, input: unknown, signal?: AbortSignal): Promise<Verdict> {
     const action = JSON.stringify({ action: tool, input }) ?? "";
     if (action.length > MAX_ACTION_CHARS) return { kind: "unavailable", reason: "the action is too long to check" };
     const record = this.record();
@@ -309,6 +309,7 @@ export class AutoMode {
           system,
           messages: [{ role: "user", content: [{ type: "text", text: context }, { type: "text", text: instruction }] }],
           tools: [],
+          ...(signal !== undefined ? { signal } : {}),
         });
         this.options.onUsage?.(provider.model, message.usage);
         if (message.stop_reason !== "end_turn" && message.stop_reason !== "stop_sequence") {

@@ -801,7 +801,7 @@ itself the same way.
 ## What a turn survives
 
 - A full context window: the chat trims the history and sends the step again, once.
-- Rate limits, overloaded and server errors, dropped connections: re-sent up to twice, waiting as long as `retry-after` asks (at most 60 s).
+- Rate limits, overloaded and server errors, dropped connections: re-sent up to twice, waiting as long as `retry-after` asks (at most 60 s). With Anthropic the SDK does this itself, and the loop adds no attempts for what it already retried.
 - Slow streams: an OpenAI-compatible stream is cut off after 10 minutes of silence, however long it has run.
 - A crash: a persisted chat writes each step to the session log as it happens.
 
@@ -810,7 +810,7 @@ itself the same way.
 - `write_file` will not overwrite a file the session has not read, and no write or edit lands on a file that changed since it was read.
 - An `old_string` that differs only in trailing space or line endings still applies, when it matches one place.
 - With `lspServers` configured, an edit's result lists the errors now in that file.
-- Esc cancels the model request in flight and kills the running foreground command. Subagents finish their current step first.
+- Esc cancels the model request in flight and kills the running foreground command. That includes subagents, history summaries and the auto-mode check; MCP, web and hook calls in flight finish first.
 
 ## CI usage
 

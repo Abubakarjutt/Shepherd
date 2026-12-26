@@ -17,6 +17,7 @@
  * stays local, keeping the parent's context economical.
  */
 
+import { clearStaleToolResults, isSignedThinking, withoutThinking } from "../chat/compaction";
 import type { AutoMode } from "../permissions/autoMode";
 import type Anthropic from "@anthropic-ai/sdk";
 import type {
@@ -174,6 +175,19 @@ export function parseVerifyVerdict(report: string): VerifyVerdict {
   return /^VERDICT:\s*PASS\b/i.test(line.trim()) ? "PASS" : "FAIL";
 }
 
+/** The child's window is full: drop old tool results, and the thinking signed over them. */
+function clearForOverflow(messages: Anthropic.Beta.BetaMessageParam[]): boolean {
+  if (clearStaleToolResults(messages, { keepTokens: 0 }) === 0) return false;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i];
+    if (message === undefined) continue;
+    const kept = withoutThinking(message, isSignedThinking);
+    if (kept === null) messages.splice(i, 1);
+    else messages[i] = kept;
+  }
+  return true;
+}
+
 export function createTaskTool(options: TaskToolOptions): TaskToolHandle {
   const cap = options.fanOutCap ?? MAX_FANOUT_PER_TURN;
   /** Delegations used THIS turn — reset by beginTurn() at each send(). */
@@ -201,7 +215,7 @@ export function createTaskTool(options: TaskToolOptions): TaskToolHandle {
         additionalProperties: false,
       },
     },
-    async execute(input: unknown) {
+    async execute(input: unknown, signal?: AbortSignal) {
       const rec = input as Record<string, unknown>;
       const description = rec["description"];
       const prompt = rec["prompt"];
@@ -234,6 +248,8 @@ export function createTaskTool(options: TaskToolOptions): TaskToolHandle {
         runId: options.runId,
         sessionId: options.sessionId,
         ...(options.onEvent !== undefined ? { onEvent: options.onEvent } : {}),
+        ...(signal !== undefined ? { signal, interrupted: () => signal.aborted } : {}),
+        onOverflow: async () => clearForOverflow(childMessages),
         interactive: options.approval !== undefined,
         permissionMode: options.getMode(),
         ...(options.autoMode !== undefined ? { autoMode: options.autoMode } : {}),
