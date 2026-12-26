@@ -106,6 +106,8 @@ export interface ChatSessionOptions {
   turnTimeoutMs?: number;
   /** The project's own check commands, on top of the usual test runners. */
   checkCommands?: readonly string[];
+  /** Run `checkCommands` before a turn that changed code may finish. */
+  verify?: boolean;
   /** auto mode: the user's own settings and classifier; unset = judge with the session's model. */
   autoMode?: { settings?: AutoModeConfig | undefined; classifier?: (() => Provider) | undefined };
   /**
@@ -263,6 +265,7 @@ export class ChatSession {
   /** Total time spent waiting for the person's answers. */
   private waitedMs = 0;
   private readonly checkCommands: readonly string[];
+  private readonly verify: boolean;
   /** What this turn edited and checked. */
   private watch = new CheckWatch();
   /** auto mode's record and judge — kept in every mode, so switching to it mid-session works. */
@@ -441,6 +444,7 @@ export class ChatSession {
     this.currentMode = options.permissionMode ?? "default";
     this.turnTimeoutMs = options.turnTimeoutMs ?? CHAT_GUARD_CONFIG.wallClockTimeoutMs;
     this.checkCommands = options.checkCommands ?? [];
+    this.verify = options.verify === true;
     this.notify = options.notify;
     // C11: when a notifier is present, the approval seam is wrapped so
     // approval-needed fires BEFORE the prompt is presented. The wrapped seam is
@@ -770,7 +774,7 @@ export class ChatSession {
         console.error(`chat: checkpoint capture failed (${err instanceof Error ? err.message : String(err)})`);
       }
     }
-    this.watch = new CheckWatch(this.checkCommands);
+    this.watch = new CheckWatch(this.checkCommands, this.cwd);
     const startIdx = this.messages.length;
     this.persisted = startIdx;
     this.messages.push({
@@ -850,6 +854,7 @@ export class ChatSession {
         this.flush();
       },
       onOverflow: () => this.maybeCompact(true),
+      ...(this.verify ? { pendingChecks: () => (this.watch.notice() === undefined ? [] : this.checkCommands) } : {}),
       // Tool hooks run under the session's sandbox — local, no network —
       // with cwd baked in at construction (the same config the task tool
       // forwards to subagent delegates).
@@ -897,7 +902,7 @@ export class ChatSession {
         this.notifySafe({ event: "turn-complete", status: result.status });
       }
       const unchecked = this.watch.notice();
-      if (unchecked !== undefined) result = { ...result, unchecked };
+      if (unchecked !== undefined) result = { ...result, unchecked, ...(this.watch.lastFailed ? { checksFailed: true } : {}) };
       return result;
     } finally {
       // Steering drained during this turn was part of it: only a later drain dedups.

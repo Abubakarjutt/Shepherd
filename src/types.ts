@@ -568,7 +568,7 @@ export interface ShepherdConfig {
   permissions: PermissionRule[];
   autoMode?: AutoModeConfig;
   /** Interactive chat settings. */
-  chat?: { turnTimeoutMs?: number };
+  chat?: { turnTimeoutMs?: number; verify?: boolean };
   fixLoop: FixLoopConfig;
   /** Autonomous runner bounds (`shepherd task "<goal>"`) — always present, defaults filled by defaultConfig(). */
   task: TaskConfig;

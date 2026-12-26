@@ -861,9 +861,13 @@ export function validateConfig(raw: Record<string, unknown>, path = "<config>"):
   if (raw.chat !== undefined) {
     const at = `${path}:chat`;
     const rec = asMapping(raw.chat, at);
-    assertKeys(rec, new Set(["turnTimeoutMs"]), at);
+    assertKeys(rec, new Set(["turnTimeoutMs", "verify"]), at);
     const turnTimeoutMs = optNumber(rec, "turnTimeoutMs", at);
     config.chat = turnTimeoutMs !== undefined ? { turnTimeoutMs } : {};
+    if (rec["verify"] !== undefined) {
+      if (typeof rec["verify"] !== "boolean") throw new Error(`${at}.verify must be true or false`);
+      config.chat.verify = rec["verify"];
+    }
   }
 
   // permissions (ordered, last-match-wins — OpenCode semantics; rails in parsePermissionRules)
