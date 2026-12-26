@@ -1,0 +1,4 @@
+{
+  "ignoreExportsUsedInFile": true,
+  "ignoreDependencies": ["@vscode/tree-sitter-wasm", "bun-types"]
+}

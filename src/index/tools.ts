@@ -10,7 +10,6 @@
  * session, so constructing the toolset never does I/O.
  */
 
-import type Anthropic from "@anthropic-ai/sdk";
 import type { ToolExecutor, ToolResult } from "../tools/index";
 import { CodeIndex } from "./store";
 import { findCode, fileApi, traceCalls, repoMap, estimateTokens } from "./query";
@@ -293,6 +292,3 @@ export function indexTools(root: string, shared?: CodeIndex): ToolExecutor[] {
   const doc: GetDoc = () => index.getDoc();
   return [findCodeTool(ensure, doc), fileApiTool(ensure, doc), traceCallsTool(ensure, doc), repoMapTool(ensure, doc)];
 }
-
-// Re-export the BetaTool type usage so TS knows the definition shape matches.
-export type { Anthropic };

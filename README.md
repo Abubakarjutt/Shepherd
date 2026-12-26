@@ -53,7 +53,7 @@ git clone https://github.com/Abubakarjutt/Shepherd.git && cd Shepherd
 bun install
 ```
 
-Checks for a change to Shepherd itself: `bun run typecheck` (also rejects unused locals and parameters), `bun run lint` and `bun run test`.
+Checks for a change to Shepherd itself: `bun run typecheck` (also rejects unused locals and parameters), `bun run lint` (the gate runs it too), `bun run deadcode` (unused files, exports and dependencies) and `bun run test`.
 
 ## Quickstart
 
