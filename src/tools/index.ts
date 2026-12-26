@@ -18,6 +18,7 @@ import type { Dirent, Stats } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type Anthropic from "@anthropic-ai/sdk";
 import { runCommand } from "../gates/runner";
+import { boundOutput } from "./output";
 import { MAX_JOB_OUTPUT_CHARS, type BackgroundJobRegistry, type JobSnapshot } from "../chat/jobs";
 import { indexTools } from "../index/tools";
 import { CodeIndex } from "../index/store";
@@ -514,14 +515,13 @@ function runCommandTool(root: string, sandbox: SandboxConfig, jobs?: BackgroundJ
       if (!res.ok) {
         return { content: `command runner failed: ${res.error ?? "unknown error"}`, isError: true };
       }
-      if (res.timedOut) {
-        return { content: `command timed out after ${timeoutMs}ms`, isError: true };
-      }
-      let text = `exit code: ${res.exitCode ?? "unknown"}\n${res.output}`;
-      if (text.length > MAX_COMMAND_OUTPUT_CHARS) {
-        text = `[output truncated] exit code: ${res.exitCode ?? "unknown"}\n${text.slice(-MAX_COMMAND_OUTPUT_CHARS)}`;
-      }
-      return { content: text };
+      // res.output keeps only the end; the full streams are bounded here.
+      const output = [res.stdout, res.stderr].filter((s) => s !== "").join("\n");
+      const status = res.timedOut
+        ? `command timed out after ${timeoutMs}ms`
+        : `exit code: ${res.exitCode ?? "unknown"}`;
+      const content = boundOutput(output === "" && res.timedOut ? status : `${status}\n${output}`, MAX_COMMAND_OUTPUT_CHARS, root);
+      return res.timedOut ? { content, isError: true } : { content };
     },
   };
 }
