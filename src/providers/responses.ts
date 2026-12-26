@@ -8,7 +8,7 @@
 
 import type Anthropic from "@anthropic-ai/sdk";
 import type { Provider, ProviderStepOptions, ProviderStepResult, ProviderErrorKind } from "./types";
-import { ProviderError } from "./types";
+import { ProviderError, isOverflowMessage, retryAfterMs } from "./types";
 import { DEFAULT_MAX_TOKENS } from "./openai";
 
 const REQUEST_TIMEOUT_MS = 600_000;
@@ -148,7 +148,7 @@ function toMessage(items: Item[], response: Item, model: string): Anthropic.Beta
   } as unknown as Anthropic.Beta.BetaMessage;
 }
 
-function failure(code: string, message: string, status?: number): ProviderError {
+function failure(code: string, message: string, status?: number, after?: string | null): ProviderError {
   const kind: ProviderErrorKind =
     status === 401 || status === 403
       ? "authentication"
@@ -160,7 +160,11 @@ function failure(code: string, message: string, status?: number): ProviderError 
             ? "api"
             : "unknown";
   const hint = code.startsWith("subscription_sharing") ? " — see chatgpt.com/settings/usage" : "";
-  return new ProviderError(kind, `responses provider: ${status !== undefined ? `HTTP ${status} ` : ""}${code}: ${message}${hint}`);
+  return new ProviderError(kind, `responses provider: ${status !== undefined ? `HTTP ${status} ` : ""}${code}: ${message}${hint}`, {
+    retryable: (status ?? 0) >= 500 || /overloaded|server_error/.test(code),
+    retryAfterMs: retryAfterMs(after),
+    overflow: status === 413 || isOverflowMessage(`${code} ${message}`),
+  });
 }
 
 export class ResponsesProvider implements Provider {
@@ -174,7 +178,7 @@ export class ResponsesProvider implements Provider {
     this.options = options;
   }
 
-  private async post(body: string, token: string | undefined): Promise<Response> {
+  private async post(body: string, token: string | undefined, signal: AbortSignal): Promise<Response> {
     try {
       return await (this.options.fetchImpl ?? fetch)(`${this.options.baseUrl.replace(/\/+$/, "")}/responses`, {
         method: "POST",
@@ -183,7 +187,7 @@ export class ResponsesProvider implements Provider {
           ...(token !== undefined ? { authorization: `Bearer ${token}` } : {}),
         },
         body,
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        signal,
       });
     } catch (err) {
       throw new ProviderError("connection", `responses provider: connection failed — ${err instanceof Error ? err.message : String(err)}`, { cause: err });
@@ -207,10 +211,18 @@ export class ResponsesProvider implements Provider {
     });
 
     let bearer = subscription ? await token() : apiKey;
-    let res = await this.post(body, bearer);
+    // A stream may run long; only silence ends it.
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const heard = (): void => {
+      clearTimeout(timer);
+      timer = setTimeout(() => controller.abort(new DOMException("no data from the server", "TimeoutError")), REQUEST_TIMEOUT_MS);
+    };
+    heard();
+    let res = await this.post(body, bearer, controller.signal);
     if (res.status === 401 && subscription) {
       bearer = await token(bearer);
-      res = await this.post(body, bearer);
+      res = await this.post(body, bearer, controller.signal);
     }
     if (!res.ok) {
       const text = await res.text().catch(() => "");
@@ -220,7 +232,7 @@ export class ResponsesProvider implements Provider {
       } catch {
         // not JSON: the status and the start of the body say what there is to say
       }
-      throw failure(error.code ?? "error", error.message ?? text.slice(0, 300), res.status);
+      throw failure(error.code ?? "error", error.message ?? text.slice(0, 300), res.status, res.headers.get("retry-after"));
     }
     if (res.body === null) throw new ProviderError("api", "responses provider: the response has no body");
 
@@ -248,11 +260,19 @@ export class ResponsesProvider implements Provider {
     };
     const decoder = new TextDecoder();
     let buffer = "";
-    for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
-      buffer += decoder.decode(chunk, { stream: true });
-      const lines = buffer.split("\n");
-      buffer = lines.pop() ?? "";
-      lines.forEach(take);
+    try {
+      for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
+        heard();
+        buffer += decoder.decode(chunk, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop() ?? "";
+        lines.forEach(take);
+      }
+    } catch (err) {
+      if (err instanceof ProviderError) throw err;
+      throw new ProviderError("connection", `responses provider: the stream broke — ${err instanceof Error ? err.message : String(err)}`, { cause: err });
+    } finally {
+      clearTimeout(timer);
     }
     take(buffer + decoder.decode());
     if (finished === undefined) {

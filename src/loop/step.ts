@@ -125,6 +125,8 @@ export interface AgentTurnOptions {
   onExecuted?: (tool: string, input: unknown, content: string, isError: boolean) => void;
   /** Measured context tokens: provider-reported usage (input + cache tokens) after each step. */
   onUsage?: (usage: Anthropic.Beta.BetaUsage, info?: { discarded: boolean }) => void;
+  /** The request did not fit: trim the history and return true to send the step again. */
+  onOverflow?: () => Promise<boolean>;
   /** Mid-turn compaction seam: runs between loop iterations, after tool results are appended. */
   onContextPressure?: () => Promise<void>;
 }
@@ -172,7 +174,7 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
   const {
     provider, system, messages, tools, permissions, guards, runId, sessionId, onEvent,
     interactive, permissionMode, autoMode, approval, onDelta, onThinking, interrupted, takeSteering, planApproved,
-    toolHooks, toolPolicy, stopHooks, onUsage, onContextPressure, onExecuted,
+    toolHooks, toolPolicy, stopHooks, onUsage, onContextPressure, onOverflow, onExecuted,
   } = options;
   const maxRetries = options.maxConsecutiveRetries ?? 2;
   const toolDefs: Anthropic.Beta.BetaTool[] = tools.map((t) => t.definition);
@@ -180,6 +182,13 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
   let steps = 0;
   let toolCalls = 0;
   let consecutiveRetries = 0;
+  /** The current step was already trimmed and re-sent. */
+  let trimmed = false;
+  const trimAndRetry = async (): Promise<boolean> => {
+    if (trimmed || onOverflow === undefined) return false;
+    trimmed = true;
+    return onOverflow();
+  };
   let turnTokens = 0;
   const replyParts: string[] = [];
   /** Append an assistant turn AND accumulate its text blocks for replyText. */
@@ -276,12 +285,14 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
         consecutiveRetries++;
         continue;
       }
-      // Self-heal: rate-limit errors are transient — re-issue with linear
+      if (err instanceof ProviderError && err.overflow && (await trimAndRetry())) continue;
+      // Self-heal: rate-limit and server errors are transient — re-issue with linear
       // backoff (1s, then 2s) under the same consecutive cap. Authentication,
       // api, and unknown errors stay fail-closed: a bad key does not heal.
-      if (err instanceof ProviderError && err.kind === "rate-limit" && consecutiveRetries < maxRetries) {
+      if (err instanceof ProviderError && (err.kind === "rate-limit" || err.retryable) && consecutiveRetries < maxRetries) {
         consecutiveRetries++;
-        await new Promise((resolve) => setTimeout(resolve, RATE_LIMIT_BACKOFF_MS * consecutiveRetries));
+        const wait = Math.max(err.retryAfterMs ?? 0, RATE_LIMIT_BACKOFF_MS * consecutiveRetries);
+        await new Promise((resolve) => setTimeout(resolve, wait));
         continue;
       }
       const kind = err instanceof ProviderError ? err.kind : "unknown";
@@ -302,6 +313,10 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
     const toolUses = message.content.filter(
       (b): b is Anthropic.Beta.BetaToolUseBlock => b.type === "tool_use",
     );
+
+    // The reply was cut off by the window itself: trim, and ask again without it.
+    if ((message.stop_reason as string) === "model_context_window_exceeded" && (await trimAndRetry())) continue;
+    trimmed = false;
 
     switch (message.stop_reason) {
       case "refusal":

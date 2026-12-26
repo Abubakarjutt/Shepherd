@@ -79,7 +79,8 @@ import {
   CLEAR_START_FRACTION,
   estimateTokens,
   groupStarts,
-  isThinkingBlock,
+  isSignedThinking,
+  withoutThinking,
   mergeTranscript,
   removeToolOutputs,
   selectTail,
@@ -324,11 +325,10 @@ export class ChatSession {
    */
   private measuredBase: { measured: number; estimated: number } | null = null;
   /**
-   * Index from which send() persists: compaction commits set this to the
-   * replacement length, so the finally-block never re-persists messages the
-   * compaction marker already carries (or the verbatim tail it kept).
+   * How many leading messages the session log already holds. A compaction
+   * marker carries the whole history, so it moves this to the end.
    */
-  private persistFrom = 0;
+  private persisted = 0;
   /** C1: set when the user requests an interrupt (TUI Esc); cleared at each send(). */
   private interruptRequested = false;
   /** C1: texts typed mid-turn, queued for injection as steering at the next loop boundary. */
@@ -766,6 +766,7 @@ export class ChatSession {
     }
     this.watch = new CheckWatch(this.checkCommands);
     const startIdx = this.messages.length;
+    this.persisted = startIdx;
     this.messages.push({
       role: "user",
       // Images ride ahead of the text; with no attachments the content stays
@@ -780,11 +781,8 @@ export class ChatSession {
 
     // Compaction pipeline BEFORE the provider call: clear stale tool outputs,
     // summarize past the threshold with a verbatim tail, truncate as backstop.
-    // A compaction REPLACES the history in place — startIdx then points into a
-    // stale array layout, so the finally-block persists from persistFrom
-    // (the marker carries everything before it) whenever this send compacted,
-    // before the turn OR between loop iterations.
-    let historyReplaced = await this.maybeCompact();
+    await this.maybeCompact();
+    this.flush();
 
     const guards = new LoopGuards({ ...CHAT_GUARD_CONFIG, wallClockTimeoutMs: this.turnTimeoutMs }, Date.now(), {
       waited: () => this.waitedMs,
@@ -840,8 +838,10 @@ export class ChatSession {
       // appended — a long turn can't overflow the window mid-flight.
       // maybeCompact never throws, so the loop is never killed by compaction.
       onContextPressure: async () => {
-        historyReplaced = (await this.maybeCompact()) || historyReplaced;
+        await this.maybeCompact();
+        this.flush();
       },
+      onOverflow: () => this.maybeCompact(true),
       // Tool hooks run under the session's sandbox — local, no network —
       // with cwd baked in at construction (the same config the task tool
       // forwards to subagent delegates).
@@ -894,18 +894,12 @@ export class ChatSession {
     } finally {
       // Steering drained during this turn was part of it: only a later drain dedups.
       this.drained = "";
-      // Portability: thinking blocks never survive into stored/resumable history.
+      // What the turn added since the last step; thinking is not written.
+      this.flush();
+      // Portability: thinking blocks never survive into resumable history.
       this.stripThinking();
-      // Persistence: everything this send() added (user message + turn history).
-      // When this send compacted, the replacement REPLACED the array in place —
-      // startIdx is then stale, and the compaction marker already carries the
-      // state up to persistFrom, so persist only what came after the replacement.
       if (this.persist) {
         try {
-          const from = historyReplaced ? this.persistFrom : startIdx;
-          for (const m of this.messages.slice(from)) {
-            appendSessionEvent(this.cwd, this._sessionId, { type: "message", message: m, at: now() });
-          }
           // turn-end-events: every settled turn leaves a marker (status + reason),
           // so a stalled turn is diagnosable from the log alone — including
           // "interrupted" and silent empty completions. Best-effort: the same
@@ -925,12 +919,26 @@ export class ChatSession {
     }
   }
 
+  /** Write what the log does not hold yet, so a crash loses at most the step in progress. */
+  private flush(): void {
+    if (!this.persist) return;
+    try {
+      for (const m of this.messages.slice(this.persisted)) {
+        const stored = withoutThinking(m);
+        if (stored !== null) appendSessionEvent(this.cwd, this._sessionId, { type: "message", message: stored, at: now() });
+        this.persisted++;
+      }
+    } catch (err) {
+      console.error(`chat: failed to persist messages (${err instanceof Error ? err.message : String(err)})`);
+    }
+  }
+
   /** Start a new conversation (session/run identity is kept for event attribution). */
   reset(): void {
     this.messages.length = 0;
     this.auto.clear();
     this.measuredBase = null;
-    this.persistFrom = 0;
+    this.persisted = 0;
     this.todoClear?.(); // the checklist belonged to the cleared conversation
     // C7 (R7): the checkpoints belonged to the cleared conversation too.
     this.checkpointStore?.clear();
@@ -968,7 +976,7 @@ export class ChatSession {
     this.messages.length = 0;
     this.messages.push(...structuredClone(entry.messages));
     this.measuredBase = null;
-    this.persistFrom = this.messages.length;
+    this.persisted = this.messages.length;
     this.auto.heard({ kind: "note", text: LAPSED_NOTE });
     this.todoClear?.(); // the checklist belonged to the rewound-away turns
     if (this.persist) {
@@ -1076,15 +1084,16 @@ export class ChatSession {
    * call and between loop iterations (mid-turn), so a long turn can't
    * overflow the window mid-flight.
    */
-  private async maybeCompact(): Promise<boolean> {
+  private async maybeCompact(overflowed = false): Promise<boolean> {
     if (this.messages.length < 2) return false;
-    if (this.contextTokens() < CLEAR_START_FRACTION * this.contextWindow) return false;
+    // The server says it does not fit, whatever our count says.
+    if (!overflowed && this.contextTokens() < CLEAR_START_FRACTION * this.contextWindow) return false;
 
     // Stage 1 — clearing: free of inference, but each pass breaks the server's
     // prompt cache, so it runs only when it frees a real share of the window,
     // or when there is no room left to wait.
     const beforeClear = this.contextTokens();
-    const full = beforeClear >= SUMMARIZE_THRESHOLD_FRACTION * this.contextWindow;
+    const full = overflowed || beforeClear >= SUMMARIZE_THRESHOLD_FRACTION * this.contextWindow;
     // With no room left, only the newest few are kept.
     const keepTokens = full ? 0 : keepResultTokens(this.contextWindow);
     const worthIt = full || reclaimableTokens(this.messages, keepTokens) >= CLEAR_MIN_FRACTION * this.contextWindow;
@@ -1092,13 +1101,13 @@ export class ChatSession {
     if (cleared > 0) {
       this.measuredBase = null; // history contents changed → measured prompt size is stale
       this.commitCompaction("clear", beforeClear);
-      if (this.contextTokens() < SUMMARIZE_THRESHOLD_FRACTION * this.contextWindow) return true;
+      if (!overflowed && this.contextTokens() < SUMMARIZE_THRESHOLD_FRACTION * this.contextWindow) return true;
     }
-    if (this.contextTokens() < SUMMARIZE_THRESHOLD_FRACTION * this.contextWindow) return false;
+    if (!overflowed && this.contextTokens() < SUMMARIZE_THRESHOLD_FRACTION * this.contextWindow) return false;
 
     // Stage 2 — summarization with a verbatim tail; ladder on failure.
     const sel = this.tailSelection();
-    if (sel === null) return false; // single group / too short — nothing summarizable
+    if (sel === null) return cleared > 0; // single group / too short — nothing summarizable
     const summary = await this.summarizeWithLadder(this.messages.slice(0, sel.cutIndex));
     if (summary !== null) {
       this.replaceHistory(buildReplacement(`[Compacted conversation summary]\n${summary}`, sel.tail), "summarize");
@@ -1167,12 +1176,22 @@ export class ChatSession {
     this.messages.length = 0;
     this.messages.push(...replacement);
     this.measuredBase = null; // replacement state is new — the measured baseline no longer describes it
-    this.persistFrom = this.messages.length;
+    this.persisted = this.messages.length;
     this.commitCompaction(mode, before);
   }
 
   /** Emit the session.compact event and persist the marker carrying the current state. */
   private commitCompaction(mode: CompactionMode, estimatedBefore: number): void {
+    // Signed thinking is valid only over the history that produced it.
+    for (let i = this.messages.length - 1; i >= 0; i--) {
+      const m = this.messages[i];
+      if (m === undefined) continue;
+      const kept = withoutThinking(m, isSignedThinking);
+      if (kept === null) this.messages.splice(i, 1);
+      else this.messages[i] = kept;
+    }
+    // The marker below holds everything.
+    this.persisted = this.messages.length;
     const estimatedAfter = estimateTokens(this.messages);
     this.onEvent?.({
       type: "session.compact",
@@ -1187,7 +1206,7 @@ export class ChatSession {
       try {
         appendSessionEvent(this.cwd, this._sessionId, {
           type: "session.compact",
-          messages: [...this.messages],
+          messages: this.messages.flatMap((m) => withoutThinking(m) ?? []),
           mode,
           at: now(),
         });
@@ -1206,14 +1225,11 @@ export class ChatSession {
   private stripThinking(): void {
     for (let i = this.messages.length - 1; i >= 0; i--) {
       const m = this.messages[i];
-      if (m?.role !== "assistant") continue;
-      const content = m.content;
-      if (typeof content === "string") continue;
-      if (!content.some(isThinkingBlock)) continue;
-      const filtered = content.filter((b) => !isThinkingBlock(b));
-      // The API rejects an empty assistant message, so one with nothing left goes.
-      if (filtered.length > 0) m.content = filtered;
-      else this.messages.splice(i, 1);
+      if (m === undefined) continue;
+      const kept = withoutThinking(m);
+      if (kept === null) this.messages.splice(i, 1);
+      else this.messages[i] = kept;
     }
   }
+
 }

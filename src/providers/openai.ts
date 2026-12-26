@@ -21,7 +21,7 @@
 
 import type Anthropic from "@anthropic-ai/sdk";
 import type { Provider, ProviderStepOptions, ProviderStepResult } from "./types";
-import { ProviderError } from "./types";
+import { ProviderError, isOverflowMessage, retryAfterMs } from "./types";
 import type { ProviderErrorKind } from "./types";
 
 /** Default output cap per step. Generous for verdict JSON / tool calls;
@@ -629,7 +629,11 @@ async function classifyHttpError(res: Response): Promise<ProviderError> {
           : res.status >= 500
             ? "api"
             : "unknown";
-  return new ProviderError(kind, `openai provider: HTTP ${res.status}${detail}`);
+  return new ProviderError(kind, `openai provider: HTTP ${res.status}${detail}`, {
+    retryable: res.status >= 500,
+    retryAfterMs: retryAfterMs(res.headers.get("retry-after")),
+    overflow: res.status === 413 || isOverflowMessage(detail),
+  });
 }
 
 function classifyNetworkError(e: unknown, timeoutMs: number): ProviderError {
@@ -656,6 +660,18 @@ function classifyNetworkError(e: unknown, timeoutMs: number): ProviderError {
   return new ProviderError("connection", `openai provider: connection failed — ${message}`, {
     cause: e,
   });
+}
+
+/** An abort signal that fires after `ms` without `heard()`. */
+function idleSignal(ms: number): { signal: AbortSignal; heard: () => void; done: () => void } {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout>;
+  const heard = (): void => {
+    clearTimeout(timer);
+    timer = setTimeout(() => controller.abort(new DOMException("no data from the server", "TimeoutError")), ms);
+  };
+  heard();
+  return { signal: controller.signal, heard, done: () => clearTimeout(timer) };
 }
 
 // ── Provider ───────────────────────────────────────────────────────────
@@ -696,7 +712,7 @@ export class OpenAICompatProvider implements Provider {
   }
 
   /** Shared POST: one chat/completions request, streaming params optional. */
-  private async post(options: ProviderStepOptions, streaming: boolean): Promise<Response> {
+  private async post(options: ProviderStepOptions, streaming: boolean, signal?: AbortSignal): Promise<Response> {
     const request: Record<string, unknown> = {
       model: this.model,
       messages: toOpenAIMessages(options.system, options.messages, this.dialect),
@@ -714,7 +730,7 @@ export class OpenAICompatProvider implements Provider {
         method: "POST",
         headers,
         body: JSON.stringify(request),
-        signal: AbortSignal.timeout(this.requestTimeoutMs),
+        signal: signal ?? AbortSignal.timeout(this.requestTimeoutMs),
       });
     } catch (e) {
       throw classifyNetworkError(e, this.requestTimeoutMs);
@@ -746,7 +762,9 @@ export class OpenAICompatProvider implements Provider {
     if (onDelta === undefined) {
       throw new ProviderError("api", "openai provider: internal error — stepStreaming called without onDelta");
     }
-    let res = await this.post(options, true);
+    // A stream may run long; only silence ends it.
+    const idle = idleSignal(this.requestTimeoutMs);
+    let res = await this.post(options, true, idle.signal);
     if (!res.ok) {
       if (res.status === 400 || res.status === 422) return this.stepPlain(options);
       throw await classifyHttpError(res);
@@ -767,14 +785,22 @@ export class OpenAICompatProvider implements Provider {
     let buffer = "";
     // NDJSON-style SSE: split on newlines, keep the partial tail for the next
     // chunk (a single `data:` line can straddle any chunk boundary).
-    for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
-      buffer += decoder.decode(chunk, { stream: true });
-      let newline = buffer.indexOf("\n");
-      while (newline !== -1) {
-        ingestSseLine(buffer.slice(0, newline), acc, onDelta, options.onThinking);
-        buffer = buffer.slice(newline + 1);
-        newline = buffer.indexOf("\n");
+    try {
+      for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
+        idle.heard();
+        buffer += decoder.decode(chunk, { stream: true });
+        let newline = buffer.indexOf("\n");
+        while (newline !== -1) {
+          ingestSseLine(buffer.slice(0, newline), acc, onDelta, options.onThinking);
+          buffer = buffer.slice(newline + 1);
+          newline = buffer.indexOf("\n");
+        }
       }
+    } catch (e) {
+      if (e instanceof ProviderError) throw e;
+      throw classifyNetworkError(e, this.requestTimeoutMs);
+    } finally {
+      idle.done();
     }
     buffer += decoder.decode();
     if (buffer.trimEnd() !== "") ingestSseLine(buffer, acc, onDelta, options.onThinking); // final line without trailing newline
