@@ -72,13 +72,6 @@ interface OpenAIMessage {
   tool_call_id?: string;
 }
 
-interface OpenAIChatRequest {
-  model: string;
-  messages: OpenAIMessage[];
-  max_tokens: number;
-  tools?: OpenAIChatTool[];
-}
-
 // ── Request translation ────────────────────────────────────────────────
 
 /** Reasoning is carried in history as a redacted_thinking block (stripped when the

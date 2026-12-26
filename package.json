@@ -30,9 +30,11 @@
     "gate": "bun run src/index.ts gate",
     "init": "bun run src/index.ts init",
     "typecheck": "tsc --noEmit",
+    "lint": "biome lint --error-on-warnings",
     "test": "bun test --path-ignore-patterns 'research/**'"
   },
   "devDependencies": {
+    "@biomejs/biome": "2.6.12",
     "@types/bun": "latest",
     "@types/react": "^19.3.4",
     "@vscode/tree-sitter-wasm": "^0.3.1",

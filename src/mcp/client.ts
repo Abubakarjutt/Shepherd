@@ -440,7 +440,7 @@ export class McpServerClient {
     return {
       name: executorName,
       definition,
-      execute: async (input: unknown): Promise<ToolResult> => this.callTool(serverToolName, executorName, input),
+      execute: async (input: unknown): Promise<ToolResult> => this.callTool(serverToolName, input),
     };
   }
 
@@ -449,7 +449,7 @@ export class McpServerClient {
    * is_error ToolResult whose content names the tool and the reason, so the
    * model gets actionable feedback instead of a crashed turn.
    */
-  private async callTool(serverToolName: string, executorName: string, input: unknown): Promise<ToolResult> {
+  private async callTool(serverToolName: string, input: unknown): Promise<ToolResult> {
     const args = isPlainObject(input) ? input : {};
     let result: unknown;
     try {

@@ -16,7 +16,6 @@
  * ToolResult fed back to the model so it can self-correct.
  */
 
-import type Anthropic from "@anthropic-ai/sdk";
 import type { ToolExecutor, ToolResult } from "../tools";
 import type { McpServerClient } from "./client";
 

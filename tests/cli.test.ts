@@ -14,7 +14,7 @@ import { join } from "node:path";
 import { loadOverrides } from "../src/ci/overrides";
 import { EXIT_CODES, EXIT_CONFIG_ERROR } from "../src/gates/verdict";
 import { latestRunId, listRunIds, readRollout, rolloutPath } from "../src/sessions/rollout";
-import type { GateVerdict, OverrideRecord, SessionEvent } from "../src/types";
+import type { GateVerdict, OverrideRecord } from "../src/types";
 
 const repoRoot = join(import.meta.dir, "..");
 const tempDirs: string[] = [];

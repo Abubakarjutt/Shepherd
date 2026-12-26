@@ -597,7 +597,7 @@ function jobsTool(jobs: BackgroundJobRegistry): ToolExecutor {
         additionalProperties: false,
       },
     },
-    async execute(input: unknown, signal?: AbortSignal) {
+    async execute(input: unknown) {
       const rec = input as Record<string, unknown>;
       const rawAction = rec["action"];
       if (rawAction !== undefined && rawAction !== null && typeof rawAction !== "string") {

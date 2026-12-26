@@ -1,0 +1,35 @@
+// Lint only; the code is not auto-formatted. Run: bun run lint
+{
+  "formatter": { "enabled": false },
+  "assist": { "enabled": false },
+  "files": { "includes": ["src/**", "bench/*.ts", "!!research"] },
+  "linter": {
+    "enabled": true,
+    "rules": {
+      "preset": "recommended",
+      // Style only.
+      "complexity": { "useLiteralKeys": "off", "useOptionalChain": "off" },
+      "style": { "useTemplate": "off", "noNonNullAssertion": "off", "useConst": "error" },
+      "suspicious": {
+        // Terminal output is full of control characters.
+        "noControlCharactersInRegex": "off",
+        // tsc infers the type of a `let` from its assignments.
+        "noImplicitAnyLet": "off",
+        // The code index has its own `Symbol` type.
+        "noShadowRestrictedNames": "off"
+      }
+    }
+  },
+  "overrides": [
+    // The terminal UI is not a web React app: these rules misread its `useProvider` helper and fixed lists.
+    {
+      "includes": ["src/chat/tui.tsx"],
+      "linter": {
+        "rules": {
+          "correctness": { "useExhaustiveDependencies": "off", "useHookAtTopLevel": "off", "noComponentHookFactories": "off" },
+          "suspicious": { "noArrayIndexKey": "off" }
+        }
+      }
+    }
+  ]
+}

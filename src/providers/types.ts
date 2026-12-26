@@ -104,7 +104,7 @@ export function retryAfterMs(header: string | null | undefined, now: number = Da
   return Number.isFinite(ms) && ms > 0 ? Math.min(ms, MAX_RETRY_AFTER_MS) : undefined;
 }
 
-const OVERFLOW = /context_length_exceeded|context_window_exceeded|prompt is too long|maximum context length|exceeds the (available |model\'s )?context|context (length|size|window) (exceeded|is too small)/i;
+const OVERFLOW = /context_length_exceeded|context_window_exceeded|prompt is too long|maximum context length|exceeds the (available |model's )?context|context (length|size|window) (exceeded|is too small)/i;
 
 /** Servers have no common code for a full window, so their wording is matched too. */
 export const isOverflowMessage = (text: string): boolean => OVERFLOW.test(text);

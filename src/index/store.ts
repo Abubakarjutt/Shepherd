@@ -250,9 +250,7 @@ export class CodeIndex {
   async check(): Promise<FreshnessReport> {
     await this.load();
     if (this.doc === null) {
-      // Nothing indexed yet — everything on disk would be stale.
-      let onDisk = 0;
-      for await (const _ of candidates(this.root)) onDisk++;
+      // Nothing indexed yet.
       return { ok: false, stale: [], removed: [], fresh: 0, indexedFiles: 0 };
     }
     const stale: string[] = [];
