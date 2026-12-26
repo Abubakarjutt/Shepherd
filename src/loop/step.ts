@@ -89,6 +89,8 @@ export interface AgentTurnOptions {
    * valid. Optional: loops behave identically without it.
    */
   interrupted?: () => boolean;
+  /** Aborts with the interrupt, cancelling the model request and the command in flight. */
+  signal?: AbortSignal;
   /**
    * C1 steering seam: returns texts the user typed mid-turn, draining the
    * queue. Drained at the top of every iteration AFTER the interrupt check
@@ -162,6 +164,13 @@ const now = (): string => new Date().toISOString();
  */
 const MAX_STOP_CONTINUATIONS = 3;
 
+/** Sleep that the user's stop cuts short. */
+const pause = (ms: number, signal: AbortSignal | undefined): Promise<void> =>
+  new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    signal?.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
+  });
+
 /** Tools that change nothing, so consecutive calls to them may run together. */
 const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
   "read_file", "glob", "grep", "find_code", "file_api", "trace_calls", "repo_map", "lsp_diagnostics", "web_fetch",
@@ -174,7 +183,7 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
   const {
     provider, system, messages, tools, permissions, guards, runId, sessionId, onEvent,
     interactive, permissionMode, autoMode, approval, onDelta, onThinking, interrupted, takeSteering, planApproved,
-    toolHooks, toolPolicy, stopHooks, onUsage, onContextPressure, onOverflow, onExecuted,
+    toolHooks, toolPolicy, stopHooks, onUsage, onContextPressure, onOverflow, onExecuted, signal,
   } = options;
   const maxRetries = options.maxConsecutiveRetries ?? 2;
   const toolDefs: Anthropic.Beta.BetaTool[] = tools.map((t) => t.definition);
@@ -278,8 +287,11 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
         tools: toolDefs,
         ...(onDelta !== undefined ? { onDelta } : {}),
         ...(onThinking !== undefined ? { onThinking } : {}),
+        ...(signal !== undefined ? { signal } : {}),
       }));
     } catch (err) {
+      // The user's stop surfaces as whatever the provider throws for an aborted request.
+      if (signal?.aborted === true) return settle("interrupted", "the user interrupted the model call");
       // Connection drops may be re-issued (cap 2 consecutive); typed errors surface as provider-error.
       if (err instanceof ProviderError && err.kind === "connection" && consecutiveRetries < maxRetries) {
         consecutiveRetries++;
@@ -292,7 +304,7 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
       if (err instanceof ProviderError && (err.kind === "rate-limit" || err.retryable) && consecutiveRetries < maxRetries) {
         consecutiveRetries++;
         const wait = Math.max(err.retryAfterMs ?? 0, RATE_LIMIT_BACKOFF_MS * consecutiveRetries);
-        await new Promise((resolve) => setTimeout(resolve, wait));
+        await pause(wait, signal);
         continue;
       }
       const kind = err instanceof ProviderError ? err.kind : "unknown";
@@ -376,6 +388,7 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
             ...(toolPolicy !== undefined ? { toolPolicy } : {}),
             ...(onExecuted !== undefined ? { onExecuted } : {}),
             sessionId,
+            ...(signal !== undefined ? { signal } : {}),
           });
         // A call may share a batch only when nothing can stop to ask or observe it.
         const unattended =
@@ -391,7 +404,7 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
         let next = 0;
         while (next < toolUses.length) {
           // C1 interrupt seam: checked before EVERY tool execution. An
-          // in-flight tool is never cancelled, but at the between-blocks
+          // in-flight command is killed through the signal; at the between-blocks
           // boundary the remaining blocks get synthetic tool_results — every
           // tool_use has a matching result, so history stays valid for the
           // next model call (guard-stop does the same).
@@ -524,6 +537,7 @@ async function executeToolCall(
     /** Session id handed to hooks via stdin. */
     sessionId: string;
     onExecuted?: AgentTurnOptions["onExecuted"];
+    signal?: AbortSignal;
   },
 ): Promise<Anthropic.Beta.BetaToolResultBlockParam> {
   const tool = tools.find((t) => t.name === block.name);
@@ -709,7 +723,7 @@ async function executeToolCall(
   }
 
   try {
-    const result = await tool.execute(input);
+    const result = await tool.execute(input, execCtx?.signal);
     execCtx?.onExecuted?.(block.name, input, result.content, result.isError === true);
     onEvent?.({ type: "tool.result", runId, tool: block.name, ok: !result.isError, at: now() });
     return await withPostHooks(block, input, result.content, result.isError === true, preContext, execCtx, runId, onEvent);

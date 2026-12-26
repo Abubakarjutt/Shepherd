@@ -662,6 +662,10 @@ function classifyNetworkError(e: unknown, timeoutMs: number): ProviderError {
   });
 }
 
+/** Aborts when either does. */
+const either = (own: AbortSignal, user: AbortSignal | undefined): AbortSignal =>
+  user === undefined ? own : AbortSignal.any([own, user]);
+
 /** An abort signal that fires after `ms` without `heard()`. */
 function idleSignal(ms: number): { signal: AbortSignal; heard: () => void; done: () => void } {
   const controller = new AbortController();
@@ -730,7 +734,7 @@ export class OpenAICompatProvider implements Provider {
         method: "POST",
         headers,
         body: JSON.stringify(request),
-        signal: signal ?? AbortSignal.timeout(this.requestTimeoutMs),
+        signal: either(signal ?? AbortSignal.timeout(this.requestTimeoutMs), options.signal),
       });
     } catch (e) {
       throw classifyNetworkError(e, this.requestTimeoutMs);

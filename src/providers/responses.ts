@@ -219,10 +219,11 @@ export class ResponsesProvider implements Provider {
       timer = setTimeout(() => controller.abort(new DOMException("no data from the server", "TimeoutError")), REQUEST_TIMEOUT_MS);
     };
     heard();
-    let res = await this.post(body, bearer, controller.signal);
+    const signal = step.signal === undefined ? controller.signal : AbortSignal.any([controller.signal, step.signal]);
+    let res = await this.post(body, bearer, signal);
     if (res.status === 401 && subscription) {
       bearer = await token(bearer);
-      res = await this.post(body, bearer, controller.signal);
+      res = await this.post(body, bearer, signal);
     }
     if (!res.ok) {
       const text = await res.text().catch(() => "");

@@ -124,8 +124,8 @@ export class MockProvider implements Provider {
   }
 
   async step(options: ProviderStepOptions): Promise<ProviderStepResult> {
-    // onDelta/onThinking are functions — structuredClone can't clone them; record the rest.
-    const { onDelta: _onDelta, onThinking: _onThinking, ...clonable } = options;
+    // Functions and the abort signal cannot be cloned; record the rest.
+    const { onDelta: _onDelta, onThinking: _onThinking, signal: _signal, ...clonable } = options;
     this.stepCalls.push(structuredClone(clonable));
     this.thinkingCallbacks.push(options.onThinking);
     const next = this.queue.shift();

@@ -35,6 +35,8 @@ export interface RunOptions {
   cwd: string;
   /** When set, the string is piped to the command's stdin (hooks: JSON context). */
   stdinData?: string;
+  /** Kills the command tree when it aborts. */
+  signal?: AbortSignal;
 }
 
 export interface RunResult {
@@ -158,6 +160,7 @@ async function spawnTracked(
   stdinData?: string,
   /** Own process group — required for whole-tree kill on timeout (local mode). */
   detached = false,
+  signal?: AbortSignal,
 ): Promise<RunResult> {
   const start = Date.now();
   let proc: TrackedProc;
@@ -218,18 +221,23 @@ async function spawnTracked(
   // whatever was captured — the await must never hang on a killed command.
   const grace = new Promise<RunResult>((resolve) => { forceResolve = resolve; });
 
+  const stop = (): void => {
+    killProcessTree(proc.pid, "SIGTERM");
+    graceTimer = setTimeout(() => {
+      if (!finished) {
+        killProcessTree(proc.pid, "SIGKILL");
+        forceResolve?.(build(null));
+      }
+    }, TIMEOUT_GRACE_MS);
+  };
   const timer = setTimeout(() => {
     if (!finished) {
       timedOut = true;
-      killProcessTree(proc.pid, "SIGTERM");
-      graceTimer = setTimeout(() => {
-        if (!finished) {
-          killProcessTree(proc.pid, "SIGKILL");
-          forceResolve?.(build(null));
-        }
-      }, TIMEOUT_GRACE_MS);
+      stop();
     }
   }, timeoutMs);
+  signal?.addEventListener("abort", stop, { once: true });
+  if (signal?.aborted === true) stop();
 
   let exitCode: number | null = null;
   const exited = proc.exited.then((code) => {
@@ -241,6 +249,7 @@ async function spawnTracked(
   const result = await Promise.race([normal, grace]);
   finished = true;
   clearTimeout(timer);
+  signal?.removeEventListener("abort", stop);
   if (graceTimer !== null) clearTimeout(graceTimer);
   return result;
 }
@@ -258,7 +267,7 @@ export async function runCommand(command: string, opts: RunOptions): Promise<Run
 
   if (sandbox.mode === "local") {
     // detached → own process group → timeout kills the whole tree, not just sh.
-    return spawnTracked(["sh", "-c", command], cwd, timeoutMs, opts.stdinData, true);
+    return spawnTracked(["sh", "-c", command], cwd, timeoutMs, opts.stdinData, true, opts.signal);
   }
 
   // seatbelt mode — macOS sandbox-exec with a generated profile.
@@ -294,6 +303,7 @@ export async function runCommand(command: string, opts: RunOptions): Promise<Run
       timeoutMs,
       opts.stdinData,
       true,
+      opts.signal,
     );
   }
 
@@ -333,8 +343,8 @@ export async function runCommand(command: string, opts: RunOptions): Promise<Run
   if (opts.stdinData !== undefined) argv.push("-i");
   argv.push(...mountArgs(cwd), image, "sh", "-c", command);
 
-  const result = await spawnTracked(argv, cwd, timeoutMs, opts.stdinData);
-  if (result.timedOut) {
+  const result = await spawnTracked(argv, cwd, timeoutMs, opts.stdinData, false, opts.signal);
+  if (result.timedOut || opts.signal?.aborted === true) {
     // The docker CLI client is dead but the container may still be running.
     try {
       const cleanup = Bun.spawn(["docker", "rm", "-f", containerName], {

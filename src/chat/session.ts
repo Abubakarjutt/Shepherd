@@ -244,6 +244,27 @@ function workspaceTrust(cwd: string): string {
   );
 }
 
+/** With a language server configured, an edit's result carries the errors it left in that file. */
+function withDiagnostics(tools: ToolExecutor[]): ToolExecutor[] {
+  const lsp = tools.find((t) => t.name === "lsp_diagnostics");
+  if (lsp === undefined) return tools;
+  return tools.map((tool) =>
+    tool.name !== "edit_file" && tool.name !== "write_file"
+      ? tool
+      : {
+          ...tool,
+          async execute(input: unknown, signal?: AbortSignal) {
+            const result = await tool.execute(input, signal);
+            if (result.isError === true) return result;
+            const report = await lsp.execute({ paths: [(input as { path?: unknown }).path] });
+            const errors = report.content.split("\n").filter((line) => line.includes("[error]"));
+            if (errors.length === 0) return result;
+            return { ...result, content: `${result.content}\n[errors now in this file]\n${errors.slice(0, 20).join("\n")}` };
+          },
+        },
+  );
+}
+
 /** Default context window when the config doesn't say (tokens). */
 const DEFAULT_CONTEXT_WINDOW = 200_000;
 
@@ -331,6 +352,8 @@ export class ChatSession {
   private persisted = 0;
   /** C1: set when the user requests an interrupt (TUI Esc); cleared at each send(). */
   private interruptRequested = false;
+  /** Aborts with the interrupt; a new one per send. */
+  private stopper = new AbortController();
   /** C1: texts typed mid-turn, queued for injection as steering at the next loop boundary. */
   private steeringQueue: string[] = [];
   /**
@@ -357,11 +380,12 @@ export class ChatSession {
   /**
    * C1: request an interrupt of the running turn. The loop checks the flag at
    * every safe boundary (before provider calls, before each tool execution);
-   * an in-flight tool is never cancelled. Each send() resets the flag, so an
+   * the model call and a running command are aborted. Each send() resets the flag, so an
    * interrupt never leaks into the next turn.
    */
   requestInterrupt(): void {
     this.interruptRequested = true;
+    this.stopper.abort();
   }
 
   /** C1: queue a text typed mid-turn — injected as user steering at the next loop boundary. */
@@ -600,7 +624,7 @@ export class ChatSession {
     // CHAT_SANDBOX stays network:none: it governs sandboxed commands, and this
     // is a harness service, not a command. Private/local addresses are blocked.
     if (!seen.has("web_fetch")) extra.push(webFetchTool());
-    this.tools = [...workspace, ...extra];
+    this.tools = withDiagnostics([...workspace, ...extra]);
     // C6 plan mode: exit_plan_mode exists only when a host approval seam is
     // present — a headless session has no one to approve a plan, so the tool
     // is never offered and plan mode degrades to read-only exploration under
@@ -725,6 +749,7 @@ export class ChatSession {
     // the previous turn is cleared — Esc applies to exactly one turn.
     this.fanOutReset?.();
     this.interruptRequested = false;
+    this.stopper = new AbortController();
     // C6: clear any leftover plan-approval state from a previous turn (e.g. an
     // approval that an interrupt overtook) — every send() starts clean.
     this.planApprovalRequested = false;
@@ -823,6 +848,7 @@ export class ChatSession {
       // queue SURVIVES an interrupt (the loop checks interrupt before
       // steering), so remaining steering starts the next turn automatically.
       interrupted: () => this.interruptRequested,
+      signal: this.stopper.signal,
       takeSteering: () => this.drainSteering().map((queued) => this.expandSteering(queued)),
       // C6: the plan-approval seam rides the plan-phase call only — the loop
       // settles "plan-approved" at the next boundary once the user approves.
