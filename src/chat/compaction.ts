@@ -72,6 +72,22 @@ export function isThinkingBlock(block: unknown): boolean {
   return type === "thinking" || type === "redacted_thinking";
 }
 
+/** Anthropic's own reasoning, which it checks against the history; other servers' is kept under an "openai" mark. */
+export function isSignedThinking(block: unknown): boolean {
+  if (!isThinkingBlock(block)) return false;
+  const data = (block as { data?: unknown }).data;
+  return !(typeof data === "string" && data.startsWith("openai"));
+}
+
+/** `message` without the blocks `drop` matches; null when an assistant turn would be left empty. */
+export function withoutThinking(message: Message, drop: (block: unknown) => boolean = isThinkingBlock): Message | null {
+  const { content } = message;
+  if (message.role !== "assistant" || !Array.isArray(content) || !content.some(drop)) return message;
+  const kept = content.filter((b) => !drop(b));
+  // The API rejects an empty assistant message.
+  return kept.length > 0 ? { ...message, content: kept } : null;
+}
+
 /** Plain-text view of a message content (string, or joined text blocks). */
 export function contentText(content: unknown): string {
   if (typeof content === "string") return content;

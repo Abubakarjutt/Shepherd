@@ -798,6 +798,13 @@ itself the same way.
 - A tool result over its limit keeps its start and end; the full text is saved in `.shepherd/tool-output/` (git ignores it) and the result names the file.
 - Consecutive read-only calls in one step run together when none needs approval or a hook.
 
+## What a turn survives
+
+- A full context window: the chat trims the history and sends the step again, once.
+- Rate limits, overloaded and server errors, dropped connections: re-sent up to twice, waiting as long as `retry-after` asks (at most 60 s).
+- Slow streams: an OpenAI-compatible stream is cut off after 10 minutes of silence, however long it has run.
+- A crash: a persisted chat writes each step to the session log as it happens.
+
 ## CI usage
 
 Check out with `fetch-depth: 0`: the gate reads its config and specs from the base commit.

@@ -21,7 +21,7 @@
 
 import Anthropic from "@anthropic-ai/sdk";
 import type { Provider, ProviderStepOptions, ProviderStepResult, StreamMessagesClient } from "./types";
-import { ProviderError } from "./types";
+import { ProviderError, isOverflowMessage, retryAfterMs } from "./types";
 
 /** Default model: Claude Opus 5.5 (claude-api guidance). */
 export const DEFAULT_MODEL = "claude-opus-5-5";
@@ -131,19 +131,26 @@ export class AnthropicProvider implements Provider {
  */
 function classifyAnthropicError(err: unknown): ProviderError {
   if (err instanceof Anthropic.BadRequestError) {
-    return new ProviderError("bad-request", err.message, { cause: err });
+    return new ProviderError("bad-request", err.message, { cause: err, overflow: isOverflowMessage(err.message) });
   }
   if (err instanceof Anthropic.AuthenticationError) {
     return new ProviderError("authentication", err.message, { cause: err });
   }
   if (err instanceof Anthropic.RateLimitError) {
-    return new ProviderError("rate-limit", err.message, { cause: err });
+    return new ProviderError("rate-limit", err.message, { cause: err, retryAfterMs: retryAfterMs(err.headers?.get("retry-after")) });
   }
   if (err instanceof Anthropic.APIConnectionError) {
     return new ProviderError("connection", err.message, { cause: err });
   }
   if (err instanceof Anthropic.APIError) {
-    return new ProviderError("api", err.message, { cause: err });
+    // An overload reported inside the stream has no status.
+    const retryable = (err.status ?? 0) >= 500 || /overloaded/i.test(err.message);
+    return new ProviderError("api", err.message, {
+      cause: err,
+      retryable,
+      retryAfterMs: retryAfterMs(err.headers?.get("retry-after")),
+      overflow: err.status === 413 || isOverflowMessage(err.message),
+    });
   }
   return new ProviderError("unknown", err instanceof Error ? err.message : String(err), { cause: err });
 }

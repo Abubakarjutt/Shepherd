@@ -67,12 +67,42 @@ export type ProviderErrorKind =
 export class ProviderError extends Error {
   readonly kind: ProviderErrorKind;
 
-  constructor(kind: ProviderErrorKind, message: string, options?: { cause?: unknown }) {
+  /** A server-side failure worth sending again (rate limits and dropped connections always are). */
+  readonly retryable: boolean;
+  /** How long the server asked us to wait. */
+  readonly retryAfterMs: number | undefined;
+  /** The request did not fit the model's context window. */
+  readonly overflow: boolean;
+
+  constructor(
+    kind: ProviderErrorKind,
+    message: string,
+    options?: { cause?: unknown; retryable?: boolean; retryAfterMs?: number | undefined; overflow?: boolean },
+  ) {
     super(message, options);
     this.name = "ProviderError";
     this.kind = kind;
+    this.retryable = options?.retryable === true;
+    this.retryAfterMs = options?.retryAfterMs;
+    this.overflow = options?.overflow === true;
   }
 }
+
+/** Longest wait a server can ask for before we stop honouring it. */
+export const MAX_RETRY_AFTER_MS = 60_000;
+
+/** A `retry-after` header (seconds or a date) as milliseconds, capped. */
+export function retryAfterMs(header: string | null | undefined, now: number = Date.now()): number | undefined {
+  if (header === null || header === undefined || header.trim() === "") return undefined;
+  const seconds = Number(header);
+  const ms = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(header) - now;
+  return Number.isFinite(ms) && ms > 0 ? Math.min(ms, MAX_RETRY_AFTER_MS) : undefined;
+}
+
+const OVERFLOW = /context_length_exceeded|context_window_exceeded|prompt is too long|maximum context length|exceeds the (available |model\'s )?context|context (length|size|window) (exceeded|is too small)/i;
+
+/** Servers have no common code for a full window, so their wording is matched too. */
+export const isOverflowMessage = (text: string): boolean => OVERFLOW.test(text);
 
 /** A model provider the agent loop can call. */
 export interface Provider {
