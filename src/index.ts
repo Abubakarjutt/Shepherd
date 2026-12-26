@@ -66,7 +66,7 @@ import { CodeIndex } from "./index/store";
 import { routeFixVerdict, runFixLoop } from "./loop/fixLoop";
 import { runRetro, meditateRetros, pruneMeditateDebt, applySkillProposals } from "./loop/retro";
 import { loadPermissionRules } from "./permissions/store";
-import { ProviderError, ProviderResolutionError, providerModels, resolveProvider, resolveProviderEntry } from "./providers";
+import { ProviderError, ProviderResolutionError, providerModels, resolveProvider, resolveProviderEntry, withServedWindow } from "./providers";
 import { login as chatgptLogin, logout as chatgptLogout } from "./providers/chatgpt";
 import type { AutoModeConfig } from "./types";
 import type { ProviderCatalogEntry } from "./chat/tui";
@@ -1745,7 +1745,8 @@ async function cmdChatPrint(opts: CliOptions): Promise<void> {
     process.exit(EXIT_CONFIG_ERROR);
   }
   const cwd = resolve(opts.cwd ?? process.cwd());
-  const { config, resolved } = await loadChatProvider(opts, cwd);
+  const { config, resolved: chosen } = await loadChatProvider(opts, cwd);
+  const resolved = await withServedWindow(config, chosen);
   const persisted = loadPersistedRules(cwd);
   const mcp = await startMcpServers(config);
   const resumeFrom = await loadResume(opts, cwd, mcp.clients);
@@ -1825,7 +1826,8 @@ async function cmdTask(opts: CliOptions): Promise<void> {
     process.exit(EXIT_CONFIG_ERROR);
   }
   const cwd = resolve(opts.cwd ?? process.cwd());
-  const { config, resolved } = await loadChatProvider(opts, cwd);
+  const { config, resolved: chosen } = await loadChatProvider(opts, cwd);
+  const resolved = await withServedWindow(config, chosen);
   const persisted = loadPersistedRules(cwd);
   const mcp = await startMcpServers(config);
   // D2: same fail-closed-by-absence wiring as the chat surfaces — the task

@@ -123,7 +123,7 @@ async function main(): Promise<void> {
   const ids = flag("tasks", taskIds().join(",")).split(",");
   const entry = loadConfig(globalConfigPath()).providers[providerName];
   if (entry === undefined) throw new Error(`no provider "${providerName}" in ${globalConfigPath()}`);
-  // `chat --print` assumes a 200k window; history is only managed well against the real one.
+  // Written into the config so that every run, on any checkout, manages history against the real window.
   const served = await providerModels(loadConfig(globalConfigPath()), providerName).listModels?.().catch(() => []);
   const window = Number(flag("window", String(served?.find((m) => m.id === model)?.contextWindow ?? entry.contextWindow ?? 0)));
   if (window <= 0) throw new Error("the server does not say its context window: give --window <tokens>");

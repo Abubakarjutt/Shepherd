@@ -189,6 +189,21 @@ export type { Provider } from "./types";
 export { ProviderError } from "./types";
 export type { ProviderStepOptions, ProviderStepResult, StreamMessagesClient } from "./types";
 /**
+ * For runs with no screen to learn it later: with no configured window, take the
+ * one the server lists for this model. Unlisted or unreachable changes nothing.
+ */
+export async function withServedWindow(config: ShepherdConfig, resolved: ResolvedProvider): Promise<ResolvedProvider> {
+  if (resolved.contextWindow !== undefined) return resolved;
+  try {
+    const served = await providerModels(config, resolved.name).listModels?.();
+    const window = served?.find((m) => m.id === resolved.provider.model)?.contextWindow;
+    return window === undefined ? resolved : { ...resolved, contextWindow: window };
+  } catch {
+    return resolved;
+  }
+}
+
+/**
  * What the chat's /model needs beyond resolution: OpenAI-compatible servers can
  * be asked for their models and switched to any of them — including an entry
  * with no configured model, which cannot resolve on its own.
