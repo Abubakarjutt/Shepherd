@@ -13,24 +13,57 @@ const hashOf = (path: string): string | undefined => {
   }
 };
 
-export class FileTracker {
-  private readonly seen = new Map<string, string>();
+interface Seen {
+  hash: string;
+  /** Line ranges read so far; "all" after a full read or our own write. */
+  read: Array<[number, number]> | "all";
+}
 
-  /** Record the file as it is now: after a read, or after our own write. */
-  saw(path: string): void {
+export class FileTracker {
+  private readonly seen = new Map<string, Seen>();
+
+  private put(path: string, read: (before: Seen["read"]) => Seen["read"]): void {
     const hash = hashOf(path);
-    if (hash !== undefined) this.seen.set(path, hash);
+    if (hash === undefined) return;
+    const before = this.seen.get(path);
+    this.seen.set(path, { hash, read: read(before?.hash === hash ? before.read : []) });
   }
 
-  /** Why writing over `path` must wait, or undefined. `mustHaveRead`: the write replaces the whole file. */
-  refusal(path: string, shown: string, mustHaveRead: boolean): string | undefined {
+  /** Lines `from`–`to` of `total` were shown. */
+  sawLines(path: string, from: number, to: number, total: number): void {
+    this.put(path, (before) => {
+      if (before === "all") return before;
+      const ranges = [...before, [from, to] as [number, number]].sort((a, b) => a[0] - b[0]);
+      let reached = 0;
+      for (const [start, end] of ranges) if (start <= reached + 1) reached = Math.max(reached, end);
+      return reached >= total ? "all" : ranges;
+    });
+  }
+
+  /** We wrote the whole file, so all of it is known. */
+  wrote(path: string): void {
+    this.put(path, () => "all");
+  }
+
+  /** We changed part of it: what had been read still counts. */
+  edited(path: string): void {
+    const read = this.seen.get(path)?.read ?? [];
+    this.put(path, () => read);
+  }
+
+  /** The conversation that held the file contents is gone. */
+  forget(): void {
+    this.seen.clear();
+  }
+
+  /** Why writing over `path` must wait, or undefined. `whole`: the write replaces the whole file. */
+  refusal(path: string, shown: string, whole: boolean): string | undefined {
     const now = hashOf(path);
     if (now === undefined) return undefined;
     const before = this.seen.get(path);
-    if (before === undefined) {
-      return mustHaveRead ? `${shown} already exists and has not been read — read_file it before overwriting it` : undefined;
-    }
-    return before === now ? undefined : `${shown} changed on disk since it was last read — read_file it again`;
+    if (before !== undefined && before.hash !== now) return `${shown} changed on disk since it was last read — read_file it again`;
+    if (!whole || before?.read === "all") return undefined;
+    return `${shown} already exists and has not been read in full — read_file all of it before overwriting it`;
   }
 }
 
@@ -58,6 +91,7 @@ export function replaceLoosely(content: string, oldString: string, newString: st
     const lastHadCr = lines[start + wanted.length - 1]?.endsWith("\r") === true;
     for (let i = 0; i < put.length; i++) if (i < put.length - 1 || lastHadCr) put[i] += "\r";
   }
-  lines.splice(start, wanted.length, ...put);
+  // Deleting whole lines takes the lines, not just their text.
+  lines.splice(start, wanted.length, ...(closed && newString === "" ? [] : put));
   return lines.join("\n");
 }

@@ -795,7 +795,7 @@ itself the same way.
 ## How the loop stays cheap
 
 - Anthropic requests cache the conversation so far, not only the system prompt.
-- A tool result over its limit keeps its start and end; the full text is saved in `.shepherd/tool-output/` (git ignores it) and the result names the file.
+- A tool result over its limit keeps its start and end; the full text is saved in `.shepherd/tool-output/` (git ignores it, files expire after 7 days, and nothing is saved if that path is a symlink) and the result names the file.
 - Consecutive read-only calls in one step run together when none needs approval or a hook.
 
 ## What a turn survives
@@ -807,7 +807,7 @@ itself the same way.
 
 ## Editing and stopping
 
-- `write_file` will not overwrite a file the session has not read, and no write or edit lands on a file that changed since it was read.
+- `write_file` will not overwrite a file the session has not read in full (paging through it counts), and no write or edit lands on a file that changed since it was read. Clearing or compacting the conversation means reading again.
 - An `old_string` that differs only in trailing space or line endings still applies, when it matches one place.
 - With `lspServers` configured, an edit's result lists the errors now in that file.
 - Esc cancels the model request in flight and kills the running foreground command. That includes subagents, history summaries and the auto-mode check; MCP, web and hook calls in flight finish first.

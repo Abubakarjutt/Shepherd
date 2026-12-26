@@ -144,8 +144,8 @@ function classifyAnthropicError(err: unknown): ProviderError {
     return new ProviderError("connection", err.message, { cause: err, retried: true });
   }
   if (err instanceof Anthropic.APIError) {
-    // An overload reported inside the stream has no status.
-    const retryable = (err.status ?? 0) >= 500 || /overloaded/i.test(err.message);
+    // A server error reported inside the stream has no status.
+    const retryable = (err.status ?? 0) >= 500 || (err.status === undefined && /overloaded|api_error|internal server error/i.test(err.message));
     return new ProviderError("api", err.message, {
       cause: err,
       retryable,
@@ -154,5 +154,8 @@ function classifyAnthropicError(err: unknown): ProviderError {
       overflow: err.status === 413 || isOverflowMessage(err.message),
     });
   }
-  return new ProviderError("unknown", err instanceof Error ? err.message : String(err), { cause: err });
+  const message = err instanceof Error ? err.message : String(err);
+  // A connection that drops mid-stream surfaces as a plain error.
+  const dropped = /terminated|socket|ECONNRESET|premature close|network|fetch failed/i.test(message);
+  return new ProviderError(dropped ? "connection" : "unknown", message, { cause: err });
 }

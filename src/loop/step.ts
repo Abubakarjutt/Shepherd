@@ -91,6 +91,8 @@ export interface AgentTurnOptions {
   interrupted?: () => boolean;
   /** Aborts with the interrupt, cancelling the model request and the command in flight. */
   signal?: AbortSignal;
+  /** Where long tool results are saved; defaults to the root of a tool that has one. */
+  workspaceRoot?: string;
   /**
    * C1 steering seam: returns texts the user typed mid-turn, draining the
    * queue. Drained at the top of every iteration AFTER the interrupt check
@@ -164,6 +166,8 @@ const now = (): string => new Date().toISOString();
  */
 const MAX_STOP_CONTINUATIONS = 3;
 
+const RESTARTED_NOTE = "\n[the connection failed — the reply starts again]\n";
+
 /** Sleep that the user's stop cuts short. */
 const pause = (ms: number, signal: AbortSignal | undefined): Promise<void> =>
   new Promise((resolve) => {
@@ -173,7 +177,7 @@ const pause = (ms: number, signal: AbortSignal | undefined): Promise<void> =>
 
 /** Tools that change nothing, so consecutive calls to them may run together. */
 const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
-  "read_file", "glob", "grep", "find_code", "file_api", "trace_calls", "repo_map", "lsp_diagnostics", "web_fetch",
+  "read_file", "glob", "grep", "find_code", "file_api", "trace_calls", "repo_map", "web_fetch",
 ]);
 
 /** Self-heal backoff for rate-limit re-issues: the n-th retry waits n × this many ms (1s, then 2s). */
@@ -187,7 +191,7 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
   } = options;
   const maxRetries = options.maxConsecutiveRetries ?? 2;
   const toolDefs: Anthropic.Beta.BetaTool[] = tools.map((t) => t.definition);
-  const workspaceRoot = tools.find((t) => t.root !== undefined)?.root;
+  const workspaceRoot = options.workspaceRoot ?? tools.find((t) => t.root !== undefined)?.root;
   let steps = 0;
   let toolCalls = 0;
   let consecutiveRetries = 0;
@@ -280,12 +284,14 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
     onEvent?.({ type: "model.step", runId, sessionId, at: now() });
 
     let message: Anthropic.Beta.BetaMessage;
+    /** Text of this attempt has reached the screen. */
+    let shown = false;
     try {
       ({ message } = await provider.step({
         system,
         messages,
         tools: toolDefs,
-        ...(onDelta !== undefined ? { onDelta } : {}),
+        ...(onDelta !== undefined ? { onDelta: (text: string) => ((shown = true), onDelta(text)) } : {}),
         ...(onThinking !== undefined ? { onThinking } : {}),
         ...(signal !== undefined ? { signal } : {}),
       }));
@@ -295,6 +301,7 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
       // Connection drops may be re-issued (cap 2 consecutive); typed errors surface as provider-error.
       if (err instanceof ProviderError && !err.retried && err.kind === "connection" && consecutiveRetries < maxRetries) {
         consecutiveRetries++;
+        if (shown) onDelta?.(RESTARTED_NOTE);
         continue;
       }
       if (err instanceof ProviderError && err.overflow && (await trimAndRetry())) continue;
@@ -305,6 +312,7 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
         consecutiveRetries++;
         const wait = Math.max(err.retryAfterMs ?? 0, RATE_LIMIT_BACKOFF_MS * consecutiveRetries);
         await pause(wait, signal);
+        if (shown) onDelta?.(RESTARTED_NOTE);
         continue;
       }
       const kind = err instanceof ProviderError ? err.kind : "unknown";

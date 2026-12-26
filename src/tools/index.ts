@@ -52,6 +52,8 @@ export interface ToolExecutor {
   definition: Anthropic.Beta.BetaTool;
   /** `signal` aborts when the user stops the turn; commands honour it. */
   execute(input: unknown, signal?: AbortSignal): Promise<ToolResult>;
+  /** Drop the record of which files have been read. */
+  forget?: () => void;
   /** The directory a command tool runs in; the permission rail resolves paths against it. */
   root?: string;
 }
@@ -273,6 +275,7 @@ function readScanFile(abs: string): string | null {
 
 function readFileTool(root: string, tracker: FileTracker): ToolExecutor {
   return {
+    forget: () => tracker.forget(),
     name: "read_file",
     definition: {
       name: "read_file",
@@ -304,7 +307,6 @@ function readFileTool(root: string, tracker: FileTracker): ToolExecutor {
       } catch {
         return { content: `file not found or unreadable: ${String(rec["path"])}`, isError: true };
       }
-      tracker.saw(path);
       const offset = intOrNull(rec, "offset");
       const limit = intOrNull(rec, "limit");
       if (rec["offset"] !== null && rec["offset"] !== undefined && offset === null) {
@@ -326,6 +328,9 @@ function readFileTool(root: string, tracker: FileTracker): ToolExecutor {
         .slice(start, end)
         .map((line, i) => `${start + i + 1}|${line}`)
         .join("\n");
+      // Only whole lines that were shown count as read.
+      const shown = text.length > MAX_READ_CHARS ? text.slice(0, MAX_READ_CHARS).split("\n").length - 1 : end - start;
+      tracker.sawLines(path, start + 1, start + shown, lines.length);
       if (text.length > MAX_READ_CHARS) {
         text = `${text.slice(0, MAX_READ_CHARS)}\n[truncated at ${MAX_READ_CHARS} chars — use offset/limit to page]`;
       }
@@ -373,7 +378,7 @@ function writeFileTool(root: string, tracker: FileTracker): ToolExecutor {
       } catch (err) {
         return { content: `failed to write: ${err instanceof Error ? err.message : String(err)}`, isError: true };
       }
-      tracker.saw(path);
+      tracker.wrote(path);
       return { content: `wrote ${content.length} chars to ${String(rec["path"])}` };
     },
   };
@@ -451,7 +456,7 @@ function editFileTool(root: string, tracker: FileTracker): ToolExecutor {
       } catch (err) {
         return { content: `failed to write: ${err instanceof Error ? err.message : String(err)}`, isError: true };
       }
-      tracker.saw(path);
+      tracker.edited(path);
       const count = replaceAll && occurrences > 0 ? occurrences : 1;
       return { content: `edited ${String(rec["path"])} (${count} occurrence(s) replaced)${note}` };
     },
@@ -1066,6 +1071,31 @@ export interface WorkspaceToolsOptions {
    * jobs tool is offered; when absent, both fail closed (schema-strict).
    */
   jobs?: BackgroundJobRegistry;
+}
+
+/** Call when the conversation no longer holds what was read. */
+export function forgetReads(tools: ToolExecutor[]): void {
+  for (const tool of tools) tool.forget?.();
+}
+
+/** With a language server configured, an edit's result carries the errors it left in that file. */
+export function withDiagnostics(tools: ToolExecutor[], lsp: ToolExecutor | undefined): ToolExecutor[] {
+  if (lsp === undefined) return tools;
+  return tools.map((tool) =>
+    tool.name !== "edit_file" && tool.name !== "write_file"
+      ? tool
+      : {
+          ...tool,
+          async execute(input: unknown, signal?: AbortSignal) {
+            const result = await tool.execute(input, signal);
+            if (result.isError === true) return result;
+            const report = await lsp.execute({ paths: [(input as { path?: unknown }).path] });
+            const errors = report.content.split("\n").filter((line) => line.includes("[error]"));
+            if (errors.length === 0) return result;
+            return { ...result, content: `${result.content}\n[errors now in this file]\n${errors.slice(0, 20).join("\n")}` };
+          },
+        },
+  );
 }
 
 /** The fix agent's toolset: workspace-confined file tools + search + code index + sandboxed shell + background jobs (when wired). */
