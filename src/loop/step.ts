@@ -43,6 +43,7 @@ import type { StopHookConfig } from "../hooks/stop";
 import { runStopHooks } from "../hooks/stop";
 import { decisionFeedback, evaluatePermission } from "../permissions/policy";
 import { LoopGuards, toolCallFingerprint, usageTokens } from "./guards";
+import { boundOutput, MAX_TOOL_RESULT_CHARS } from "../tools/output";
 import { narrowRules, needsReview, type AutoMode } from "../permissions/autoMode";
 import * as history from "./history";
 
@@ -159,6 +160,11 @@ const now = (): string => new Date().toISOString();
  */
 const MAX_STOP_CONTINUATIONS = 3;
 
+/** Tools that change nothing, so consecutive calls to them may run together. */
+const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
+  "read_file", "glob", "grep", "find_code", "file_api", "trace_calls", "repo_map", "lsp_diagnostics", "web_fetch",
+]);
+
 /** Self-heal backoff for rate-limit re-issues: the n-th retry waits n × this many ms (1s, then 2s). */
 const RATE_LIMIT_BACKOFF_MS = 1000;
 
@@ -170,6 +176,7 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
   } = options;
   const maxRetries = options.maxConsecutiveRetries ?? 2;
   const toolDefs: Anthropic.Beta.BetaTool[] = tools.map((t) => t.definition);
+  const workspaceRoot = tools.find((t) => t.root !== undefined)?.root;
   let steps = 0;
   let toolCalls = 0;
   let consecutiveRetries = 0;
@@ -344,14 +351,37 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
         appendAssistant(message);
         consecutiveRetries = 0; // a successful tool-executing turn resets the consecutive counter
         const results: Anthropic.Beta.BetaToolResultBlockParam[] = [];
-        for (const [i, block] of toolUses.entries()) {
+        const run = (block: Anthropic.Beta.BetaToolUseBlock, emit: typeof onEvent) =>
+          executeToolCall(block, tools, permissions, runId, emit, {
+            interactive: interactive === true,
+            mode: permissionMode,
+            autoMode,
+            approval,
+            ...(toolHooks !== undefined ? { toolHooks } : {}),
+            ...(toolPolicy !== undefined ? { toolPolicy } : {}),
+            ...(onExecuted !== undefined ? { onExecuted } : {}),
+            sessionId,
+          });
+        // A call may share a batch only when nothing can stop to ask or observe it.
+        const unattended =
+          permissionMode !== "auto" && (toolHooks?.pre ?? []).length === 0 && (toolHooks?.post ?? []).length === 0;
+        const together = (block: Anthropic.Beta.BetaToolUseBlock): boolean =>
+          unattended &&
+          READ_ONLY_TOOLS.has(block.name) &&
+          evaluatePermission(permissions, block.name, toolResource(block.name, block.input), {
+            interactive: interactive === true,
+            mode: permissionMode,
+            cwd: workspaceRoot,
+          }).effect === "allow";
+        let next = 0;
+        while (next < toolUses.length) {
           // C1 interrupt seam: checked before EVERY tool execution. An
           // in-flight tool is never cancelled, but at the between-blocks
           // boundary the remaining blocks get synthetic tool_results — every
           // tool_use has a matching result, so history stays valid for the
           // next model call (guard-stop does the same).
           if (interrupted?.() === true) {
-            for (const pending of toolUses.slice(i)) {
+            for (const pending of toolUses.slice(next)) {
               results.push({
                 tool_use_id: pending.id,
                 type: "tool_result",
@@ -361,12 +391,44 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
             history.appendToolResults(messages, results);
             return settle("interrupted", "the user interrupted the turn before pending tools executed");
           }
-          const fingerprint = toolCallFingerprint(block.name, block.input);
-          const guard = guards.noteToolCall(fingerprint);
-          if (!guard.ok) {
+          // One call, or the run of read-only calls that starts here.
+          const batch: Array<{ block: Anthropic.Beta.BetaToolUseBlock; fingerprint: string }> = [];
+          let stuck: string | undefined;
+          for (const block of toolUses.slice(next)) {
+            const shares = together(block);
+            if (batch.length > 0 && (!shares || interrupted?.() === true)) break;
+            const fingerprint = toolCallFingerprint(block.name, block.input);
+            const guard = guards.noteToolCall(fingerprint);
+            if (!guard.ok) {
+              stuck = guard.reason;
+              break;
+            }
+            batch.push({ block, fingerprint });
+            if (!shares) break;
+          }
+          next += batch.length;
+          toolCalls += batch.length;
+          // Events are held per call and released in order: a screen pairs each result with the call before it.
+          const held: SessionEvent[][] = batch.map(() => []);
+          const executed = await Promise.all(
+            batch.map(({ block }, i) =>
+              run(block, batch.length === 1 ? onEvent : (event) => held[i]?.push(event)),
+            ),
+          );
+          for (const event of held.flat()) onEvent?.(event);
+          for (const [i, result] of executed.entries()) {
+            const call = batch[i];
+            if (call === undefined) continue;
+            const bounded =
+              typeof result.content === "string"
+                ? { ...result, content: boundOutput(result.content, MAX_TOOL_RESULT_CHARS, workspaceRoot) }
+                : result;
+            results.push(guards.noteResult(call.block.name, call.fingerprint, bounded));
+          }
+          if (stuck !== undefined) {
             // Guard fired mid-turn: stop now. Chat sessions send this history
             // again, so every unrun tool_use still gets its result.
-            for (const pending of toolUses.slice(i)) {
+            for (const pending of toolUses.slice(next)) {
               results.push({
                 tool_use_id: pending.id,
                 type: "tool_result",
@@ -375,20 +437,8 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
               });
             }
             history.appendToolResults(messages, results);
-            return settle("guard-stop", guard.reason);
+            return settle("guard-stop", stuck);
           }
-          toolCalls++;
-          const executed = await executeToolCall(block, tools, permissions, runId, onEvent, {
-              interactive: interactive === true,
-              mode: permissionMode,
-              autoMode,
-              approval,
-              ...(toolHooks !== undefined ? { toolHooks } : {}),
-              ...(toolPolicy !== undefined ? { toolPolicy } : {}),
-              ...(onExecuted !== undefined ? { onExecuted } : {}),
-              sessionId,
-          });
-          results.push(guards.noteResult(block.name, fingerprint, executed));
         }
         // ALL tool results for this turn go in a SINGLE user message.
         history.appendToolResults(messages, results);

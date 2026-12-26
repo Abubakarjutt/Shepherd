@@ -15,7 +15,8 @@
  *    caller, shipped from day one
  *  - no forced `tool_choice` (returns 400 on Opus 5.5 — default auto; steer
  *    with prompts instead); tools carry `strict: true` schemas
- *  - prompt caching: stable content first (system carries the cache breakpoint)
+ *  - prompt caching: stable content first — one breakpoint on the system prompt
+ *    (tools + system), and the automatic one that follows the growing history
  */
 
 import Anthropic from "@anthropic-ai/sdk";
@@ -74,7 +75,9 @@ export class AnthropicProvider implements Provider {
       stream: true,
       model: this.model,
       max_tokens: MAX_TOKENS,
-      // Stable content first for prefix caching; the system prompt carries the breakpoint.
+      // Caches the conversation so far: the next step reads it back instead of paying for it again.
+      cache_control: { type: "ephemeral" },
+      // Stable content first for prefix caching; the system prompt carries its own breakpoint.
       system: [{ type: "text", text: options.system, cache_control: { type: "ephemeral" } }],
       // Opus 5.5: thinking cannot be disabled; adaptive is correct for complex work.
       thinking: { type: "adaptive" },

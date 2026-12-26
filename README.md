@@ -792,6 +792,12 @@ a trust anchor), installs with `--frozen-lockfile --ignore-scripts` (no dependen
 scripts executed), and the example workflow documents pinning `actions/checkout` and Shepherd
 itself the same way.
 
+## How the loop stays cheap
+
+- Anthropic requests cache the conversation so far, not only the system prompt.
+- A tool result over its limit keeps its start and end; the full text is saved in `.shepherd/tool-output/` (git ignores it) and the result names the file.
+- Consecutive read-only calls in one step run together when none needs approval or a hook.
+
 ## CI usage
 
 Check out with `fetch-depth: 0`: the gate reads its config and specs from the base commit.
