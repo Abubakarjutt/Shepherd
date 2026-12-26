@@ -33,6 +33,7 @@ class Hanging extends MockProvider {
     if (this.stepCalls.length < this.after) return super.step(options);
     this.hung++;
     return new Promise((_resolve, reject) => {
+      if (options.signal?.aborted === true) reject(new Error("aborted"));
       options.signal?.addEventListener("abort", () => reject(new Error("aborted")));
     });
   }
@@ -63,13 +64,35 @@ test("a subagent with a full window clears old results and sends the step again"
   const session = new ChatSession({ provider, cwd: root });
   provider.enqueue(delegate);
   for (let i = 0; i < 6; i++) provider.enqueue(call(`r${i}`, "read_file", { path: "a.txt", offset: i + 1, limit: null }));
+  const thought = { type: "thinking" as const, thinking: "hmm", signature: "sig" };
+  provider.enqueue(
+    mockMessage({ stop_reason: "tool_use", content: [thought, toolUseBlock("t", "read_file", { path: "a.txt", offset: null, limit: null })] }),
+  );
   provider.enqueueError(new ProviderError("bad-request", "too long", { overflow: true }));
   provider.enqueue(mockMessage({ content: [{ type: "text", text: "child done", citations: null }] }));
   provider.enqueue(mockMessage());
   await session.send("delegate");
-  const size = (i: number) => JSON.stringify(provider.stepCalls[i]?.messages).length;
-  expect(size(8)).toBeLessThan(size(7));
-  expect(JSON.stringify(session.messages)).toContain("child done");
+  const sent = (i: number) => JSON.stringify(provider.stepCalls[i]?.messages);
+  // 1 parent, 7 child, the refused one, its retry, then the parent again.
+  expect(provider.stepCalls).toHaveLength(11);
+  expect(sent(9).length).toBeLessThan(sent(8).length);
+  expect(sent(8)).toContain("hmm");
+  expect(sent(9)).not.toContain("hmm");
+  expect(sent(9)).toContain("do it");
+  expect(sent(10)).toContain("subagent status: completed");
+});
+
+test("an interrupt while recovering from a full window is reported as an interrupt", async () => {
+  const provider = new Hanging(2);
+  const session = new ChatSession({ provider, cwd: fixture() });
+  provider.enqueue(mockMessage({ content: [{ type: "text", text: "earlier reply", citations: null }] }));
+  await session.send("first");
+  provider.enqueueError(new ProviderError("bad-request", "too long", { overflow: true }));
+  const sent = session.send("second");
+  await Bun.sleep(50);
+  session.requestInterrupt();
+  expect((await sent).status).toBe("interrupted");
+  expect(JSON.stringify(session.messages)).toContain("earlier reply");
 });
 
 test("the loop does not re-send what the Anthropic client already retried", async () => {

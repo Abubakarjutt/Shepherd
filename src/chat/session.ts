@@ -1139,8 +1139,9 @@ export class ChatSession {
       this.replaceHistory(buildReplacement(`[Compacted conversation summary]\n${summary}`, sel.tail), "summarize");
       return true;
     }
-    // A stopped summary is not a failed one: leave the history alone.
-    if (this.stopper.signal.aborted) return cleared > 0;
+    // A stopped summary is not a failed one: leave the history alone. True sends
+    // an overflow retry on, where the stop is seen and reported as one.
+    if (this.stopper.signal.aborted) return true;
 
     // Stage 3 — truncation backstop: no LLM, drop the oldest groups at safe
     // boundaries. Never "continue with the full history" — that was the
