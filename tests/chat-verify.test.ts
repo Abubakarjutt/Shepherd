@@ -82,3 +82,16 @@ test("with chat.verify off nothing is run for you", async () => {
   const result = await session(provider, false).send("go");
   expect(result.unchecked).toContain("no test, typecheck or build ran");
 });
+
+test("a configured check needs no allow rule, and a denied one still fails the turn", async () => {
+  const run = async (permissions: { action: string; resource: string; effect: "deny" }[]) => {
+    const provider = new MockProvider();
+    provider.enqueue(write("fixed.ts"));
+    provider.enqueue(text("done"));
+    const chat = new ChatSession({ provider, cwd: dir, checkCommands: ["test -f fixed.ts"], verify: true, permissions });
+    return chat.send("go");
+  };
+  expect((await run([])).checksFailed).toBeUndefined();
+  rmSync(join(dir, "fixed.ts"));
+  expect((await run([{ action: "run_command", resource: "test -f fixed.ts", effect: "deny" }])).checksFailed).toBe(true);
+});

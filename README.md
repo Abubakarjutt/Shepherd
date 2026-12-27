@@ -201,8 +201,8 @@ shepherd gate                   # runs the gates, prints the verdict
 - **Checks before done:** when a turn changes code, by an edit tool or a shell command, chat
   runs your `gates` commands for typecheck, lint, tests and build before the turn can finish.
   Failures go back to the model, up to three rounds, and `chat --print` exits non-zero if they
-  still fail. Permissions apply as for any command: unattended, a command that is not on the
-  safe list needs an allow rule, or the turn is only reported as unchecked. Turn this off with
+  have not passed. These configured commands run without an allow rule; a deny rule of yours
+  still stops one, and the change is then reported as unchecked. Turn this off with
   `chat: { verify: false }`.
 - **Plugin skills:** `use_skill` also takes `plugin:name`, and can read the other files in a
   skill's folder.
@@ -656,9 +656,10 @@ that stubs the code under test, or tests written inside source files. Turn it of
 
 **Test proof (opt-in).** `gates.testProof.enabled: true` breaks changed source lines on purpose
 (`===` to `!==`, `true` to `false`, a dropped return value) and reruns the tests. A changed
-JavaScript, TypeScript or Python file where no break is noticed ends `needs-human`. It costs one
-extra test run per changed file when tests are good, up to `maxMutants` (default 12). One caught
-break proves the file is exercised, not every line of it. Declare code that has no tests with a
+JavaScript, TypeScript or Python block (a run of changed lines, split at functions and classes)
+where no break is noticed ends `needs-human`. It costs one extra test run per changed block when
+tests are good, up to `maxMutants` (default 24). One caught
+break proves a block is exercised, not every line of it. Declare code that has no tests with a
 base-spec requirement starting `Untested code:`.
 
 **Judging the gate itself.** A workflow that runs the gate from the PR checkout lets a PR rewrite

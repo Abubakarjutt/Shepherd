@@ -153,7 +153,7 @@ export interface AgentTurnResult {
   replyText: string;
   /** Chat only: set when code was edited and nothing checked it afterwards. */
   unchecked?: string;
-  /** The last check after an edit failed. */
+  /** A required check after an edit failed or did not run. */
   checksFailed?: boolean;
   /**
    * New-work tokens this turn consumed (input + cache-creation + output;
@@ -242,8 +242,8 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
    */
   let stopContinuations = 0;
   /** One tool call, the model's or the harness's own. */
-  const run = (block: Anthropic.Beta.BetaToolUseBlock, emit: typeof onEvent) =>
-    executeToolCall(block, tools, permissions, runId, emit, {
+  const run = (block: Anthropic.Beta.BetaToolUseBlock, emit: typeof onEvent, rules = permissions) =>
+    executeToolCall(block, tools, rules, runId, emit, {
       interactive: interactive === true,
       mode: permissionMode,
       autoMode,
@@ -268,6 +268,8 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
       const result = await run(
         { type: "tool_use", id: `check_${String(checkRounds)}`, name: "run_command", input: { command, timeout_ms: null } },
         onEvent,
+        // The project's own check needs no rule; the user's later rules still win.
+        [{ action: "run_command", resource: command, effect: "allow" }, ...permissions],
       );
       const output = String(result.content);
       // Anything else means it did not run (denied, declined): nothing to report back.
