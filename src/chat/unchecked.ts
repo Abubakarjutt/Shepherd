@@ -38,6 +38,17 @@ export function isCheckCommand(command: string, configured: readonly string[] = 
   });
 }
 
+/** Why a `run_command` result counts as failed: a non-zero exit or a timeout. */
+export function runFailure(output: string): string | undefined {
+  const found = /^(?:\[output truncated\] )?(?:exit code: (?!0\b)(\S+)|command (timed out))/.exec(output);
+  if (found === null) return undefined;
+  return found[2] ?? `exit code ${found[1] ?? "unknown"}`;
+}
+
+function sameTree(a: Map<string, string>, b: Map<string, string>): boolean {
+  return a.size === b.size && [...a].every(([file, hash]) => b.get(file) === hash);
+}
+
 /** Changed and untracked files with a hash of each; null outside a git workspace. */
 function treeState(root: string): Map<string, string> | null {
   const listed = Bun.spawnSync(["git", "status", "--porcelain", "-z", "-uall", "--no-renames"], { cwd: root, stderr: "ignore" });
@@ -60,9 +71,13 @@ function treeState(root: string): Map<string, string> | null {
 
 export class CheckWatch {
   private readonly edited = new Set<string>();
-  private failed = false;
-  /** Background checks still running. */
-  private readonly jobs = new Set<string>();
+  /** Each check's latest result on the code as it is now: command → passed. */
+  private readonly results = new Map<string, boolean>();
+  private latestFailed = false;
+  /** The tree the latest result was measured on. */
+  private measured: Map<string, string> | null = null;
+  /** Background checks still running: job id → command. */
+  private readonly jobs = new Map<string, string>();
   /** The tree as last known good: at the start of the turn or the last passing check. */
   private checked: Map<string, string> | null;
 
@@ -87,39 +102,64 @@ export class CheckWatch {
       const file = args["path"];
       if (isError || typeof file !== "string" || PROSE.test(file)) return;
       this.edited.add(file);
-      this.failed = false; // an earlier result says nothing about this edit
+      this.forget(); // an earlier result says nothing about this edit
       this.jobs.clear();
     } else if (tool === "run_command") {
       const command = args["command"];
-      if (typeof command !== "string" || !isCheckCommand(command, this.configured)) return;
+      if (typeof command !== "string") return;
+      if (!isCheckCommand(command, this.configured)) {
+        this.forgetIfChanged(); // a shell command may have edited the code
+        return;
+      }
       const job = /^background job (\S+) started/.exec(content)?.[1];
-      if (job !== undefined) this.jobs.add(job);
-      else this.finished(!isError && /^(?:\[output truncated\] )?exit code: 0(?!\d)/.test(content));
+      if (job !== undefined) this.jobs.set(job, command);
+      else this.finished(command.trim(), !isError && /^(?:\[output truncated\] )?exit code: 0(?!\d)/.test(content));
     } else if (tool === "jobs") {
       const done = /^job (\S+): completed \(exit code (\d+)/.exec(content);
-      if (done !== null && this.jobs.delete(done[1] ?? "")) this.finished(done[2] === "0");
+      const command = this.jobs.get(done?.[1] ?? "");
+      if (done !== null && command !== undefined && this.jobs.delete(done[1] ?? "")) this.finished(command.trim(), done[2] === "0");
     }
   }
 
-  private finished(passed: boolean): void {
-    if (passed) {
+  private forget(): void {
+    this.results.clear();
+    this.latestFailed = false;
+  }
+
+  private forgetIfChanged(): void {
+    if (this.root === undefined || this.measured === null) return;
+    const now = treeState(this.root);
+    if (now !== null && !sameTree(now, this.measured)) this.forget();
+  }
+
+  private finished(command: string, passed: boolean): void {
+    this.results.set(command, passed);
+    this.latestFailed = !passed;
+    this.measured = this.root === undefined ? null : treeState(this.root);
+    if (passed && !this.lastFailed) {
       this.edited.clear();
-      if (this.root !== undefined) this.checked = treeState(this.root);
+      if (this.root !== undefined) this.checked = this.measured;
     }
-    this.failed = !passed;
+  }
+
+  /** True when a check of the code as it is now failed; another one passing does not undo that. */
+  get lastFailed(): boolean {
+    return this.latestFailed || this.configured.some((command) => this.results.get(command) === false);
+  }
+
+  /** The configured checks still to run: none twice on the same code. */
+  pending(): string[] {
+    if (this.notice() === undefined) return [];
+    this.forgetIfChanged();
+    return this.configured.filter((command) => !this.results.has(command));
   }
 
   /** What to tell the person at the end of the turn, if anything. */
-  /** True when the last check after an edit failed. */
-  get lastFailed(): boolean {
-    return this.failed;
-  }
-
   notice(): string | undefined {
     const files = [...new Set([...this.edited, ...this.changedOnDisk()])];
     if (files.length === 0) return undefined;
     const named = files.slice(0, 3).join(", ") + (files.length > 3 ? ` and ${String(files.length - 3)} more` : "");
-    return this.failed
+    return this.lastFailed
       ? `unchecked: the last check after editing ${named} did not pass`
       : `unchecked: no test, typecheck or build ran after editing ${named}`;
   }

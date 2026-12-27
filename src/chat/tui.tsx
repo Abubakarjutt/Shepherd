@@ -119,7 +119,7 @@ import { loadImageAttachment, formatBytes } from "./images";
 import { lastAtToken, replaceTrailingToken, listMentionCandidates, MentionError, expandMentions } from "./mentions";
 import { parsePromptArgs, renderPromptText } from "../mcp/prompts";
 import type { McpPromptCommand } from "../mcp/prompts";
-import { footer as fitFooter, isQuiet, MARK_GLYPHS, quietSummary, toolLine, toolMark, truncateEnd } from "./view";
+import { footer as fitFooter, isQuiet, MARK_GLYPHS, quietSummary, rowLine, toolMark, truncateEnd } from "./view";
 import { renderMarkdown } from "./markdown";
 import { approvalKey, approvalOptions, POINTER_START, type ApprovalChoice } from "./approval";
 import { formatTokenCount } from "./cost";
@@ -265,6 +265,10 @@ type ViewItem = {
   text: string;
   /** Tool rows: the tool's name (`text` then holds only its input summary). */
   tool?: string;
+  /** A command that ran and failed: its exit code or "timed out". */
+  exit?: string;
+  /** Run by Shepherd itself, not asked for by the model. */
+  check?: boolean;
   /** Tool verdict — set when the result arrives; rendered as a colored ✓/✗. */
   ok?: boolean;
   /** A run of look-only calls shown as one row: their tool names. */
@@ -748,14 +752,14 @@ function ToolRow({ item, palette, width }: { item: ViewItem; palette: ThemePalet
       </Text>
     );
   }
-  const mark = item.ok === undefined ? "ran" : toolMark(item.tool ?? "", item.text, item.ok);
+  const mark = item.ok === undefined ? "ran" : toolMark(item.tool ?? "", item.text, item.ok, item.exit, item.check);
   const color = mark === "verified" ? palette.success : mark === "failed" ? palette.error : undefined;
   return (
     <Box flexDirection="column">
       <Text color={color}>
-        {MARK_GLYPHS[mark]} {toolLine(item.tool ?? "", truncateEnd(item.text, width), width)}
+        {MARK_GLYPHS[mark]} {rowLine(item.tool ?? "", truncateEnd(item.text, width), width, item.check)}
       </Text>
-      {mark === "failed" && <Text dimColor>  ⎿  {item.rejected === true ? "rejected before it ran" : "failed"}</Text>}
+      {mark === "failed" && <Text dimColor>  ⎿  {item.rejected === true ? "rejected before it ran" : (item.exit ?? "failed")}</Text>}
     </Box>
   );
 }
@@ -1106,15 +1110,15 @@ export function ChatApp({
         setStatus("Thinking…");
         setStreamText("");
       } else if (event.type === "tool.call") {
-        openTool.current = { ...nextItem("tool", event.inputSummary ?? ""), tool: event.tool };
-        setStatus(toolLine(event.tool, event.inputSummary ?? "", 50));
+        openTool.current = { ...nextItem("tool", event.inputSummary ?? ""), tool: event.tool, ...(event.check ? { check: true } : {}) };
+        setStatus(rowLine(event.tool, event.inputSummary ?? "", 50, event.check));
       } else if (event.type === "tool.result") {
         setStatus("Working…");
         // Printed as it finishes. No open call = rejected before it started.
         const call = openTool.current;
         const row =
           call !== null
-            ? { ...call, ok: event.ok }
+            ? { ...call, ok: event.ok, ...(event.exit !== undefined ? { exit: event.exit } : {}) }
             : event.ok
               ? null
               : { ...nextItem("tool", ""), tool: event.tool, ok: false, rejected: true };

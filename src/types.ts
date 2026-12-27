@@ -217,8 +217,9 @@ export type SessionEvent =
   | { type: "gate.stage"; runId: string; stage: GateStageId; at: string }
   | { type: "gate.evidence"; runId: string; evidence: Evidence; at: string }
   | { type: "model.step"; runId: string; sessionId: string; at: string }
-  | { type: "tool.call"; runId: string; tool: string; inputSummary?: string; at: string }
-  | { type: "tool.result"; runId: string; tool: string; ok: boolean; at: string }
+  | { type: "tool.call"; runId: string; tool: string; inputSummary?: string; check?: boolean; at: string }
+  /** `exit` says how a command that ran failed; `ok` only says the tool itself worked. */
+  | { type: "tool.result"; runId: string; tool: string; ok: boolean; exit?: string; at: string }
   /** Auto mode did not allow a call: blocked outright, or handed to the person. */
   | { type: "auto.held"; runId: string; tool: string; verdict: "block" | "ask"; reason: string; at: string }
   /** Interactive-harness context compaction (M6): history was compressed in place (see CompactionMode). */

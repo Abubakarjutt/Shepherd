@@ -200,8 +200,9 @@ shepherd gate                   # runs the gates, prints the verdict
     the configured model. The cases are few and mostly blatant: a good score is not proof.
 - **Checks before done:** when a turn changes code, by an edit tool or a shell command, chat
   runs your `gates` commands for typecheck, lint, tests and build before the turn can finish.
-  Failures go back to the model, up to three rounds, and `chat --print` exits non-zero if they
-  have not passed. These configured commands run without an allow rule; a deny rule of yours
+  Failures go back to the model, up to three rounds. A check runs again only after the code
+  has changed, and the screen marks these runs `Shepherd check`. `chat --print` exits non-zero if
+  they have not passed. These configured commands run without an allow rule; a deny rule of yours
   still stops one, and the change is then reported as unchecked. Turn this off with
   `chat: { verify: false }`.
 - **Plugin skills:** `use_skill` also takes `plugin:name`, and can read the other files in a
