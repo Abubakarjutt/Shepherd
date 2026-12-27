@@ -1422,6 +1422,12 @@ function chatToolHooks(config: ShepherdConfig): { pre?: HookEntry[]; post?: Hook
 }
 
 /** C5 Stop hooks (hooks.stop) — undefined when unset or empty (the turn loop skips the stop pass). */
+/** The gate's own command checks: what chat runs before it calls a change done. */
+function chatChecks(config: ShepherdConfig): string[] {
+  const { typecheck, lint, tests, build } = config.gates;
+  return [typecheck, lint, tests, build].map((g) => g?.command).filter((c) => c !== undefined);
+}
+
 function chatStopHooks(config: ShepherdConfig): HookEntry[] | undefined {
   const stop = config.hooks?.stop ?? [];
   return stop.length > 0 ? stop : undefined;
@@ -1667,7 +1673,8 @@ async function cmdChat(opts: CliOptions): Promise<void> {
   const autoMode = chatAutoMode(opts, cwd, mcp.notes);
   const instance = launchChat({
     autoMode,
-    checkCommands: [config.gates.tests?.command, config.gates.typecheck?.command].filter((c) => c !== undefined),
+    checkCommands: chatChecks(config),
+    verify: config.chat?.verify !== false,
     ...(config.chat?.turnTimeoutMs !== undefined ? { turnTimeoutMs: config.chat.turnTimeoutMs } : {}),
     provider: resolved.provider,
     providerName: resolved.name,
@@ -1764,7 +1771,8 @@ async function cmdChatPrint(opts: CliOptions): Promise<void> {
     cwd,
     permissions: [...config.permissions, ...persisted],
     persist: true,
-    checkCommands: [config.gates.tests?.command, config.gates.typecheck?.command].filter((c) => c !== undefined),
+    checkCommands: chatChecks(config),
+    verify: config.chat?.verify !== false,
     ...(config.chat?.turnTimeoutMs !== undefined ? { turnTimeoutMs: config.chat.turnTimeoutMs } : {}),
     ...(resumeFrom !== undefined ? { resumeFrom } : {}),
     ...(resolved.contextWindow !== undefined ? { contextWindow: resolved.contextWindow } : {}),
@@ -1802,7 +1810,8 @@ async function cmdChatPrint(opts: CliOptions): Promise<void> {
   if (lsp !== undefined) await lsp.registry.dispose();
   if (result.status === "completed") {
     if (reply !== "") console.log(reply);
-    process.exit(0);
+    // The verifier decides: a change that still fails its checks is not a success.
+    process.exit(result.checksFailed === true ? EXIT_CONFIG_ERROR : 0);
   }
   log(`turn ended (${result.status})${result.reason !== undefined ? `: ${result.reason}` : ""}`);
   process.exit(EXIT_CONFIG_ERROR);

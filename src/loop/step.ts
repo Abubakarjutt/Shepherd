@@ -121,6 +121,11 @@ export interface AgentTurnOptions {
    * is the fix-loop's bound).
    */
   stopHooks?: StopHookConfig;
+  /**
+   * The checks the harness itself runs before the turn may finish: the commands
+   * still owed, empty when nothing is. A failure goes back to the model.
+   */
+  pendingChecks?: () => readonly string[];
   /** Deterministic tool policy (docs-driven enforcement, R3): judged AFTER
    *  PreToolUse hooks (on the final merged input/resource) and BEFORE the
    *  permission gate. null = allow; a string = block reason fed back to the model. */
@@ -148,6 +153,8 @@ export interface AgentTurnResult {
   replyText: string;
   /** Chat only: set when code was edited and nothing checked it afterwards. */
   unchecked?: string;
+  /** The last check after an edit failed. */
+  checksFailed?: boolean;
   /**
    * New-work tokens this turn consumed (input + cache-creation + output;
    * cache_read excluded — same formula as the loop guards). Counted even for
@@ -165,6 +172,8 @@ const now = (): string => new Date().toISOString();
  * settles the turn honestly instead of looping forever.
  */
 const MAX_STOP_CONTINUATIONS = 3;
+/** Times the harness runs the checks in one turn: the first, and two after fixes. */
+const MAX_CHECK_ROUNDS = 3;
 
 const RESTARTED_NOTE = "\n[the connection failed — the reply starts again]\n";
 
@@ -187,7 +196,7 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
   const {
     provider, system, messages, tools, permissions, guards, runId, sessionId, onEvent,
     interactive, permissionMode, autoMode, approval, onDelta, onThinking, interrupted, takeSteering, planApproved,
-    toolHooks, toolPolicy, stopHooks, onUsage, onContextPressure, onOverflow, onExecuted, signal,
+    toolHooks, toolPolicy, stopHooks, pendingChecks, onUsage, onContextPressure, onOverflow, onExecuted, signal,
   } = options;
   const maxRetries = options.maxConsecutiveRetries ?? 2;
   const toolDefs: Anthropic.Beta.BetaTool[] = tools.map((t) => t.definition);
@@ -232,7 +241,48 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
    * result, or undefined to continue the loop.
    */
   let stopContinuations = 0;
+  /** One tool call, the model's or the harness's own. */
+  const run = (block: Anthropic.Beta.BetaToolUseBlock, emit: typeof onEvent) =>
+    executeToolCall(block, tools, permissions, runId, emit, {
+      interactive: interactive === true,
+      mode: permissionMode,
+      autoMode,
+      approval,
+      ...(toolHooks !== undefined ? { toolHooks } : {}),
+      ...(toolPolicy !== undefined ? { toolPolicy } : {}),
+      ...(onExecuted !== undefined ? { onExecuted } : {}),
+      sessionId,
+      ...(signal !== undefined ? { signal } : {}),
+    });
+  let checkRounds = 0;
+  /** Run what is owed; true when a failure was handed back to the model. */
+  const runOwedChecks = async (): Promise<boolean> => {
+    if (checkRounds >= MAX_CHECK_ROUNDS) return false;
+    const owed = pendingChecks?.() ?? [];
+    if (owed.length === 0) return false;
+    checkRounds++;
+    const failures: string[] = [];
+    for (const command of owed) {
+      if (interrupted?.() === true) return false;
+      // Same path as a model's call: permissions, approval, hooks and events apply.
+      const result = await run(
+        { type: "tool_use", id: `check_${String(checkRounds)}`, name: "run_command", input: { command, timeout_ms: null } },
+        onEvent,
+      );
+      const output = String(result.content);
+      // Anything else means it did not run (denied, declined): nothing to report back.
+      if (/^(?:\[output truncated\] )?(?:exit code: (?!0\b)|command timed out)/.test(output)) failures.push(`$ ${command}\n${output}`);
+    }
+    if (failures.length === 0) return false;
+    history.appendFeedback(
+      messages,
+      `Shepherd ran the project's checks on your changes and they did not pass:\n\n${failures.join("\n\n")}\n\nFix the cause — do not weaken or skip the checks. If they cannot pass, say so plainly.`,
+    );
+    return true;
+  };
   const settleCompleted = async (reason?: string): Promise<AgentTurnResult | undefined> => {
+    if (await runOwedChecks()) return undefined;
+    if (interrupted?.() === true) return settle("interrupted", "the user interrupted the checks");
     if (stopHooks !== undefined) {
       if (stopContinuations >= MAX_STOP_CONTINUATIONS) {
         const capNote = `Stop hook blocked completion ${String(MAX_STOP_CONTINUATIONS)} times — continuation cap reached, completing anyway`;
@@ -389,18 +439,6 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
         appendAssistant(message);
         consecutiveRetries = 0; // a successful tool-executing turn resets the consecutive counter
         const results: Anthropic.Beta.BetaToolResultBlockParam[] = [];
-        const run = (block: Anthropic.Beta.BetaToolUseBlock, emit: typeof onEvent) =>
-          executeToolCall(block, tools, permissions, runId, emit, {
-            interactive: interactive === true,
-            mode: permissionMode,
-            autoMode,
-            approval,
-            ...(toolHooks !== undefined ? { toolHooks } : {}),
-            ...(toolPolicy !== undefined ? { toolPolicy } : {}),
-            ...(onExecuted !== undefined ? { onExecuted } : {}),
-            sessionId,
-            ...(signal !== undefined ? { signal } : {}),
-          });
         // A call may share a batch only when nothing can stop to ask or observe it.
         const unattended =
           permissionMode !== "auto" && (toolHooks?.pre ?? []).length === 0 && (toolHooks?.post ?? []).length === 0;

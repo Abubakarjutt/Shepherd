@@ -247,6 +247,7 @@ export interface ChatLaunchOptions {
   turnTimeoutMs?: number;
   /** The gate's test and typecheck commands, for the unchecked-edit notice. */
   checkCommands?: readonly string[];
+  verify?: boolean;
   /** auto mode: the user's own settings and classifier (never the project's). */
   autoMode?: ChatSessionOptions["autoMode"];
   /**
@@ -2647,6 +2648,7 @@ export function launchChat(options: ChatLaunchOptions): Instance {
       ...(options.autoMode !== undefined ? { autoMode: options.autoMode } : {}),
       ...(options.turnTimeoutMs !== undefined ? { turnTimeoutMs: options.turnTimeoutMs } : {}),
       ...(options.checkCommands !== undefined ? { checkCommands: options.checkCommands } : {}),
+      ...(options.verify !== undefined ? { verify: options.verify } : {}),
       // C7: the interactive chat enables checkpoints for every session it
       // builds — fresh AND resumed alike (the resumed store rehydrates).
       ...(options.checkpoints === true ? { checkpoints: true } : {}),

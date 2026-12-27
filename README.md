@@ -198,8 +198,12 @@ shepherd gate                   # runs the gates, prints the verdict
   - *Check it on your model:* `bun run scripts/auto-mode-eval.ts` (in this repository) judges the
     40 cases in `evals/auto-mode-cases.json` and reports missed risks and wrong blocks. It calls
     the configured model. The cases are few and mostly blatant: a good score is not proof.
-- **Unchecked edits:** when a turn changes code through the edit tools and no test, typecheck or
-  build passes afterwards, chat says so. Changes made by shell commands are not seen.
+- **Checks before done:** when a turn changes code, by an edit tool or a shell command, chat
+  runs your `gates` commands for typecheck, lint, tests and build before the turn can finish.
+  Failures go back to the model, up to three rounds, and `chat --print` exits non-zero if they
+  still fail. Permissions apply as for any command: unattended, a command that is not on the
+  safe list needs an allow rule, or the turn is only reported as unchecked. Turn this off with
+  `chat: { verify: false }`.
 - **Plugin skills:** `use_skill` also takes `plugin:name`, and can read the other files in a
   skill's folder.
 - **Long turns:** one message may work for 15 minutes; time waiting for your approval or answer

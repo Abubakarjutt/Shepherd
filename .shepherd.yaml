@@ -37,4 +37,4 @@ providers:
     baseUrl: "http://localhost:11434/v1"
     model: "gemma4:e4b"
 defaultProvider: splash
-defaultModel: "local/glimmer" # /model lists what each server has now
+defaultModel: "local/qwen4" # /model lists what each server has now
