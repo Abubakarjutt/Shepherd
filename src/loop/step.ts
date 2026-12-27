@@ -45,6 +45,7 @@ import { decisionFeedback, evaluatePermission } from "../permissions/policy";
 import { type LoopGuards, toolCallFingerprint, usageTokens } from "./guards";
 import { boundOutput, MAX_TOOL_RESULT_CHARS } from "../tools/output";
 import { narrowRules, needsReview, type AutoMode } from "../permissions/autoMode";
+import { runFailure } from "../chat/unchecked";
 import * as history from "./history";
 
 export type TurnStatus =
@@ -267,18 +268,18 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
       // Same path as a model's call: permissions, approval, hooks and events apply.
       const result = await run(
         { type: "tool_use", id: `check_${String(checkRounds)}`, name: "run_command", input: { command, timeout_ms: null } },
-        onEvent,
+        (event) => onEvent?.(event.type === "tool.call" ? { ...event, check: true } : event),
         // The project's own check needs no rule; the user's later rules still win.
         [{ action: "run_command", resource: command, effect: "allow" }, ...permissions],
       );
       const output = String(result.content);
       // Anything else means it did not run (denied, declined): nothing to report back.
-      if (/^(?:\[output truncated\] )?(?:exit code: (?!0\b)|command timed out)/.test(output)) failures.push(`$ ${command}\n${output}`);
+      if (runFailure(output) !== undefined) failures.push(`$ ${command}\n${output}`);
     }
     if (failures.length === 0) return false;
     history.appendFeedback(
       messages,
-      `Shepherd ran the project's checks on your changes and they did not pass:\n\n${failures.join("\n\n")}\n\nFix the cause — do not weaken or skip the checks. If they cannot pass, say so plainly.`,
+      `This is Shepherd, the program running this session, not the user. It ran the project's checks on your changes and they did not pass:\n\n${failures.join("\n\n")}\n\nFix the cause without weakening or skipping the checks. What the user told you still applies: if a fix needs something they ruled out, such as editing a file they excluded, or they already accepted this failure, change nothing and say briefly that the check fails and why.`,
     );
     return true;
   };
@@ -780,7 +781,8 @@ async function executeToolCall(
   try {
     const result = await tool.execute(input, execCtx?.signal);
     execCtx?.onExecuted?.(block.name, input, result.content, result.isError === true);
-    onEvent?.({ type: "tool.result", runId, tool: block.name, ok: !result.isError, at: now() });
+    const exit = block.name === "run_command" ? runFailure(result.content) : undefined;
+    onEvent?.({ type: "tool.result", runId, tool: block.name, ok: !result.isError, ...(exit !== undefined ? { exit } : {}), at: now() });
     return await withPostHooks(block, input, result.content, result.isError === true, preContext, execCtx, runId, onEvent);
   } catch (err) {
     // Unexpected tool failures come back as is_error results too — the model

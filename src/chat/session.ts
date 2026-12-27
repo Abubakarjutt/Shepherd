@@ -854,7 +854,7 @@ export class ChatSession {
         this.flush();
       },
       onOverflow: () => this.maybeCompact(true),
-      ...(this.verify ? { pendingChecks: () => (this.watch.notice() === undefined ? [] : this.checkCommands) } : {}),
+      ...(this.verify ? { pendingChecks: () => this.watch.pending() } : {}),
       // Tool hooks run under the session's sandbox — local, no network —
       // with cwd baked in at construction (the same config the task tool
       // forwards to subagent delegates).

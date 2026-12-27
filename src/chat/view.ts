@@ -47,9 +47,17 @@ const VERIFICATION = /^(?:(?:bun|npm|yarn|pnpm)(?: run)? (?:test|typecheck)|(?:b
 export type ToolMark = "verified" | "ran" | "failed";
 
 /** A command with shell control can exit 0 after its test failed, so it verifies nothing. */
-export function toolMark(tool: string, detail: string, ok: boolean): ToolMark {
+export function toolMark(tool: string, detail: string, ok: boolean, exit?: string, check = false): ToolMark {
   if (!ok) return "failed";
-  return tool === "run_command" && VERIFICATION.test(detail) && !/[;&|\n]/.test(detail) ? "verified" : "ran";
+  const verifies = check || (tool === "run_command" && VERIFICATION.test(detail) && !/[;&|\n]/.test(detail));
+  if (!verifies) return "ran";
+  return exit === undefined ? "verified" : "failed";
+}
+
+/** A tool row's text; a check Shepherd ran itself says so. */
+export function rowLine(tool: string, detail: string, width: number, check = false): string {
+  const by = check ? "Shepherd check: " : "";
+  return `${by}${toolLine(tool, detail, width - by.length)}`;
 }
 
 /** Shape carries the verdict too, so it survives NO_COLOR. */
