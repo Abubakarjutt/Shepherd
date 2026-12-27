@@ -105,6 +105,10 @@ describe("gate guard", () => {
       join(dir, ".shepherd/specs/ci-change.md"),
       "# change: ci\n\n## Goal\n\ng\n\n## Requirements\n\n- R1: Changes the gate: `action.yml`.\n\n## Out of scope\n\n- x\n\n## Expected places\n\n- action.yml\n\n## Acceptance checks\n\n- A1: ok\n\n## Risks\n\n- none",
     );
+    // The real checkout is a git repository; declarations are dated from its history.
+    for (const args of [["init", "-q"], ["add", "-A"], ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "base"]]) {
+      Bun.spawnSync(["git", ...args], { cwd: dir });
+    }
     const guard = (changed: string, body: string) =>
       Bun.spawnSync(["bun", join(import.meta.dir, "../scripts/gate-guard.ts")], {
         cwd: dir,

@@ -7,8 +7,9 @@
  */
 
 import { globMatch } from "../src/gates/glob";
+import { liveDeclarations } from "../src/specs/exemptions";
 import { loadSpec } from "../src/specs/loader";
-import { declaredPaths, specLine } from "../src/specs/parser";
+import { specLine } from "../src/specs/parser";
 
 export const GUARDED = /^(\.github\/|action\.ya?ml$)/;
 
@@ -23,8 +24,9 @@ if (import.meta.main) {
   try {
     const id = specLine(process.env.PR_BODY ?? "");
     if (id !== null) {
-      const result = await loadSpec(process.cwd(), id);
-      if (result.ok) declared = declaredPaths(result.loaded.spec, "changes the gate");
+      // The checkout is the base, so HEAD is the ref the spec is judged against.
+      const result = await loadSpec(process.cwd(), id, "HEAD");
+      if (result.ok) declared = liveDeclarations(process.cwd(), result.loaded.spec, "changes the gate");
       else console.log(`spec not loaded: ${result.error}`);
     }
   } catch (err) {
