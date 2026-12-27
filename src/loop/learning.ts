@@ -1,0 +1,564 @@
+/**
+ * harness-learning-loop — the harness records its own shortcomings.
+ *
+ * The session-retro loop (.shepherd/retros/, `shepherd retro`) learns
+ * session-level lessons and promotes evidence-backed principles into the chat
+ * prompt. This is the harness-level side: an append-only findings journal at
+ * .shepherd/learnings/findings.jsonl recording the harness's OWN defects —
+ * failed-turn telemetry (live hook + `learn collect` backfill), model-recorded
+ * shortcomings (record_finding), and manual records — with a resolve
+ * lifecycle and a deterministic report whose recurrence signal shows which
+ * fixes did not stick.
+ *
+ * Properties:
+ *  - content-derived ids ("LF-" + a sha256 prefix): recording identical
+ *    content twice is idempotent and needs no coordination, and the live
+ *    session hook dedupes against `collect` backfill (same content at the
+ *    same timestamp -> same id).
+ *  - tolerant reads: malformed lines are skipped and counted, never thrown —
+ *    a corrupted journal degrades the report, it doesn't kill the turn.
+ *  - append-only: resolving is a new event; recurrence is a new record.
+ *
+ * No model calls anywhere in this module — the loop is deterministic.
+ */
+
+import { createHash } from "node:crypto";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import type { TurnStatus } from "./step";
+import { sessionsDir } from "../chat/persistence";
+
+export type FindingSource = "telemetry" | "model" | "user";
+export type FindingKind = "bug" | "shortcoming" | "gap";
+export type ResolveOutcome = "resolved" | "wontfix";
+
+export interface FindingRecord {
+  id: string;
+  at: string;
+  source: FindingSource;
+  kind: FindingKind;
+  component: string;
+  summary: string;
+  evidence: string;
+  sessionId?: string;
+}
+
+export interface ResolveRecord {
+  id: string;
+  at: string;
+  outcome: ResolveOutcome;
+  note: string;
+}
+
+const SOURCES = new Set<string>(["telemetry", "model", "user"]);
+const KINDS = new Set<string>(["bug", "shortcoming", "gap"]);
+const OUTCOMES = new Set<string>(["resolved", "wontfix"]);
+const ID_RE = /^LF-[0-9a-f]{12}$/;
+
+export function learningsDir(cwd: string): string {
+  return path.join(cwd, ".shepherd", "learnings");
+}
+
+export function journalFile(cwd: string): string {
+  return path.join(learningsDir(cwd), "findings.jsonl");
+}
+
+export function reportFile(cwd: string): string {
+  return path.join(learningsDir(cwd), "REPORT.md");
+}
+
+/** Content-derived id: identical content records to the same id (idempotent). */
+export function findingId(input: {
+  source: FindingSource;
+  kind: FindingKind;
+  component: string;
+  summary: string;
+  evidence: string;
+  sessionId?: string;
+  at: string;
+}): string {
+  const basis = [input.source, input.kind, input.component, input.summary, input.evidence, input.sessionId ?? "", input.at].join("|");
+  return `LF-${createHash("sha256").update(basis).digest("hex").slice(0, 12)}`;
+}
+
+function parseRecord(obj: Record<string, unknown>): FindingRecord | null {
+  if (obj["event"] !== "record") return null;
+  const id = obj["id"];
+  const at = obj["at"];
+  const source = obj["source"];
+  const kind = obj["kind"];
+  const component = obj["component"];
+  const summary = obj["summary"];
+  const evidence = obj["evidence"];
+  if (typeof id !== "string" || !ID_RE.test(id)) return null;
+  if (typeof at !== "string" || at === "") return null;
+  if (typeof source !== "string" || !SOURCES.has(source)) return null;
+  if (typeof kind !== "string" || !KINDS.has(kind)) return null;
+  if (typeof component !== "string" || typeof summary !== "string" || typeof evidence !== "string") return null;
+  const record: FindingRecord = { id, at, source: source as FindingSource, kind: kind as FindingKind, component, summary, evidence };
+  const sessionId = obj["sessionId"];
+  if (typeof sessionId === "string" && sessionId !== "") record.sessionId = sessionId;
+  return record;
+}
+
+function parseResolve(obj: Record<string, unknown>): ResolveRecord | null {
+  if (obj["event"] !== "resolve") return null;
+  const id = obj["id"];
+  const at = obj["at"];
+  const outcome = obj["outcome"];
+  const note = obj["note"];
+  if (typeof id !== "string" || !ID_RE.test(id)) return null;
+  if (typeof at !== "string" || at === "") return null;
+  if (typeof outcome !== "string" || !OUTCOMES.has(outcome)) return null;
+  if (typeof note !== "string" || note === "") return null;
+  return { id, at, outcome: outcome as ResolveOutcome, note };
+}
+
+export interface JournalRead {
+  records: FindingRecord[];
+  resolves: ResolveRecord[];
+  malformed: number;
+}
+
+/** Tolerant journal read: malformed lines are skipped and counted, never thrown. */
+export function readJournal(cwd: string): JournalRead {
+  const file = journalFile(cwd);
+  const read: JournalRead = { records: [], resolves: [], malformed: 0 };
+  if (!fs.existsSync(file)) return read;
+  let text: string;
+  try {
+    text = fs.readFileSync(file, "utf8");
+  } catch {
+    return read;
+  }
+  for (const line of text.split("\n")) {
+    const trimmed = line.trim();
+    if (trimmed === "") continue;
+    let obj: unknown;
+    try {
+      obj = JSON.parse(trimmed);
+    } catch {
+      read.malformed += 1;
+      continue;
+    }
+    if (typeof obj !== "object" || obj === null || Array.isArray(obj)) {
+      read.malformed += 1;
+      continue;
+    }
+    const rec = obj as Record<string, unknown>;
+    const record = parseRecord(rec);
+    if (record !== null) {
+      read.records.push(record);
+      continue;
+    }
+    const resolve = parseResolve(rec);
+    if (resolve !== null) {
+      read.resolves.push(resolve);
+      continue;
+    }
+    read.malformed += 1;
+  }
+  return read;
+}
+
+function appendLine(cwd: string, line: Record<string, unknown>): void {
+  fs.mkdirSync(learningsDir(cwd), { recursive: true });
+  fs.appendFileSync(journalFile(cwd), `${JSON.stringify(line)}\n`);
+}
+
+export interface RecordInput {
+  source: FindingSource;
+  kind: FindingKind;
+  component: string;
+  summary: string;
+  evidence: string;
+  sessionId?: string;
+  at?: string;
+}
+
+export interface RecordResult {
+  record: FindingRecord;
+  duplicate: boolean;
+}
+
+/** Record a finding — idempotent: identical content records to the same id. */
+export function recordFinding(cwd: string, input: RecordInput): RecordResult {
+  const at = input.at ?? new Date().toISOString();
+  const id = findingId({
+    source: input.source,
+    kind: input.kind,
+    component: input.component,
+    summary: input.summary,
+    evidence: input.evidence,
+    ...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
+    at,
+  });
+  const record: FindingRecord = { id, at, source: input.source, kind: input.kind, component: input.component, summary: input.summary, evidence: input.evidence };
+  if (input.sessionId !== undefined) record.sessionId = input.sessionId;
+  const existing = readJournal(cwd);
+  if (existing.records.some((r) => r.id === id)) return { record, duplicate: true };
+  appendLine(cwd, { event: "record", ...record });
+  return { record, duplicate: false };
+}
+
+export type ResolveResult =
+  | { ok: true; resolve: ResolveRecord }
+  | { ok: false; error: "unknown-id" | "already-resolved" };
+
+/** Append a resolve event. Unknown ids and already-resolved ids are errors — recurrence is a new record, not a re-resolve. */
+export function resolveFinding(cwd: string, id: string, note: string, outcome: ResolveOutcome = "resolved"): ResolveResult {
+  const read = readJournal(cwd);
+  if (!read.records.some((r) => r.id === id)) return { ok: false, error: "unknown-id" };
+  if (read.resolves.some((r) => r.id === id)) return { ok: false, error: "already-resolved" };
+  const resolve: ResolveRecord = { id, at: new Date().toISOString(), outcome, note };
+  appendLine(cwd, { event: "resolve", ...resolve });
+  return { ok: true, resolve };
+}
+
+export interface FindingGroup {
+  identity: string;
+  kind: FindingKind;
+  component: string;
+  summary: string;
+  occurrences: FindingRecord[];
+  resolutions: ResolveRecord[];
+  unresolved: FindingRecord[];
+  firstSeen: string;
+  lastSeen: string;
+  state: "open" | "resolved" | "wontfix";
+  recurring: boolean;
+}
+
+function normalizeSummary(summary: string): string {
+  return summary.trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+/** Group identity: kind|component|whitespace-normalized lowercase summary. */
+export function identityOf(kind: FindingKind, component: string, summary: string): string {
+  return `${kind}|${component}|${normalizeSummary(summary)}`;
+}
+
+/** Fold the journal into identity groups (sorted: occurrence count, then last seen, then identity). */
+export function foldJournal(read: JournalRead): FindingGroup[] {
+  const resolveById = new Map<string, ResolveRecord>();
+  for (const r of read.resolves) {
+    // The last resolve per id wins — the CLI rejects re-resolves, but a
+    // hand-edited journal can carry more than one.
+    resolveById.set(r.id, r);
+  }
+  const groups = new Map<string, FindingGroup>();
+  for (const rec of read.records) {
+    const key = identityOf(rec.kind, rec.component, rec.summary);
+    let group = groups.get(key);
+    if (group === undefined) {
+      group = {
+        identity: key,
+        kind: rec.kind,
+        component: rec.component,
+        summary: rec.summary,
+        occurrences: [],
+        resolutions: [],
+        unresolved: [],
+        firstSeen: rec.at,
+        lastSeen: rec.at,
+        state: "open",
+        recurring: false,
+      };
+      groups.set(key, group);
+    }
+    group.occurrences.push(rec);
+    if (rec.at < group.firstSeen) group.firstSeen = rec.at;
+    if (rec.at > group.lastSeen) group.lastSeen = rec.at;
+  }
+  for (const group of groups.values()) {
+    for (const occ of group.occurrences) {
+      const resolve = resolveById.get(occ.id);
+      if (resolve === undefined) group.unresolved.push(occ);
+      else group.resolutions.push(resolve);
+    }
+    if (group.unresolved.length === 0) {
+      group.state = group.resolutions.every((r) => r.outcome === "wontfix") ? "wontfix" : "resolved";
+    } else {
+      group.state = "open";
+    }
+    // Recurrence: an unresolved occurrence dated after a resolve — the fix
+    // did not stick (R1).
+    group.recurring = group.unresolved.some((occ) => group.resolutions.some((r) => occ.at > r.at));
+  }
+  return sortGroups([...groups.values()]);
+}
+
+/** Open groups first by occurrence count, then last seen (newest first), then identity. */
+export function sortGroups(groups: FindingGroup[]): FindingGroup[] {
+  return [...groups].sort((a, b) => {
+    if (b.occurrences.length !== a.occurrences.length) return b.occurrences.length - a.occurrences.length;
+    if (a.lastSeen !== b.lastSeen) return a.lastSeen > b.lastSeen ? -1 : 1;
+    return a.identity < b.identity ? -1 : a.identity > b.identity ? 1 : 0;
+  });
+}
+
+/** One-line list rendering for `shepherd learn list`. */
+export function formatGroupLine(group: FindingGroup): string {
+  const ids = group.occurrences.map((o) => o.id).join(",");
+  const count = String(group.occurrences.length);
+  return `${group.state} · ${group.kind} · ${group.component} — ${group.summary} (${count}×, first ${group.firstSeen}, last ${group.lastSeen}, ids ${ids})`;
+}
+
+export interface TelemetryInput {
+  status: TurnStatus;
+  reason?: string;
+  sessionId: string;
+  at: string;
+}
+
+export interface TelemetryFinding {
+  kind: FindingKind;
+  component: string;
+  summary: string;
+  evidence: string;
+}
+
+/** Which settled statuses say something about the HARNESS. completed only counts with a settle reason; interrupted/refused/plan-approved are user-driven or flow state. */
+const DEFECT_KIND: Record<TurnStatus, FindingKind | null> = {
+  completed: null,
+  refused: null,
+  "guard-stop": "shortcoming",
+  "provider-error": "bug",
+  "retries-exhausted": "bug",
+  interrupted: null,
+  "plan-approved": null,
+};
+
+const STATUS_SET = new Set<string>(Object.keys(DEFECT_KIND));
+
+/**
+ * R2 mapping — one shared table used by BOTH the live session hook and
+ * `collect` backfill, so the same turn maps to the same content-derived id
+ * (dedupe). Summaries are status-stable so recurrence groups per status; the
+ * varying detail (reason, timestamp) lives in the evidence.
+ */
+export function telemetryFinding(input: TelemetryInput): TelemetryFinding | null {
+  const status = input.status;
+  const reason = input.reason ?? "";
+  let kind: FindingKind | null = DEFECT_KIND[status] ?? null;
+  let summary: string;
+  if (status === "completed") {
+    if (reason.trim() === "") return null;
+    kind = "shortcoming";
+    summary = "turn ended: completed with a settle reason";
+  } else {
+    if (kind === null) return null;
+    summary = `turn ended: ${status}`;
+  }
+  return {
+    kind,
+    component: "engine",
+    summary,
+    evidence: `session ${input.sessionId}; status ${status}; reason ${reason === "" ? "none" : reason}; at ${input.at}`,
+  };
+}
+
+export interface CollectResult {
+  scanned: number;
+  malformed: number;
+  recorded: number;
+  duplicates: number;
+}
+
+/**
+ * R3: backfill telemetry from session logs. Harvests every turn.end marker
+ * through the R2 mapping with the marker's OWN timestamp — the live hook
+ * records the same content at the same timestamp, so content-derived ids
+ * dedupe against it and against re-runs. Tolerant: unreadable files and
+ * malformed lines are skipped and counted, never thrown.
+ */
+export function collectTelemetry(cwd: string): CollectResult {
+  const result: CollectResult = { scanned: 0, malformed: 0, recorded: 0, duplicates: 0 };
+  const dir = sessionsDir(cwd);
+  if (!fs.existsSync(dir)) return result;
+  let files: string[];
+  try {
+    files = fs.readdirSync(dir).filter((f) => f.endsWith(".jsonl")).sort();
+  } catch {
+    return result;
+  }
+  const seen = new Set<string>(readJournal(cwd).records.map((r) => r.id));
+  for (const file of files) {
+    result.scanned += 1;
+    let text: string;
+    try {
+      text = fs.readFileSync(path.join(dir, file), "utf8");
+    } catch {
+      continue;
+    }
+    const sessionId = file.slice(0, -".jsonl".length);
+    for (const line of text.split("\n")) {
+      const trimmed = line.trim();
+      if (trimmed === "") continue;
+      let obj: unknown;
+      try {
+        obj = JSON.parse(trimmed);
+      } catch {
+        result.malformed += 1;
+        continue;
+      }
+      if (typeof obj !== "object" || obj === null || Array.isArray(obj)) {
+        result.malformed += 1;
+        continue;
+      }
+      const rec = obj as Record<string, unknown>;
+      if (rec["type"] !== "turn.end") continue;
+      const status = rec["status"];
+      const at = rec["at"];
+      if (typeof status !== "string" || !STATUS_SET.has(status) || typeof at !== "string") {
+        result.malformed += 1;
+        continue;
+      }
+      const reason = typeof rec["reason"] === "string" ? rec["reason"] : undefined;
+      const finding = telemetryFinding({ status: status as TurnStatus, ...(reason !== undefined ? { reason } : {}), sessionId, at });
+      if (finding === null) continue;
+      const id = findingId({ source: "telemetry", kind: finding.kind, component: finding.component, summary: finding.summary, evidence: finding.evidence, sessionId, at });
+      if (seen.has(id)) {
+        result.duplicates += 1;
+        continue;
+      }
+      seen.add(id);
+      const record: FindingRecord = { id, at, source: "telemetry", kind: finding.kind, component: finding.component, summary: finding.summary, evidence: finding.evidence, sessionId };
+      appendLine(cwd, { event: "record", ...record });
+      result.recorded += 1;
+    }
+  }
+  return result;
+}
+
+/** R6: the deterministic report — folded from the journal, no generation timestamp (same journal -> same report). */
+export function renderReport(cwd: string): string {
+  const read = readJournal(cwd);
+  const groups = foldJournal(read);
+  const open = groups.filter((g) => g.state === "open");
+  const lines: string[] = [];
+  lines.push("# Harness learnings report");
+  lines.push("");
+  if (read.records.length === 0 && read.resolves.length === 0) {
+    lines.push("No findings recorded yet — the journal is empty.");
+    lines.push("");
+    lines.push(
+      "Findings land here from three sources: turn telemetry (`shepherd learn collect` and the live session hook), the model (`record_finding`), and manual records (`shepherd learn record`).",
+    );
+    return lines.join("\n");
+  }
+  lines.push(`Folded from .shepherd/learnings/findings.jsonl — ${String(read.records.length)} records, ${String(read.resolves.length)} resolves, ${String(read.malformed)} malformed lines skipped.`);
+  lines.push("");
+  lines.push("## Open findings");
+  lines.push("");
+  if (open.length === 0) {
+    lines.push("No open findings — every recorded issue is resolved or won't-fix.");
+  } else {
+    open.forEach((group, i) => {
+      const count = String(group.occurrences.length);
+      lines.push(`### ${String(i + 1)}. ${group.kind} · ${group.component} — ${group.summary}`);
+      lines.push(`- ${count} occurrence${count === "1" ? "" : "s"} · first ${group.firstSeen} · last ${group.lastSeen}`);
+      for (const occ of group.occurrences) {
+        const session = occ.sessionId === undefined ? "" : `, session ${occ.sessionId}`;
+        lines.push(`  - ${occ.id} (${occ.source}${session}, ${occ.at}): ${occ.evidence}`);
+      }
+      lines.push("");
+    });
+  }
+  lines.push("## Recurrence watch");
+  lines.push("");
+  const recurring = open.filter((g) => g.recurring);
+  if (recurring.length === 0) {
+    lines.push("No recurrence — no fix has failed to stick.");
+  } else {
+    lines.push("The fix did not stick — an unresolved occurrence post-dates a resolve:");
+    lines.push("");
+    for (const g of recurring) {
+      const resolveTimes = g.resolutions.map((r) => r.at).sort();
+      const lastResolve = resolveTimes[resolveTimes.length - 1] ?? "";
+      const recurred = g.unresolved.filter((o) => o.at > lastResolve);
+      const when = recurred.map((o) => o.at).join(", ");
+      const ids = recurred.map((o) => o.id).join(", ");
+      lines.push(`- ${g.kind} · ${g.component} — ${g.summary} — resolved ${lastResolve}, recurred ${when} (${ids})`);
+    }
+  }
+  lines.push("");
+  lines.push("## Resolved / won't fix (recent 20)");
+  lines.push("");
+  const recent = [...read.resolves].sort((a, b) => (a.at > b.at ? -1 : a.at < b.at ? 1 : 0)).slice(0, 20);
+  if (recent.length === 0) {
+    lines.push("None yet.");
+  } else {
+    for (const r of recent) {
+      lines.push(`- ${r.id} · ${r.outcome} · ${r.at} — ${r.note}`);
+    }
+  }
+  lines.push("");
+  lines.push("## Telemetry summary");
+  lines.push("");
+  const bySource = new Map<string, number>();
+  const byKind = new Map<string, number>();
+  for (const rec of read.records) {
+    bySource.set(rec.source, (bySource.get(rec.source) ?? 0) + 1);
+    byKind.set(rec.kind, (byKind.get(rec.kind) ?? 0) + 1);
+  }
+  lines.push(`- by source: telemetry ${String(bySource.get("telemetry") ?? 0)} · model ${String(bySource.get("model") ?? 0)} · user ${String(bySource.get("user") ?? 0)}`);
+  lines.push(`- by kind: bug ${String(byKind.get("bug") ?? 0)} · shortcoming ${String(byKind.get("shortcoming") ?? 0)} · gap ${String(byKind.get("gap") ?? 0)}`);
+  lines.push("");
+  lines.push("## Improvement");
+  lines.push("");
+  lines.push(
+    'Each open finding is harness-improvement work: write a spec at .shepherd/specs/<id>.md and land it through the spec-first flow (spec PR → gate → merge → feature PR → gate → merge), then record the resolution with `shepherd learn resolve <id> --note "<what fixed it>"`. A recurrence after a resolve means the fix did not stick — re-open the spec.',
+  );
+  return lines.join("\n");
+}
+
+/** Write the report to .shepherd/learnings/REPORT.md and return the markdown. */
+export function writeReport(cwd: string): string {
+  const markdown = renderReport(cwd);
+  fs.mkdirSync(learningsDir(cwd), { recursive: true });
+  fs.writeFileSync(reportFile(cwd), markdown);
+  return markdown;
+}
+
+export const KNOWN_ISSUES_MAX_GROUPS = 5;
+export const KNOWN_ISSUES_MAX_CHARS = 1500;
+
+/**
+ * R8: the capped known-issues section for the chat system prompt — top open
+ * groups with the instruction to record evidence instead of silently working
+ * around known defects. Never throws; an empty journal injects nothing.
+ */
+export function knownIssuesSection(cwd: string): string | null {
+  try {
+    const open = foldJournal(readJournal(cwd)).filter((g) => g.state === "open");
+    if (open.length === 0) return null;
+    const header = [
+      "# Known harness issues",
+      "",
+      "The harness journal has open issues. If you hit one, record further evidence with record_finding instead of silently working around it:",
+      "",
+    ];
+    const body: string[] = [];
+    let length = header.join("\n").length;
+    let truncated = false;
+    for (const group of open.slice(0, KNOWN_ISSUES_MAX_GROUPS)) {
+      const count = String(group.occurrences.length);
+      const line = `- [${group.kind}] ${group.component} — ${group.summary} (${count} occurrence${count === "1" ? "" : "s"}, last seen ${group.lastSeen})`;
+      if (length + line.length + 1 > KNOWN_ISSUES_MAX_CHARS) {
+        truncated = true;
+        break;
+      }
+      body.push(line);
+      length += line.length + 1;
+    }
+    if (truncated) {
+      const note = "- … more open findings — run `shepherd learn` for the full report";
+      if (length + note.length + 1 <= KNOWN_ISSUES_MAX_CHARS) body.push(note);
+    }
+    if (body.length === 0) return null;
+    return [...header, ...body].join("\n");
+  } catch {
+    return null;
+  }
+}

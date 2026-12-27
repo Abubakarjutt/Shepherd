@@ -46,12 +46,14 @@ import type { BackgroundJobRegistry } from "./jobs";
 import type { NotifyFn, NotifyEvent } from "./notify";
 import { UsageLedger, estimateModelCost, type CostRow } from "./cost";
 import { webFetchTool } from "../tools/webFetch";
+import { createRecordFindingTool } from "../tools/recordFinding";
 import { LoopGuards } from "../loop/guards";
 import { runAgentTurn } from "../loop/step";
 import type { AgentTurnOptions, AgentTurnResult } from "../loop/step";
 import { appendFeedback } from "../loop/history";
 import { createTaskTool } from "../loop/task";
 import { loadPromotedPrinciples } from "../loop/retro";
+import { knownIssuesSection, recordFinding, telemetryFinding } from "../loop/learning";
 import { loadMemory } from "./memory";
 import type { ToolHookConfig } from "../hooks/tools";
 import type { StopHookConfig } from "../hooks/stop";
@@ -537,6 +539,12 @@ export class ChatSession {
           `Each cites 2+ prior sessions — apply them: this workspace already paid for these lessons.\n` +
           principles,
       );
+    // harness-learning-loop R8: known harness issues from the findings journal —
+    // capped, never throws; the agent records evidence instead of silently
+    // working around known defects. Beside the promoted-principles section —
+    // both are evidence-capped learning artifacts.
+    const knownIssues = knownIssuesSection(options.cwd);
+    if (knownIssues !== null) sections.push(knownIssues);
     if (catalog !== "") sections.push(catalog);
     this.system = sections.join("\n\n");
 
@@ -609,6 +617,12 @@ export class ChatSession {
     // CHAT_SANDBOX stays network:none: it governs sandboxed commands, and this
     // is a harness service, not a command. Private/local addresses are blocked.
     if (!seen.has("web_fetch")) extra.push(webFetchTool());
+    // harness-learning-loop R4: record_finding — the agent journals harness
+    // defects it hits mid-session (source "model", session provenance).
+    // Session-level only: subagent children run on workspaceTools.
+    if (!seen.has("record_finding")) {
+      extra.push(createRecordFindingTool(options.cwd, this.sessionId));
+    }
     this.tools = withDiagnostics([...workspace, ...extra], lsp);
     // C6 plan mode: exit_plan_mode exists only when a host approval seam is
     // present — a headless session has no one to approve a plan, so the tool
@@ -911,6 +925,36 @@ export class ChatSession {
       this.flush();
       // Portability: thinking blocks never survive into resumable history.
       this.stripThinking();
+      // harness-learning-loop R2: the settled turn is harness telemetry — a
+      // failed turn is a harness defect worth journaling. Best-effort under
+      // its own guard: a journal failure never kills the turn. The timestamp
+      // is shared with the turn.end marker below so `shepherd learn collect`
+      // dedupes against the live record (same content, same timestamp -> same
+      // content-derived id).
+      const endedAt = now();
+      if (result !== undefined) {
+        try {
+          const finding = telemetryFinding({
+            status: result.status,
+            ...(result.reason !== undefined ? { reason: result.reason } : {}),
+            sessionId: this._sessionId,
+            at: endedAt,
+          });
+          if (finding !== null) {
+            recordFinding(this.cwd, {
+              source: "telemetry",
+              kind: finding.kind,
+              component: finding.component,
+              summary: finding.summary,
+              evidence: finding.evidence,
+              sessionId: this._sessionId,
+              at: endedAt,
+            });
+          }
+        } catch (err) {
+          console.error(`chat: failed to record turn telemetry (${err instanceof Error ? err.message : String(err)})`);
+        }
+      }
       if (this.persist) {
         try {
           // turn-end-events: every settled turn leaves a marker (status + reason),
@@ -922,7 +966,7 @@ export class ChatSession {
               type: "turn.end",
               status: result.status,
               reason: result.reason,
-              at: now(),
+              at: endedAt,
             });
           }
         } catch (err) {

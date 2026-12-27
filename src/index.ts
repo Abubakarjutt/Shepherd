@@ -65,6 +65,7 @@ import { runHooks } from "./hooks/engine";
 import { CodeIndex } from "./index/store";
 import { routeFixVerdict, runFixLoop } from "./loop/fixLoop";
 import { runRetro, meditateRetros, pruneMeditateDebt, applySkillProposals } from "./loop/retro";
+import { collectTelemetry, foldJournal, formatGroupLine, readJournal, recordFinding, resolveFinding, writeReport } from "./loop/learning";
 import { loadPermissionRules } from "./permissions/store";
 import { ProviderError, ProviderResolutionError, providerModels, resolveProvider, resolveProviderEntry, withServedWindow } from "./providers";
 import { login as chatgptLogin, logout as chatgptLogout } from "./providers/chatgpt";
@@ -97,7 +98,7 @@ import type {
 /** Every command the CLI dispatches — the single source of truth: the CliOptions
  * cmd union, parseArgs, and the runner table all key off this list, so adding a
  * command is one edit here (the `Command` type then forces the runner entry). */
-const COMMANDS = ["gate", "init", "override", "audit", "chat", "task", "index", "docs", "lint-skills", "retro", "ablate", "eval", "login", "logout"] as const;
+const COMMANDS = ["gate", "init", "override", "audit", "chat", "task", "index", "docs", "lint-skills", "retro", "learn", "ablate", "eval", "login", "logout"] as const;
 type Command = (typeof COMMANDS)[number];
 
 interface CliOptions {
@@ -131,6 +132,20 @@ interface CliOptions {
   prune?: boolean;
   /** retro: --apply-proposals — apply structured skill proposals from retros to .shepherd/skills/ (no model call). */
   applyProposals?: boolean;
+  /** learn record: --kind <bug|shortcoming|gap> — the finding kind. */
+  kind?: string;
+  /** learn record: --component <name> — the harness component at fault. */
+  component?: string;
+  /** learn record: --summary <text> — one-line finding summary. */
+  summary?: string;
+  /** learn record: --evidence <text> — the concrete observation. */
+  evidence?: string;
+  /** learn resolve: --note <text> — what fixed it (required). */
+  note?: string;
+  /** learn list: --all — include resolved/won't-fix groups. */
+  all?: boolean;
+  /** learn resolve: --wontfix — resolve as won't-fix instead of resolved. */
+  wontfix?: boolean;
   /** ablate: --apply — delete candidate sections in place. */
   apply?: boolean;
   /** eval: --cases <dir> — case directory (default: the package's evals/pressure-cases). */
@@ -225,6 +240,20 @@ Usage:
                              are validated, deduped, and appended to
                              .shepherd/skills/ with provenance; human invocation
                              is the approval; exit 1 on rejected proposals.
+  shepherd learn    [collect|list|record|resolve]
+                             the harness learning loop: record, resolve, and
+                             report the harness's OWN shortcomings — failed-
+                             turn telemetry, model-recorded findings
+                             (record_finding), and manual records — in
+                             .shepherd/learnings/findings.jsonl. Default: fold
+                             the journal into a deterministic report (printed
+                             + .shepherd/learnings/REPORT.md) with a recurrence
+                             watch showing which fixes did not stick. collect:
+                             backfill telemetry from .shepherd/sessions/
+                             (idempotent). list: open groups (--all includes
+                             resolved). record/resolve: manual lifecycle —
+                             resolving an unknown or already-resolved id is a
+                             usage error. Exit 0 · 3 usage error.
   shepherd ablate   [path] [--apply]
                              prose-ablation audit of agent-facing docs (default:
                              .shepherd/skills): score each ## section by directive
@@ -387,8 +416,13 @@ const VALUE_FLAGS = {
   prereg: "prereg",
   "min-rank1": "minRank1",
   "judge-provider": "judgeProvider",
+  kind: "kind",
+  component: "component",
+  summary: "summary",
+  evidence: "evidence",
+  note: "note",
 } as const;
-const BOOL_FLAGS = { "no-fix": "noFix", "worktree-config": "worktreeConfig", global: "global", latest: "latest", apply: "apply", live: "live", judge: "judge", meditate: "meditate", prune: "prune", "apply-proposals": "applyProposals", "no-verify": "noVerify" } as const;
+const BOOL_FLAGS = { "no-fix": "noFix", "worktree-config": "worktreeConfig", global: "global", latest: "latest", apply: "apply", live: "live", judge: "judge", meditate: "meditate", prune: "prune", "apply-proposals": "applyProposals", "no-verify": "noVerify", all: "all", wontfix: "wontfix" } as const;
 
 function parseArgs(argv: string[]): CliOptions {
   const first = argv[0];
@@ -2048,6 +2082,101 @@ async function cmdRetro(opts: CliOptions): Promise<void> {
   log(`session ${result.sessionId} · ${result.messageCount} messages · provider '${resolved.name}'`);
 }
 
+// ── learn ───────────────────────────────────────────────────────────────
+
+/**
+ * harness-learning-loop CLI (R3/R5/R6/R7): the harness records its own
+ * shortcomings. Default folds the findings journal into the deterministic
+ * report (printed + .shepherd/learnings/REPORT.md); collect backfills failed-
+ * turn telemetry from .shepherd/sessions/; list shows open groups (--all
+ * includes resolved); record/resolve are the manual lifecycle (source
+ * "user"). Exit 0 · 3 usage error. No model calls anywhere.
+ */
+async function cmdLearn(opts: CliOptions): Promise<void> {
+  const cwd = opts.cwd ?? process.cwd();
+  const sub = opts.positional?.[0];
+  if (sub === undefined) {
+    // Default: the deterministic report (R6) — printed and written to REPORT.md.
+    console.log(writeReport(cwd));
+    return;
+  }
+  if (sub === "collect") {
+    const result = collectTelemetry(cwd);
+    console.log(
+      `collect: ${String(result.recorded)} new findings, ${String(result.duplicates)} already recorded — ${String(result.scanned)} sessions scanned, ${String(result.malformed)} malformed lines skipped`,
+    );
+    return;
+  }
+  if (sub === "list") {
+    const groups = foldJournal(readJournal(cwd));
+    const shown = opts.all === true ? groups : groups.filter((g) => g.state === "open");
+    if (shown.length === 0) {
+      console.log(opts.all === true ? "no findings recorded yet" : "no open findings");
+      return;
+    }
+    for (const group of shown) console.log(formatGroupLine(group));
+    return;
+  }
+  if (sub === "record") {
+    const kind = opts.kind;
+    const component = opts.component;
+    const summary = opts.summary;
+    const evidence = opts.evidence;
+    if (kind === undefined || component === undefined || summary === undefined || evidence === undefined) {
+      log("usage: shepherd learn record --kind <bug|shortcoming|gap> --component <name> --summary <text> --evidence <text>");
+      process.exit(EXIT_CONFIG_ERROR);
+    }
+    if (!["bug", "shortcoming", "gap"].includes(kind)) {
+      log(`invalid kind: "${kind}" — expected bug, shortcoming, or gap`);
+      process.exit(EXIT_CONFIG_ERROR);
+    }
+    if (component.trim() === "" || component.length > 80) {
+      log(`invalid component: expected a non-empty string of at most 80 characters`);
+      process.exit(EXIT_CONFIG_ERROR);
+    }
+    if (summary.trim() === "" || summary.length > 300) {
+      log(`invalid summary: expected a non-empty string of at most 300 characters`);
+      process.exit(EXIT_CONFIG_ERROR);
+    }
+    if (evidence.trim() === "" || evidence.length > 2000) {
+      log(`invalid evidence: expected a non-empty string of at most 2000 characters`);
+      process.exit(EXIT_CONFIG_ERROR);
+    }
+    const out = recordFinding(cwd, {
+      source: "user",
+      kind: kind as "bug" | "shortcoming" | "gap",
+      component: component.trim(),
+      summary: summary.trim(),
+      evidence: evidence.trim(),
+    });
+    if (out.duplicate) console.log(`already recorded as ${out.record.id} — identical finding content is in the journal`);
+    else console.log(`recorded ${out.record.id} (${kind}, ${component.trim()})`);
+    return;
+  }
+  if (sub === "resolve") {
+    const id = opts.positional?.[1];
+    const note = opts.note;
+    if (id === undefined || note === undefined || note.trim() === "") {
+      log("usage: shepherd learn resolve <id> --note <text> [--wontfix]");
+      process.exit(EXIT_CONFIG_ERROR);
+    }
+    const outcome = opts.wontfix === true ? "wontfix" : "resolved";
+    const result = resolveFinding(cwd, id, note.trim(), outcome);
+    if (!result.ok) {
+      if (result.error === "unknown-id") {
+        log(`unknown finding id: "${id}" — run 'shepherd learn list --all' to see recorded ids`);
+      } else {
+        log(`finding ${id} is already resolved — recurrence is recorded again, not re-resolved`);
+      }
+      process.exit(EXIT_CONFIG_ERROR);
+    }
+    console.log(`resolved ${id} (${result.resolve.outcome}) — ${result.resolve.note}`);
+    return;
+  }
+  log("usage: shepherd learn [collect|list|record|resolve] [--cwd <path>]");
+  process.exit(EXIT_CONFIG_ERROR);
+}
+
 // ── ablate ──────────────────────────────────────────────────────────────
 
 /**
@@ -2513,6 +2642,7 @@ const RUNNERS: Record<Command, (opts: CliOptions) => Promise<void> | void> = {
   docs: (opts) => cmdDocs(opts, opts.positional ?? []),
   "lint-skills": cmdLintSkills,
   retro: cmdRetro,
+  learn: cmdLearn,
   ablate: cmdAblate,
   eval: cmdEval,
   chat: (opts) => (opts.print !== undefined ? cmdChatPrint(opts) : cmdChat(opts)),

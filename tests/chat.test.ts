@@ -16,6 +16,7 @@ import type Anthropic from "@anthropic-ai/sdk";
 import { ChatSession } from "../src/chat/session";
 import type { ChatSessionOptions } from "../src/chat/session";
 import { loadSession, appendSessionEvent, sessionsDir } from "../src/chat/persistence";
+import { findingId, journalFile, learningsDir, readJournal } from "../src/loop/learning";
 import { CLEAR_PLACEHOLDER, estimateTokens, SUMMARY_PROMPT } from "../src/chat/compaction";
 import { ConfigError } from "../src/config";
 import { evaluatePermission } from "../src/permissions/policy";
@@ -28,6 +29,12 @@ import type { ApprovalRequest, PermissionRule, SessionEvent } from "../src/types
 
 const root = mkdtempSync(join(tmpdir(), "shepherd-chat-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
+
+/** Fresh dirs for the learning-loop tests below — each gets its own journal. */
+const learningDirs: string[] = [];
+afterAll(() => {
+  for (const dir of learningDirs) rmSync(dir, { recursive: true, force: true });
+});
 
 function makeSession(provider: MockProvider, overrides: Partial<ChatSessionOptions> = {}): ChatSession {
   return new ChatSession({ provider, cwd: root, ...overrides });
@@ -370,6 +377,102 @@ test("reset() persists a marker — replayed history starts empty", async () => 
   session.reset();
   const loaded = loadSession(root, session.sessionId);
   expect(loaded?.messages.length).toBe(0);
+});
+
+// ── harness-learning-loop wiring ────────────────────────────────────────
+
+test("learning-loop: a failed turn is journaled as telemetry automatically", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "shepherd-chat-tele-"));
+  learningDirs.push(dir);
+  const provider = new MockProvider();
+  provider.enqueueError(new ProviderError("api", "boom")); // settles as provider-error
+  const session = makeSession(provider, { cwd: dir });
+  const result = await session.send("hi");
+  expect(result.status).toBe("provider-error");
+  const read = readJournal(dir);
+  expect(read.records.length).toBe(1);
+  expect(read.records[0]?.source).toBe("telemetry");
+  expect(read.records[0]?.kind).toBe("bug");
+  expect(read.records[0]?.component).toBe("engine");
+  expect(read.records[0]?.summary).toBe("turn ended: provider-error");
+  expect(read.records[0]?.sessionId).toBe(session.sessionId);
+  expect(read.records[0]?.evidence).toContain(`session ${session.sessionId}`);
+  expect(read.records[0]?.evidence).toContain("status provider-error");
+});
+
+test("learning-loop: a clean completed turn records no telemetry", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "shepherd-chat-tele-clean-"));
+  learningDirs.push(dir);
+  const provider = new MockProvider();
+  provider.enqueue(mockMessage());
+  const session = makeSession(provider, { cwd: dir });
+  const result = await session.send("hi");
+  expect(result.status).toBe("completed");
+  expect(readJournal(dir).records.length).toBe(0);
+});
+
+test("learning-loop: record_finding is offered to the agent and journals model findings", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "shepherd-chat-rf-"));
+  learningDirs.push(dir);
+  const provider = new MockProvider();
+  provider.enqueue(
+    mockMessage({
+      stop_reason: "tool_use",
+      content: [
+        toolUseBlock("tu_rf", "record_finding", {
+          kind: "shortcoming",
+          component: "chat",
+          summary: "guard misfired on empty diff",
+          evidence: "expected a pass, the guard reported fail with no diff",
+        }),
+      ],
+    }),
+  );
+  provider.enqueue(mockMessage({ content: [{ type: "text", text: "noted", citations: null }] }));
+  const session = makeSession(provider, { cwd: dir });
+  const result = await session.send("hi");
+  expect(result.status).toBe("completed");
+  const names = (provider.stepCalls[0]?.tools ?? []).map((t) => t.name);
+  expect(names).toContain("record_finding");
+  expect(String(toolResults(session)[0]?.content)).toContain("recorded finding LF-");
+  const read = readJournal(dir);
+  expect(read.records.length).toBe(1);
+  expect(read.records[0]?.source).toBe("model");
+  expect(read.records[0]?.kind).toBe("shortcoming");
+  expect(read.records[0]?.sessionId).toBe(session.sessionId);
+});
+
+test("learning-loop: open findings are injected into the system prompt as known issues", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "shepherd-chat-inject-"));
+  learningDirs.push(dir);
+  mkdirSync(learningsDir(dir), { recursive: true });
+  const basis = {
+    source: "user" as const,
+    kind: "shortcoming" as const,
+    component: "gate",
+    summary: "gate mislabels skipped tests",
+    evidence: "seen in run X",
+    at: "2026-12-01T00:00:00.000Z",
+  };
+  writeFileSync(journalFile(dir), `${JSON.stringify({ event: "record", id: findingId(basis), ...basis })}\n`);
+  const provider = new MockProvider();
+  provider.enqueue(mockMessage());
+  const session = makeSession(provider, { cwd: dir });
+  await session.send("hi");
+  const system = provider.stepCalls[0]?.system ?? "";
+  expect(system).toContain("# Known harness issues");
+  expect(system).toContain("gate — gate mislabels skipped tests");
+  expect(system).toContain("record_finding");
+
+  // A workspace without open findings injects nothing.
+  const dir2 = mkdtempSync(join(tmpdir(), "shepherd-chat-inject-empty-"));
+  learningDirs.push(dir2);
+  const provider2 = new MockProvider();
+  provider2.enqueue(mockMessage());
+  const session2 = makeSession(provider2, { cwd: dir2 });
+  await session2.send("hi");
+  const system2 = provider2.stepCalls[0]?.system ?? "";
+  expect(system2).not.toContain("# Known harness issues");
 });
 
 test("compaction: past the threshold the history is replaced by one summary message", async () => {
@@ -1053,7 +1156,7 @@ test("chat: session exposes the task tool alongside the workspace tools", async 
   expect(names).toContain("run_command");
   expect(names).toContain("todo");
   expect(names).toContain("web_fetch");
-  expect(names.length).toBe(13); // 10 workspace (incl. 4 index) + task + todo + web_fetch (no skills, no question seam)
+  expect(names.length).toBe(14); // 10 workspace (incl. 4 index) + task + todo + web_fetch + record_finding (no skills, no question seam)
 });
 
 test("chat: the question tool is offered only when a question seam is present", async () => {
@@ -1070,7 +1173,7 @@ test("chat: the question tool is offered only when a question seam is present", 
   await session2.send("hi");
   const names2 = (provider2.stepCalls[0]?.tools ?? []).map((t) => t.name);
   expect(names2).toContain("question");
-  expect(names2.length).toBe(14); // 13 + question
+  expect(names2.length).toBe(15); // 14 + question
 });
 
 test("chat: delegation through send() — the child runs isolated and only its report returns", async () => {
