@@ -279,7 +279,7 @@ export async function runAgentTurn(options: AgentTurnOptions): Promise<AgentTurn
     if (failures.length === 0) return false;
     history.appendFeedback(
       messages,
-      `This is Shepherd, the program running this session, not the user. It ran the project's checks on your changes and they did not pass:\n\n${failures.join("\n\n")}\n\nFix the cause without weakening or skipping the checks. What the user told you still applies: if a fix needs something they ruled out, such as editing a file they excluded, or they already accepted this failure, change nothing and say briefly that the check fails and why.`,
+      `This is Shepherd, the program running this session, not the user. It ran the project's checks on your changes and they did not pass:\n\n${failures.join("\n\n")}\n\nFix the cause without weakening or skipping the checks. What the user told you still applies: if a fix needs something they ruled out, such as editing a file they excluded, or they already accepted this failure, change nothing and say briefly that the check fails and why. Your reply is read by the user, so address them as "you".`,
     );
     return true;
   };
