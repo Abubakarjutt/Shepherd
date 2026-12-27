@@ -70,6 +70,11 @@ describe("test proof", () => {
     expect((await prove(FAKE, spec)).status).toBe("pass");
   });
 
+  test("declaring another file excuses nothing", async () => {
+    const spec = { requirements: { R1: "Untested code: `src/other.ts`." } } as unknown as Spec;
+    expect((await prove(FAKE, spec)).status).toBe("error");
+  });
+
   test("a block over the mutant limit is reported as not checked, not as proven", async () => {
     const two = `${SOURCE}\nexport function sub(a: number, b: number): number {\n  return a - b;\n}\n`;
     const result = await prove(HONEST, undefined, two, 1);
