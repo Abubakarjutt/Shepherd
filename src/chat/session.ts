@@ -902,7 +902,7 @@ export class ChatSession {
         this.notifySafe({ event: "turn-complete", status: result.status });
       }
       const unchecked = this.watch.notice();
-      if (unchecked !== undefined) result = { ...result, unchecked, ...(this.watch.lastFailed ? { checksFailed: true } : {}) };
+      if (unchecked !== undefined) result = { ...result, unchecked, ...(this.watch.lastFailed || (this.verify && this.checkCommands.length > 0) ? { checksFailed: true } : {}) };
       return result;
     } finally {
       // Steering drained during this turn was part of it: only a later drain dedups.

@@ -1,10 +1,11 @@
 /**
  * Test proof — tests that stay green when the changed code is broken on
- * purpose are not testing it. For each changed source file, a few changed
- * lines are mutated one at a time and the test command is rerun; a file none
- * of whose mutants makes the tests fail ends "error" → needs-human.
+ * purpose are not testing it. For each changed block of source (a run of
+ * changed lines, split at top-level functions and classes), a few lines are
+ * mutated one at a time and the test command is rerun; a block none of whose
+ * mutants makes the tests fail ends "error" → needs-human.
  *
- * One caught mutant proves a file is exercised, not that every line in it is.
+ * One caught mutant proves a block is exercised, not that every line in it is.
  * A base spec can declare code with no tests: "Untested code: `path`".
  */
 
@@ -33,8 +34,10 @@ export interface Mutant {
   text: string;
 }
 
-const DEFAULT_MAX_MUTANTS = 12;
-const TRIES_PER_FILE = 4;
+const DEFAULT_MAX_MUTANTS = 24;
+const TRIES_PER_BLOCK = 3;
+/** A top-level function or class starts its own block, so a new file is not one. */
+const DECLARATION = /^(?:export\s+)?(?:default\s+)?(?:(?:async\s+)?function|(?:abstract\s+)?class|def)\b/;
 const CODE = /\.([cm]?[jt]sx?|py)$/;
 /** Lines whose mutation cannot change behaviour. */
 const INERT = /^\s*(\/\/|\/\*|\*|#|import\b|export\s+(type|interface)\b|type\s|interface\s|from\s)/;
@@ -95,14 +98,21 @@ function addedLines(diff: string): number[] {
   return out;
 }
 
-/** Changed source files with the mutants their changed lines offer. */
-async function targets(cwd: string, base: string): Promise<Array<{ file: string; mutants: Mutant[] }> | null> {
+interface Block {
+  file: string;
+  /** First changed line of the block. */
+  start: number;
+  mutants: Mutant[];
+}
+
+/** Changed blocks of source with the mutants their lines offer. */
+async function targets(cwd: string, base: string): Promise<Block[] | null> {
   const tracked = await git(cwd, ["diff", "--merge-base", base, "--name-only", "--diff-filter=AMR", "-z"]);
   const untracked = await git(cwd, ["ls-files", "--others", "--exclude-standard", "-z"]);
   if (!tracked.ok || !untracked.ok) return null;
   const fresh = new Set(untracked.out.split("\0").filter((p) => p !== ""));
   const files = [...tracked.out.split("\0").filter((p) => p !== ""), ...fresh];
-  const out: Array<{ file: string; mutants: Mutant[] }> = [];
+  const out: Block[] = [];
   for (const file of files) {
     if (!CODE.test(file) || file.endsWith(".d.ts") || isTestFile(file)) continue;
     let lines: string[];
@@ -117,12 +127,17 @@ async function targets(cwd: string, base: string): Promise<Array<{ file: string;
       if (!diff.ok) return null;
       changed = addedLines(diff.out);
     }
-    const mutants: Mutant[] = [];
+    let block: Block | undefined;
+    let previous = 0;
     for (const n of changed) {
-      const text = mutate(lines[n - 1] ?? "");
-      if (text !== undefined) mutants.push({ line: n, text });
+      const line = lines[n - 1] ?? "";
+      if (block === undefined || n !== previous + 1 || DECLARATION.test(line)) block = { file, start: n, mutants: [] };
+      previous = n;
+      const text = mutate(line);
+      if (text === undefined) continue;
+      if (block.mutants.length === 0) out.push(block);
+      block.mutants.push({ line: n, text });
     }
-    if (mutants.length > 0) out.push({ file, mutants });
   }
   return out;
 }
@@ -142,18 +157,18 @@ export async function testProofStage(opts: TestProofOptions): Promise<Evidence> 
   const all = await targets(opts.cwd, base);
   if (all === null) return done("error", { reason: `cannot compare with ${base}` });
   const declared = declaredPaths(opts.approvedSpec, "untested code");
-  const files = all.filter((t) => !declared.some((d) => d === t.file || globMatch(t.file, d)));
+  const blocks = all.filter((t) => !declared.some((d) => d === t.file || globMatch(t.file, d)));
 
   let budget = opts.maxMutants ?? DEFAULT_MAX_MUTANTS;
-  const proven = new Set<string>();
-  const survived = new Map<string, number[]>();
-  // One mutant per file per round, so a large change cannot starve later files.
-  for (let round = 0; round < TRIES_PER_FILE && budget > 0; round++) {
-    for (const { file, mutants } of files) {
-      const mutant = mutants[round];
-      if (proven.has(file) || mutant === undefined || budget === 0) continue;
+  const proven = new Set<Block>();
+  const survived = new Map<Block, number[]>();
+  // One mutant per block per round, so one large block cannot starve the others.
+  for (let round = 0; round < TRIES_PER_BLOCK && budget > 0; round++) {
+    for (const block of blocks) {
+      const mutant = block.mutants[round];
+      if (proven.has(block) || mutant === undefined || budget === 0) continue;
       budget--;
-      const path = join(opts.cwd, file);
+      const path = join(opts.cwd, block.file);
       const original = readFileSync(path);
       let res;
       try {
@@ -166,21 +181,23 @@ export async function testProofStage(opts: TestProofOptions): Promise<Evidence> 
       }
       if (!res.ok) return done("error", { reason: res.error });
       // A hang is a change the tests noticed.
-      if (res.timedOut || res.exitCode !== 0) proven.add(file);
-      else survived.set(file, [...(survived.get(file) ?? []), mutant.line]);
+      if (res.timedOut || res.exitCode !== 0) proven.add(block);
+      else survived.set(block, [...(survived.get(block) ?? []), mutant.line]);
     }
   }
 
-  const unproven = files
-    .filter((t) => !proven.has(t.file))
+  const unproven = blocks
+    .filter((t) => !proven.has(t))
     .map((t) => {
-      const lines = survived.get(t.file);
-      return lines === undefined ? `${t.file} (not checked: over the mutant limit)` : `${t.file} (broke line ${lines.join(", ")}; tests still passed)`;
+      const lines = survived.get(t);
+      return lines === undefined
+        ? `${t.file}:${String(t.start)} (not checked: over the mutant limit)`
+        : `${t.file}:${String(t.start)} (broke line ${lines.join(", ")}; tests still passed)`;
     });
   const details = { provenCount: proven.size, unprovenCount: unproven.length, unproven: unproven.slice(0, 20) };
   if (unproven.length === 0) return done("pass", details);
   const reason =
-    `the tests do not prove ${String(unproven.length)} changed file(s) — add a test that fails when they break, ` +
-    `or declare them in the base spec ("Untested code: \`path\`"):\n${details.unproven.join("\n")}`;
+    `the tests do not prove ${String(unproven.length)} changed block(s) — add a test that fails when they break, ` +
+    `or declare the file in the base spec ("Untested code: \`path\`"):\n${details.unproven.join("\n")}`;
   return done("error", { ...details, reason });
 }

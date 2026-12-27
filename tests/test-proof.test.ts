@@ -15,7 +15,7 @@ const HONEST = 'import { expect, test } from "bun:test";\nimport { add } from ".
 const FAKE = 'import { expect, test } from "bun:test";\nconst add = (a: number, b: number) => a + b;\ntest("adds", () => expect(add(2, 3)).toBe(5));\n';
 
 /** A repo whose branch adds src/math.ts together with `suite`. */
-async function prove(suite: string, spec?: Spec) {
+async function prove(suite: string, spec?: Spec, source = SOURCE, maxMutants?: number) {
   const dir = mkdtempSync(join(tmpdir(), "tp-"));
   const put = (file: string, text: string): void => {
     mkdirSync(dirname(join(dir, file)), { recursive: true });
@@ -29,7 +29,7 @@ async function prove(suite: string, spec?: Spec) {
   git("add", "-A");
   git("commit", "-qm", "base");
   git("checkout", "-qb", "work");
-  put("src/math.ts", SOURCE);
+  put("src/math.ts", source);
   put("tests/math.test.ts", suite);
   git("add", "-A");
   git("commit", "-qm", "work");
@@ -40,8 +40,10 @@ async function prove(suite: string, spec?: Spec) {
     sandbox: { mode: "local" },
     timeoutMs: 60_000,
     ...(spec !== undefined ? { approvedSpec: spec } : {}),
+    ...(maxMutants !== undefined ? { maxMutants } : {}),
   });
-  return { status: ev.status, restored: readFileSync(join(dir, "src/math.ts"), "utf8") === SOURCE };
+  const restored = readFileSync(join(dir, "src/math.ts"), "utf8") === source;
+  return { status: ev.status, restored, ...(maxMutants !== undefined ? { reason: String(ev.details?.["reason"]) } : {}) };
 }
 
 describe("test proof", () => {
@@ -56,6 +58,28 @@ describe("test proof", () => {
   test("a base spec can declare untested code", async () => {
     const spec = { requirements: { R1: "Untested code: `src/math.ts`." } } as unknown as Spec;
     expect((await prove(FAKE, spec)).status).toBe("pass");
+  });
+
+  test("one proven function does not prove the other one in the file", async () => {
+    const two = `${SOURCE}\nexport function sub(a: number, b: number): number {\n  return a - b;\n}\n`;
+    expect(await prove(HONEST, undefined, two)).toEqual({ status: "error", restored: true });
+  });
+
+  test("an untested-code declaration may be a glob", async () => {
+    const spec = { requirements: { R1: "Untested code: `src/**`." } } as unknown as Spec;
+    expect((await prove(FAKE, spec)).status).toBe("pass");
+  });
+
+  test("declaring another file excuses nothing", async () => {
+    const spec = { requirements: { R1: "Untested code: `src/other.ts`." } } as unknown as Spec;
+    expect((await prove(FAKE, spec)).status).toBe("error");
+  });
+
+  test("a block over the mutant limit is reported as not checked, not as proven", async () => {
+    const two = `${SOURCE}\nexport function sub(a: number, b: number): number {\n  return a - b;\n}\n`;
+    const result = await prove(HONEST, undefined, two, 1);
+    expect(result.status).toBe("error");
+    expect(result.reason).toContain("src/math.ts:5 (not checked: over the mutant limit)");
   });
 
   test("mutates code, never strings, comments or imports", () => {

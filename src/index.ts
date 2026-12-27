@@ -1810,7 +1810,7 @@ async function cmdChatPrint(opts: CliOptions): Promise<void> {
   if (lsp !== undefined) await lsp.registry.dispose();
   if (result.status === "completed") {
     if (reply !== "") console.log(reply);
-    // The verifier decides: a change that still fails its checks is not a success.
+    // The verifier decides: a change that has not passed its checks is not a success.
     process.exit(result.checksFailed === true ? EXIT_CONFIG_ERROR : 0);
   }
   log(`turn ended (${result.status})${result.reason !== undefined ? `: ${result.reason}` : ""}`);
