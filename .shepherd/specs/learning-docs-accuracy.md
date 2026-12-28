@@ -33,3 +33,16 @@ Every doc and comment about the learning loop states the true harvest scope and 
 - src/index.ts
 - README.md
 - tests/learning.test.ts
+
+## Acceptance checks
+
+- A1: The record_finding tool description states the true dedupe scope — identical content recorded later appends a new occurrence (recurrence counts them) — and contains no "idempotent" claim; the new mock-only test in tests/learning.test.ts pins the description.
+- A2: The harvest-scope wording — the README "Other commands" paragraph, the `shepherd --help` learn entry, the cmdLearn docstring, and the learning.ts module header — describes turn-defect telemetry (failed turns plus completed turns carrying a settle reason), and no place describes the live hook or `learn collect` as failed-turn-only.
+- A3: The dedupe-scope wording — the recordFinding.ts header comment, the learning.ts module-header property bullet, the findingId comment, and the recordFinding doc comment — states that ids cover the record timestamp: identical content dedupes only when recorded at the same timestamp, while separate model/user recordings stamp now() and append new occurrences that recurrence counts.
+- A4: No behavior changes — findingId's basis, recordFinding's duplicate logic, telemetryFinding's mapping, collectTelemetry, and every CLI output string are untouched; the full suite, typecheck, and lint pass.
+
+## Risks
+
+- The record_finding description is read by the agent mid-session: wrong wording would mislead it. The corrected sentence matches tested behavior (equal-timestamp dedupe, later-timestamp new occurrence, frozen-clock tool duplicate), and the new test pins the description itself.
+- Recurrence counting depends on later re-records appending new occurrences: making the model path truly idempotent would suppress them, so true idempotency is explicitly out of scope.
+- The harvest/dedupe wording outside the tool description is not test-pinned (only the model-visible description is pinned, per R4) — the remaining eight touchpoints rest on review of this PR's diff, and a future docs edit could reintroduce a blanket claim.
