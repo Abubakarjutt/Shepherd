@@ -12,14 +12,14 @@
  * under test, or tests written inside source files.
  */
 
-import { globMatch } from "../glob";
 import { isTestFile, scriptsOf } from "../proveTest";
-import { declaredPaths, type Spec } from "../../specs/parser";
+import { exemption } from "../../specs/exemptions";
+import type { Spec } from "../../specs/parser";
 import type { Evidence } from "../../types";
 
-/** Files that decide what the test and typecheck commands actually run. */
+/** Files that decide what the test, typecheck and lint commands actually check. */
 const SETTINGS =
-  /(^|\/)(bunfig\.toml|(jest|vitest|playwright)\.config\.[cm]?[jt]s(on)?|\.mocharc[^/]*|pytest\.ini|tox\.ini|conftest\.py|tsconfig[^/]*\.json)$|^\.github\/workflows\//;
+  /(^|\/)(bunfig\.toml|(jest|vitest|playwright)\.config\.[cm]?[jt]s(on)?|\.mocharc[^/]*|pytest\.ini|tox\.ini|conftest\.py|tsconfig[^/]*\.json|biome\.jsonc?|eslint\.config\.[cm]?[jt]s|\.eslintrc[^/]*|\.?ruff\.toml|mypy\.ini|\.golangci\.ya?ml)$|^\.github\/workflows\//;
 
 /** Lines that switch tests off. */
 const SKIPS =
@@ -116,8 +116,7 @@ export async function testIntegrityStage(opts: TestIntegrityOptions): Promise<Ev
     ...parseChanges(tracked.out),
     ...untracked.out.split("\0").filter((p) => p !== "").map((p) => ({ status: "A", from: p, path: p })),
   ];
-  const declared = declaredPaths(opts.approvedSpec, "changes existing tests");
-  const allowed = (p: string): boolean => declared.some((d) => d === p || globMatch(p, d));
+  const allowed = exemption(opts.cwd, opts.approvedSpec, "changes existing tests");
   const held: string[] = [];
   let excused = 0;
   for (const change of changes) {

@@ -69,6 +69,16 @@ export async function loadSpec(cwd: string, id: string, baseRef?: string): Promi
 
   try {
     const spec = parseSpec(id, original, amendments);
+    if (baseRef !== undefined) {
+      const text = (bytes: Uint8Array): string => new TextDecoder().decode(bytes);
+      spec.origin = {
+        ref: baseRef,
+        files: [
+          { path: originalPath, text: text(original) },
+          ...amendments.map((bytes, i) => ({ path: join(SPEC_DIR, `${id}.amend-${String(i + 1)}.md`), text: text(bytes) })),
+        ],
+      };
+    }
     return { ok: true, loaded: { spec, source: baseRef !== undefined ? "base" : "worktree" } };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
