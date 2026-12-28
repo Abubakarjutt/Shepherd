@@ -1,9 +1,10 @@
 /**
  * record_finding — the agent journals SHORTCOMINGS OF THE HARNESS itself: a
  * bug, a missing capability, or a gap hit while working (R4). Source "model"
- * with session provenance; recording identical content again is idempotent and
- * reports the existing id rather than erroring. Failures return isError
- * results, never thrown.
+ * with session provenance. Journal ids cover the record timestamp, so
+ * re-recording identical content later appends a new occurrence (recurrence
+ * counts it); only a same-timestamp duplicate reports the existing id.
+ * Failures return isError results, never thrown.
  *
  * The tool lives on the ChatSession toolset — chat, chat --print, and the
  * task runner reach it. Subagent children run on workspaceTools and do not
@@ -56,7 +57,7 @@ export function createRecordFindingTool(cwd: string, sessionId: string): ToolExe
     definition: {
       name: "record_finding",
       description:
-        "Record a SHORTCOMING OF THE HARNESS itself — a bug, a missing capability, or a gap you hit while working (e.g. a tool that fails, a guard that misfires, a prompt that misleads). Do NOT record problems with the user's project — those are the user's work, not harness defects. Include the concrete observation as evidence (what you expected, what happened). Returns the finding id; recording identical content again is idempotent and reports the existing id.",
+        "Record a SHORTCOMING OF THE HARNESS itself — a bug, a missing capability, or a gap you hit while working (e.g. a tool that fails, a guard that misfires, a prompt that misleads). Do NOT record problems with the user's project — those are the user's work, not harness defects. Include the concrete observation as evidence (what you expected, what happened). Returns the finding id; identical content recorded later appends a new occurrence (recurrence counts them), so record further evidence instead of repeating a finding.",
       strict: true,
       input_schema: SCHEMA,
     },

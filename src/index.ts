@@ -242,8 +242,8 @@ Usage:
                              is the approval; exit 1 on rejected proposals.
   shepherd learn    [collect|list|record|resolve]
                              the harness learning loop: record, resolve, and
-                             report the harness's OWN shortcomings — failed-
-                             turn telemetry, model-recorded findings
+                             report the harness's OWN shortcomings — turn-
+                             defect telemetry, model-recorded findings
                              (record_finding), and manual records — in
                              .shepherd/learnings/findings.jsonl. Default: fold
                              the journal into a deterministic report (printed
@@ -2087,8 +2087,9 @@ async function cmdRetro(opts: CliOptions): Promise<void> {
 /**
  * harness-learning-loop CLI (R3/R5/R6/R7): the harness records its own
  * shortcomings. Default folds the findings journal into the deterministic
- * report (printed + .shepherd/learnings/REPORT.md); collect backfills failed-
- * turn telemetry from .shepherd/sessions/; list shows open groups (--all
+ * report (printed + .shepherd/learnings/REPORT.md); collect backfills turn-
+ * defect telemetry (failed turns plus completed-with-reason turns) from
+ * .shepherd/sessions/; list shows open groups (--all
  * includes resolved); record/resolve are the manual lifecycle (source
  * "user"). Exit 0 · 3 usage error. No model calls anywhere.
  */
