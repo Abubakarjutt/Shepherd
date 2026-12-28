@@ -729,8 +729,14 @@ dropped.
 
 `shepherd task "<goal>"` (autonomous runner, verified by the gates), `shepherd index
 build|check` (code index), `shepherd lint-skills`, `shepherd retro` (session
-retrospectives), `shepherd eval` and `shepherd ablate` (prompt and skill evaluations).
-`shepherd --help` lists the flags.
+retrospectives), `shepherd eval` and `shepherd ablate` (prompt and skill evaluations),
+`shepherd learn` (the harness learning journal: by default prints the findings report and
+writes `.shepherd/learnings/REPORT.md`; `learn collect` backfills failed-turn telemetry from
+the session logs; `learn list` shows open findings folded by recurrence; `learn record` and
+`learn resolve` drive the manual lifecycle). The agent journals harness shortcomings
+mid-session with the `record_finding` tool — open findings are injected into the chat system
+prompt, so the agent records further evidence instead of silently working around known
+issues. `shepherd --help` lists the flags.
 
 ## Audit, overrides & hooks (M4)
 

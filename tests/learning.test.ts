@@ -1,0 +1,667 @@
+/**
+ * harness-learning-loop (R10) — the findings journal, telemetry mapping and
+ * backfill, the deterministic report, the known-issues injection, the
+ * record_finding tool, and the `shepherd learn` CLI. ALL mocks; ZERO live API
+ * calls — the loop is deterministic and the CLI tests spawn the real
+ * entrypoint against fixture dirs with no model behind it. Writing tests get
+ * a fresh tmpdir each (the shared-root pattern in chat.test.ts would leak
+ * telemetry between tests).
+ */
+
+import { afterAll, expect, setSystemTime, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { EXIT_CONFIG_ERROR } from "../src/gates/verdict";
+import {
+  KNOWN_ISSUES_MAX_CHARS,
+  KNOWN_ISSUES_MAX_GROUPS,
+  collectTelemetry,
+  findingId,
+  foldJournal,
+  journalFile,
+  knownIssuesSection,
+  learningsDir,
+  readJournal,
+  recordFinding,
+  renderReport,
+  reportFile,
+  resolveFinding,
+  sortGroups,
+  telemetryFinding,
+  writeReport,
+  type FindingGroup,
+  type FindingKind,
+  type JournalRead,
+} from "../src/loop/learning";
+import { createRecordFindingTool } from "../src/tools/recordFinding";
+
+const repoRoot = join(import.meta.dir, "..");
+const tempDirs: string[] = [];
+
+function freshDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterAll(() => {
+  for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
+});
+
+/** Spawn the real CLI against a fixture dir — same pattern as tests/cli.test.ts. */
+async function runCli(args: string[]): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+  const proc = Bun.spawn(["bun", join(repoRoot, "src/index.ts"), ...args], {
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+    env: { ...process.env },
+  });
+  const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+  const exitCode = await proc.exited;
+  return { exitCode, stdout, stderr };
+}
+
+function evt(obj: Record<string, unknown>): string {
+  return JSON.stringify(obj);
+}
+
+function writeSessionLog(dir: string, sessionId: string, lines: string[]): void {
+  const sessDir = join(dir, ".shepherd", "sessions");
+  mkdirSync(sessDir, { recursive: true });
+  writeFileSync(join(sessDir, `${sessionId}.jsonl`), lines.join("\n") + "\n");
+}
+
+type RecBasis = {
+  source: "telemetry" | "model" | "user";
+  kind: FindingKind;
+  component: string;
+  summary: string;
+  evidence: string;
+  sessionId?: string;
+  at: string;
+};
+
+/** A journal record line whose id is the content-derived id of the basis. */
+function recEvent(basis: RecBasis): string {
+  return JSON.stringify({ event: "record", id: findingId(basis), ...basis });
+}
+
+function writeJournal(dir: string, lines: string[]): void {
+  mkdirSync(learningsDir(dir), { recursive: true });
+  writeFileSync(journalFile(dir), lines.join("\n") + "\n");
+}
+
+// ── journal ─────────────────────────────────────────────────────────────
+
+test("learning: findingId is content-derived and deterministic", () => {
+  const basis = { source: "model" as const, kind: "bug" as const, component: "chat", summary: "s", evidence: "e", at: "2026-12-01T00:00:00.000Z" };
+  const id = findingId(basis);
+  expect(id).toMatch(/^LF-[0-9a-f]{12}$/);
+  expect(findingId(basis)).toBe(id);
+  expect(findingId({ ...basis, at: "2026-12-02T00:00:00.000Z" })).not.toBe(id);
+  expect(findingId({ ...basis, sessionId: "sess-1" })).not.toBe(id);
+  expect(findingId({ ...basis, summary: "other" })).not.toBe(id);
+});
+
+test("learning: recordFinding is idempotent on identical content", () => {
+  const dir = freshDir("shepherd-learn-idem-");
+  const basis = { source: "model" as const, kind: "bug" as const, component: "chat", summary: "same finding", evidence: "seen twice", at: "2026-12-01T00:00:00.000Z" };
+  const first = recordFinding(dir, basis);
+  expect(first.duplicate).toBe(false);
+  const second = recordFinding(dir, basis);
+  expect(second.duplicate).toBe(true);
+  expect(second.record.id).toBe(first.record.id);
+  expect(readJournal(dir).records.length).toBe(1);
+  // A different timestamp is different content — a new occurrence, new id.
+  const later = recordFinding(dir, { ...basis, at: "2026-12-02T00:00:00.000Z" });
+  expect(later.duplicate).toBe(false);
+  expect(later.record.id).not.toBe(first.record.id);
+  expect(readJournal(dir).records.length).toBe(2);
+});
+
+test("learning: readJournal skips and counts malformed lines, never throws", () => {
+  const dir = freshDir("shepherd-learn-tolerant-");
+  const basis = { source: "model" as const, kind: "bug" as const, component: "gate", summary: "s", evidence: "e", at: "2026-12-01T00:00:00.000Z" };
+  const id = findingId(basis);
+  writeJournal(dir, [
+    recEvent(basis),
+    JSON.stringify({ event: "resolve", id, at: "2026-12-02T00:00:00.000Z", outcome: "resolved", note: "fixed" }),
+    "not json at all",
+    "{ truncated",
+    "[1,2,3]",
+    JSON.stringify({ event: "unknown-kind" }),
+    JSON.stringify({ ...basis, event: "record", id: "LF-ZZZZZZZZZZZZ" }),
+    JSON.stringify({ ...basis, event: "record", at: "" }),
+    JSON.stringify({ event: "resolve", id, at: "2026-12-03T00:00:00.000Z", outcome: "shrug", note: "n" }),
+  ]);
+  const read = readJournal(dir);
+  expect(read.records.length).toBe(1);
+  expect(read.resolves.length).toBe(1);
+  expect(read.malformed).toBe(7);
+  // A missing journal reads empty — never throws.
+  const dir2 = freshDir("shepherd-learn-missing-");
+  expect(readJournal(dir2)).toEqual({ records: [], resolves: [], malformed: 0 });
+  // An unreadable journal (a directory sits at the path) reads empty — never throws.
+  const dir3 = freshDir("shepherd-learn-eisdir-");
+  mkdirSync(journalFile(dir3), { recursive: true });
+  expect(readJournal(dir3)).toEqual({ records: [], resolves: [], malformed: 0 });
+});
+
+test("learning: resolveFinding enforces unknown-id and already-resolved", () => {
+  const dir = freshDir("shepherd-learn-resolve-");
+  const a = { source: "model" as const, kind: "bug" as const, component: "chat", summary: "finding a", evidence: "e1", at: "2026-12-01T00:00:00.000Z" };
+  const b = { source: "model" as const, kind: "bug" as const, component: "chat", summary: "finding b", evidence: "e2", at: "2026-12-01T00:00:00.000Z" };
+  const idA = findingId(a);
+  const idB = findingId(b);
+  recordFinding(dir, a);
+  recordFinding(dir, b);
+  expect(resolveFinding(dir, "LF-000000000000", "note")).toEqual({ ok: false, error: "unknown-id" });
+  const ok = resolveFinding(dir, idA, "fixed the thing");
+  expect(ok.ok).toBe(true);
+  if (ok.ok) {
+    expect(ok.resolve.id).toBe(idA);
+    expect(ok.resolve.note).toBe("fixed the thing");
+    expect(ok.resolve.outcome).toBe("resolved");
+  }
+  expect(resolveFinding(dir, idA, "second note")).toEqual({ ok: false, error: "already-resolved" });
+  const wf = resolveFinding(dir, idB, "by design", "wontfix");
+  expect(wf.ok).toBe(true);
+  if (wf.ok) expect(wf.resolve.outcome).toBe("wontfix");
+  const read = readJournal(dir);
+  expect(read.records.length).toBe(2);
+  expect(read.resolves.length).toBe(2);
+  expect(read.malformed).toBe(0);
+});
+
+// ── fold ─────────────────────────────────────────────────────────────────
+
+test("learning: foldJournal groups by normalized identity, splits kind and component", () => {
+  const read: JournalRead = {
+    records: [
+      { id: "LF-aaaaaaaaaaaa", at: "2026-12-01T00:00:00.000Z", source: "model", kind: "bug", component: "gate", summary: "Gate  Mislabels   skipped tests", evidence: "e1" },
+      { id: "LF-aaaaaaaaaaaab", at: "2026-12-02T00:00:00.000Z", source: "telemetry", kind: "bug", component: "gate", summary: "gate mislabels skipped tests", evidence: "e2" },
+      { id: "LF-aaaaaaaaaaaac", at: "2026-12-03T00:00:00.000Z", source: "model", kind: "bug", component: "chat", summary: "gate mislabels skipped tests", evidence: "e3" },
+      { id: "LF-aaaaaaaaaaaad", at: "2026-12-04T00:00:00.000Z", source: "model", kind: "gap", component: "gate", summary: "gate mislabels skipped tests", evidence: "e4" },
+    ],
+    resolves: [],
+    malformed: 0,
+  };
+  const groups = foldJournal(read);
+  expect(groups.length).toBe(3);
+  expect(groups.map((g) => g.occurrences.length)).toEqual([2, 1, 1]);
+  // Same normalized summary splits by component and kind; sort is count, then last seen desc.
+  expect(groups.map((g) => g.identity)).toEqual([
+    "bug|gate|gate mislabels skipped tests",
+    "gap|gate|gate mislabels skipped tests",
+    "bug|chat|gate mislabels skipped tests",
+  ]);
+  const first = groups[0];
+  expect(first?.firstSeen).toBe("2026-12-01T00:00:00.000Z");
+  expect(first?.lastSeen).toBe("2026-12-02T00:00:00.000Z");
+  expect(first?.summary).toBe("Gate  Mislabels   skipped tests");
+});
+
+test("learning: foldJournal derives states and the recurrence signal", () => {
+  const read: JournalRead = {
+    records: [
+      { id: "LF-111111111111", at: "2026-12-01T00:00:00.000Z", source: "model", kind: "bug", component: "chat", summary: "closed group", evidence: "e" },
+      { id: "LF-222222222222", at: "2026-12-01T00:00:00.000Z", source: "model", kind: "bug", component: "chat", summary: "recur group", evidence: "first" },
+      { id: "LF-333333333333", at: "2999-01-01T00:00:00.000Z", source: "telemetry", kind: "bug", component: "chat", summary: "recur group", evidence: "again" },
+      { id: "LF-444444444444", at: "2026-12-02T00:00:00.000Z", source: "user", kind: "gap", component: "docs", summary: "wontfix group", evidence: "e" },
+      { id: "LF-555555555555", at: "2026-12-03T00:00:00.000Z", source: "model", kind: "shortcoming", component: "gate", summary: "open group", evidence: "e" },
+      { id: "LF-666666666666", at: "2026-12-04T00:00:00.000Z", source: "model", kind: "bug", component: "chat", summary: "mixed group", evidence: "a" },
+      { id: "LF-777777777777", at: "2026-12-05T00:00:00.000Z", source: "user", kind: "bug", component: "chat", summary: "mixed group", evidence: "b" },
+    ],
+    resolves: [
+      { id: "LF-111111111111", at: "2026-12-10T00:00:00.000Z", outcome: "resolved", note: "fixed" },
+      { id: "LF-222222222222", at: "2026-12-05T00:00:00.000Z", outcome: "resolved", note: "fixed" },
+      { id: "LF-444444444444", at: "2026-12-10T00:00:00.000Z", outcome: "wontfix", note: "by design" },
+      { id: "LF-666666666666", at: "2026-12-10T00:00:00.000Z", outcome: "resolved", note: "fixed" },
+      { id: "LF-777777777777", at: "2026-12-11T00:00:00.000Z", outcome: "wontfix", note: "out of scope" },
+    ],
+    malformed: 0,
+  };
+  const groups = foldJournal(read);
+  const bySummary = (summary: string): FindingGroup | undefined => groups.find((g) => g.summary === summary);
+  expect(bySummary("closed group")?.state).toBe("resolved");
+  expect(bySummary("closed group")?.recurring).toBe(false);
+  // Resolved-then-recur: an unresolved occurrence post-dates the resolve.
+  expect(bySummary("recur group")?.state).toBe("open");
+  expect(bySummary("recur group")?.recurring).toBe(true);
+  expect(bySummary("wontfix group")?.state).toBe("wontfix");
+  expect(bySummary("open group")?.state).toBe("open");
+  expect(bySummary("open group")?.recurring).toBe(false);
+  // Mixed resolved + won't-fix closes as resolved, not wontfix.
+  expect(bySummary("mixed group")?.state).toBe("resolved");
+});
+
+test("learning: sortGroups orders by occurrence count, then last seen, then identity", () => {
+  const mk = (identity: string, occs: number, last: string): FindingGroup => ({
+    identity,
+    kind: "bug",
+    component: "c",
+    summary: "s",
+    occurrences: Array.from({ length: occs }, (_, i) => ({
+      id: `LF-00000000000${String(i)}`,
+      at: "2026-01-01T00:00:00.000Z",
+      source: "model" as const,
+      kind: "bug" as const,
+      component: "c",
+      summary: "s",
+      evidence: "e",
+    })),
+    resolutions: [],
+    unresolved: [],
+    firstSeen: "2026-01-01T00:00:00.000Z",
+    lastSeen: last,
+    state: "open" as const,
+    recurring: false,
+  });
+  const sorted = sortGroups([
+    mk("bug|c|s2", 1, "2026-12-02T00:00:00.000Z"),
+    mk("bug|c|s1", 2, "2026-12-01T00:00:00.000Z"),
+    mk("bug|c|s3", 1, "2026-12-03T00:00:00.000Z"),
+    mk("bug|c|s0", 1, "2026-12-03T00:00:00.000Z"),
+  ]);
+  expect(sorted.map((g) => g.identity)).toEqual(["bug|c|s1", "bug|c|s0", "bug|c|s3", "bug|c|s2"]);
+});
+
+// ── telemetry ────────────────────────────────────────────────────────────
+
+test("learning: telemetryFinding maps settled statuses through the R2 table", () => {
+  // Statuses that say nothing about the harness → no finding.
+  expect(telemetryFinding({ status: "completed", sessionId: "s", at: "2026-12-01T00:00:00.000Z" })).toBeNull();
+  expect(telemetryFinding({ status: "completed", reason: "   ", sessionId: "s", at: "2026-12-01T00:00:00.000Z" })).toBeNull();
+  expect(telemetryFinding({ status: "refused", reason: "no", sessionId: "s", at: "2026-12-01T00:00:00.000Z" })).toBeNull();
+  expect(telemetryFinding({ status: "interrupted", sessionId: "s", at: "2026-12-01T00:00:00.000Z" })).toBeNull();
+  expect(telemetryFinding({ status: "plan-approved", sessionId: "s", at: "2026-12-01T00:00:00.000Z" })).toBeNull();
+  // completed with a settle reason → shortcoming.
+  const settled = telemetryFinding({ status: "completed", reason: "budget reached", sessionId: "sess-9", at: "2026-12-01T00:00:00.000Z" });
+  expect(settled?.kind).toBe("shortcoming");
+  expect(settled?.component).toBe("engine");
+  expect(settled?.summary).toBe("turn ended: completed with a settle reason");
+  expect(settled?.evidence).toContain("session sess-9");
+  expect(settled?.evidence).toContain("status completed");
+  expect(settled?.evidence).toContain("reason budget reached");
+  expect(settled?.evidence).toContain("at 2026-12-01T00:00:00.000Z");
+  // guard-stop → shortcoming; provider-error / retries-exhausted → bug.
+  const guard = telemetryFinding({ status: "guard-stop", reason: "gate failed", sessionId: "sess-9", at: "2026-12-02T00:00:00.000Z" });
+  expect(guard?.kind).toBe("shortcoming");
+  expect(guard?.summary).toBe("turn ended: guard-stop");
+  const perr = telemetryFinding({ status: "provider-error", reason: "boom", sessionId: "sess-9", at: "2026-12-03T00:00:00.000Z" });
+  expect(perr?.kind).toBe("bug");
+  expect(perr?.summary).toBe("turn ended: provider-error");
+  const retry = telemetryFinding({ status: "retries-exhausted", sessionId: "sess-9", at: "2026-12-04T00:00:00.000Z" });
+  expect(retry?.kind).toBe("bug");
+  expect(retry?.summary).toBe("turn ended: retries-exhausted");
+  expect(retry?.evidence).toContain("reason none");
+  // Summaries are status-stable across reason variation — recurrence groups per status.
+  const perr2 = telemetryFinding({ status: "provider-error", reason: "different boom", sessionId: "sess-9", at: "2026-12-05T00:00:00.000Z" });
+  expect(perr2?.summary).toBe(perr?.summary);
+});
+
+test("learning: collectTelemetry backfills, dedupes against re-runs and the live hook", () => {
+  const dir = freshDir("shepherd-learn-collect-");
+  writeSessionLog(dir, "sess-a", [
+    evt({ type: "user.message", text: "hi" }),
+    evt({ type: "turn.end", status: "provider-error", reason: "provider error (api): boom", at: "2026-12-01T00:00:00.000Z" }),
+    evt({ type: "turn.end", status: "completed", reason: "settled", at: "2026-12-02T00:00:00.000Z" }),
+    evt({ type: "turn.end", status: "interrupted", at: "2026-12-03T00:00:00.000Z" }),
+    evt({ type: "turn.end", status: "not-a-status", at: "2026-12-04T00:00:00.000Z" }),
+    evt({ type: "garbage" }),
+  ]);
+  writeSessionLog(dir, "sess-b", ["not json", "{ type: \"turn.end\" }"]);
+  const first = collectTelemetry(dir);
+  expect(first).toEqual({ scanned: 2, malformed: 3, recorded: 2, duplicates: 0 });
+  const read = readJournal(dir);
+  expect(read.records.length).toBe(2);
+  const recA = read.records.find((r) => r.summary === "turn ended: provider-error");
+  expect(recA?.source).toBe("telemetry");
+  expect(recA?.kind).toBe("bug");
+  expect(recA?.sessionId).toBe("sess-a");
+  expect(recA?.evidence).toBe("session sess-a; status provider-error; reason provider error (api): boom; at 2026-12-01T00:00:00.000Z");
+  const recB = read.records.find((r) => r.summary === "turn ended: completed with a settle reason");
+  expect(recB?.kind).toBe("shortcoming");
+  expect(recB?.sessionId).toBe("sess-a");
+  // Re-run: everything already recorded → duplicates, no new writes.
+  const second = collectTelemetry(dir);
+  expect(second.recorded).toBe(0);
+  expect(second.duplicates).toBe(2);
+  // The live hook records the same content at the same timestamp → same id → collect dedupes.
+  const dir2 = freshDir("shepherd-learn-hookdedupe-");
+  const hook = { status: "guard-stop" as const, reason: "gate failed", sessionId: "sess-hook", at: "2026-12-05T00:00:00.000Z" };
+  const finding = telemetryFinding(hook);
+  expect(finding).not.toBeNull();
+  recordFinding(dir2, {
+    source: "telemetry",
+    kind: finding?.kind ?? "bug",
+    component: finding?.component ?? "engine",
+    summary: finding?.summary ?? "",
+    evidence: finding?.evidence ?? "",
+    sessionId: hook.sessionId,
+    at: hook.at,
+  });
+  writeSessionLog(dir2, "sess-hook", [evt({ type: "turn.end", status: "guard-stop", reason: "gate failed", at: hook.at })]);
+  const third = collectTelemetry(dir2);
+  expect(third.recorded).toBe(0);
+  expect(third.duplicates).toBe(1);
+  // No sessions dir → all zeros.
+  const dir3 = freshDir("shepherd-learn-emptycollect-");
+  expect(collectTelemetry(dir3)).toEqual({ scanned: 0, malformed: 0, recorded: 0, duplicates: 0 });
+  // A regular file where the sessions dir belongs → unreadable, all zeros, never throws.
+  const dir4 = freshDir("shepherd-learn-badsessions-");
+  mkdirSync(join(dir4, ".shepherd"), { recursive: true });
+  writeFileSync(join(dir4, ".shepherd", "sessions"), "not a dir");
+  expect(collectTelemetry(dir4)).toEqual({ scanned: 0, malformed: 0, recorded: 0, duplicates: 0 });
+});
+
+// ── report ───────────────────────────────────────────────────────────────
+
+test("learning: renderReport empty state is deterministic and writes nothing", () => {
+  const dir = freshDir("shepherd-learn-emptyreport-");
+  const md = renderReport(dir);
+  expect(md).toContain("# Harness learnings report");
+  expect(md).toContain("No findings recorded yet — the journal is empty.");
+  expect(renderReport(dir)).toBe(md);
+  expect(existsSync(reportFile(dir))).toBe(false);
+});
+
+test("learning: renderReport folds the journal — open groups, recurrence, resolves, summary", () => {
+  const dir = freshDir("shepherd-learn-foldedreport-");
+  const e1: RecBasis = { source: "model", kind: "bug", component: "chat", summary: "bash tool times out", evidence: "first sighting", at: "2026-12-01T00:00:00.000Z" };
+  const e2: RecBasis = { source: "telemetry", kind: "bug", component: "chat", summary: "bash tool times out", evidence: "boom again", sessionId: "sess-x", at: "2026-12-03T00:00:00.000Z" };
+  const e3: RecBasis = { source: "user", kind: "bug", component: "chat", summary: "bash tool times out", evidence: "third sighting", at: "2026-12-02T00:00:00.000Z" };
+  const y: RecBasis = { source: "user", kind: "shortcoming", component: "docs", summary: "README stale", evidence: "docs lag code", at: "2026-12-04T00:00:00.000Z" };
+  const z1: RecBasis = { source: "model", kind: "gap", component: "gate", summary: "no proof stage", evidence: "gate passed untested code", at: "2026-12-04T00:00:00.000Z" };
+  const z2: RecBasis = { source: "model", kind: "gap", component: "gate", summary: "no proof stage", evidence: "proof stage skipped again", at: "2999-01-01T00:00:00.000Z" };
+  writeJournal(dir, [
+    recEvent(e1),
+    recEvent(e2),
+    recEvent(e3),
+    recEvent(y),
+    JSON.stringify({ event: "resolve", id: findingId(y), at: "2026-12-06T00:00:00.000Z", outcome: "resolved", note: "rewrote section" }),
+    recEvent(z1),
+    JSON.stringify({ event: "resolve", id: findingId(z1), at: "2026-12-05T00:00:00.000Z", outcome: "resolved", note: "added stage" }),
+    recEvent(z2),
+    "{ broken",
+  ]);
+  const md = renderReport(dir);
+  expect(md).toContain("# Harness learnings report");
+  expect(md).toContain("Folded from .shepherd/learnings/findings.jsonl — 6 records, 2 resolves, 1 malformed lines skipped.");
+  expect(md).toContain("## Open findings");
+  // X group: 3 occurrences → first; Z group: 2 → second.
+  expect(md).toContain("### 1. bug · chat — bash tool times out");
+  expect(md).toContain("- 3 occurrences · first 2026-12-01T00:00:00.000Z · last 2026-12-03T00:00:00.000Z");
+  expect(md).toContain(`  - ${findingId(e1)} (model, 2026-12-01T00:00:00.000Z): first sighting`);
+  expect(md).toContain(`  - ${findingId(e2)} (telemetry, session sess-x, 2026-12-03T00:00:00.000Z): boom again`);
+  expect(md).toContain(`  - ${findingId(e3)} (user, 2026-12-02T00:00:00.000Z): third sighting`);
+  expect(md).toContain("### 2. gap · gate — no proof stage");
+  expect(md).toContain("- 2 occurrences · first 2026-12-04T00:00:00.000Z · last 2999-01-01T00:00:00.000Z");
+  // Recurrence: the unresolved occurrence post-dates the resolve — the fix did not stick.
+  expect(md).toContain("## Recurrence watch");
+  expect(md).toContain(`- gap · gate — no proof stage — resolved 2026-12-05T00:00:00.000Z, recurred 2999-01-01T00:00:00.000Z (${findingId(z2)})`);
+  expect(md).toContain("## Resolved / won't fix (recent 20)");
+  expect(md).toContain(`- ${findingId(y)} · resolved · 2026-12-06T00:00:00.000Z — rewrote section`);
+  expect(md).toContain(`- ${findingId(z1)} · resolved · 2026-12-05T00:00:00.000Z — added stage`);
+  expect(md).toContain("## Telemetry summary");
+  expect(md).toContain("- by source: telemetry 1 · model 3 · user 2");
+  expect(md).toContain("- by kind: bug 3 · shortcoming 1 · gap 2");
+  expect(md).toContain("## Improvement");
+  expect(md).toContain("spec-first flow");
+  // Deterministic: same journal → same report, and rendering writes nothing.
+  expect(renderReport(dir)).toBe(md);
+  expect(existsSync(reportFile(dir))).toBe(false);
+});
+
+test("learning: writeReport writes REPORT.md", () => {
+  const dir = freshDir("shepherd-learn-write-");
+  const empty = writeReport(dir);
+  expect(empty).toContain("No findings recorded yet");
+  expect(existsSync(reportFile(dir))).toBe(true);
+  expect(readFileSync(reportFile(dir), "utf8")).toBe(empty);
+  recordFinding(dir, { source: "model", kind: "bug", component: "chat", summary: "populated report", evidence: "e", at: "2026-12-01T00:00:00.000Z" });
+  const populated = writeReport(dir);
+  expect(populated).toContain("## Open findings");
+  expect(populated).toContain("populated report");
+  expect(readFileSync(reportFile(dir), "utf8")).toBe(populated);
+});
+
+// ── injection ────────────────────────────────────────────────────────────
+
+test("learning: knownIssuesSection caps groups and chars, injects nothing when empty", () => {
+  // Empty journal → null.
+  const dir1 = freshDir("shepherd-learn-known-empty-");
+  expect(knownIssuesSection(dir1)).toBeNull();
+  // Resolves only → no open groups → null.
+  const basis = { source: "model" as const, kind: "bug" as const, component: "chat", summary: "closed", evidence: "e", at: "2026-12-01T00:00:00.000Z" };
+  recordFinding(dir1, basis);
+  resolveFinding(dir1, findingId(basis), "fixed");
+  expect(knownIssuesSection(dir1)).toBeNull();
+  // 8 open groups → the top KNOWN_ISSUES_MAX_GROUPS, within the char budget.
+  const dir2 = freshDir("shepherd-learn-known-cap-");
+  for (let i = 0; i < 8; i++) {
+    recordFinding(dir2, { source: "model", kind: "bug", component: `c${i}`, summary: `issue ${i}`, evidence: "e", at: "2026-12-01T00:00:00.000Z" });
+  }
+  const section = knownIssuesSection(dir2);
+  expect(section).not.toBeNull();
+  const groupLines = section?.split("\n").filter((l) => l.startsWith("- [")) ?? [];
+  expect(groupLines.length).toBe(KNOWN_ISSUES_MAX_GROUPS);
+  expect(section).toContain("# Known harness issues");
+  expect(section).toContain("record_finding");
+  expect(section?.length ?? 0).toBeLessThanOrEqual(KNOWN_ISSUES_MAX_CHARS);
+  // Char budget binds before the group cap with long summaries.
+  const dir3 = freshDir("shepherd-learn-known-chars-");
+  for (let i = 0; i < 5; i++) {
+    recordFinding(dir3, { source: "model", kind: "bug", component: "chat", summary: `${"y".repeat(277)} ${i}`, evidence: "e", at: "2026-12-01T00:00:00.000Z" });
+  }
+  const section3 = knownIssuesSection(dir3);
+  expect(section3).not.toBeNull();
+  const longLines = section3?.split("\n").filter((l) => l.startsWith("- [")) ?? [];
+  expect(longLines.length).toBeLessThan(KNOWN_ISSUES_MAX_GROUPS);
+  expect(section3).toContain("… more open findings");
+  expect(section3?.length ?? 0).toBeLessThanOrEqual(KNOWN_ISSUES_MAX_CHARS);
+  // A malformed-only journal → null, never throws.
+  const dir4 = freshDir("shepherd-learn-known-malformed-");
+  writeJournal(dir4, ["{ broken", "not json"]);
+  expect(knownIssuesSection(dir4)).toBeNull();
+});
+
+// ── record_finding tool ──────────────────────────────────────────────────
+
+test("learning: record_finding tool records a trimmed model-sourced finding", async () => {
+  const dir = freshDir("shepherd-learn-tool-");
+  const tool = createRecordFindingTool(dir, "sess-tool");
+  // The strict schema flag is load-bearing: the API rejects off-schema fields only when strict.
+  expect(tool.definition.strict).toBe(true);
+  const good = await tool.execute({ kind: "shortcoming", component: " chat ", summary: " guard misfires ", evidence: " expected pass, saw fail " });
+  expect(good.isError).toBeUndefined();
+  expect(good.content).toContain("recorded finding LF-");
+  const read = readJournal(dir);
+  expect(read.records.length).toBe(1);
+  expect(read.records[0]?.source).toBe("model");
+  expect(read.records[0]?.sessionId).toBe("sess-tool");
+  expect(read.records[0]?.kind).toBe("shortcoming");
+  expect(read.records[0]?.component).toBe("chat");
+  expect(read.records[0]?.summary).toBe("guard misfires");
+  expect(read.records[0]?.evidence).toBe("expected pass, saw fail");
+});
+
+test("learning: record_finding tool rejects invalid input with isError results", async () => {
+  const dir = freshDir("shepherd-learn-tool-invalid-");
+  const tool = createRecordFindingTool(dir, "sess-tool");
+  const badKind = await tool.execute({ kind: "nonsense", component: "chat", summary: "s", evidence: "e" });
+  expect(badKind.isError).toBe(true);
+  expect(badKind.content).toContain("kind must be one of");
+  const missing = await tool.execute({ kind: "bug", component: "chat", summary: "s" });
+  expect(missing.isError).toBe(true);
+  expect(missing.content).toContain("missing required field");
+  const extra = await tool.execute({ kind: "bug", component: "chat", summary: "s", evidence: "e", bogus: 1 });
+  expect(extra.isError).toBe(true);
+  expect(extra.content).toContain("unknown field");
+  const notJson = await tool.execute("hello");
+  expect(notJson.isError).toBe(true);
+  expect(notJson.content).toContain("INVALID_JSON");
+  const nullInput = await tool.execute(null);
+  expect(nullInput.isError).toBe(true);
+  const longComponent = await tool.execute({ kind: "bug", component: "c".repeat(81), summary: "s", evidence: "e" });
+  expect(longComponent.isError).toBe(true);
+  expect(longComponent.content).toContain("component must be a non-empty string");
+  const longSummary = await tool.execute({ kind: "bug", component: "chat", summary: "s".repeat(301), evidence: "e" });
+  expect(longSummary.isError).toBe(true);
+  expect(longSummary.content).toContain("summary must be a non-empty string");
+  const longEvidence = await tool.execute({ kind: "bug", component: "chat", summary: "s", evidence: "e".repeat(2001) });
+  expect(longEvidence.isError).toBe(true);
+  expect(longEvidence.content).toContain("evidence must be a non-empty string");
+  const blankComponent = await tool.execute({ kind: "bug", component: "   ", summary: "s", evidence: "e" });
+  expect(blankComponent.isError).toBe(true);
+  // Exactly at the caps is accepted — and only that record landed.
+  const atCap = await tool.execute({ kind: "gap", component: "c".repeat(80), summary: "s".repeat(300), evidence: "e".repeat(2000) });
+  expect(atCap.isError).toBeUndefined();
+  const read = readJournal(dir);
+  expect(read.records.length).toBe(1);
+  expect(read.records[0]?.kind).toBe("gap");
+  expect(read.records[0]?.component.length).toBe(80);
+});
+
+test("learning: record_finding tool duplicate reports the existing id", async () => {
+  const dir = freshDir("shepherd-learn-tool-dup-");
+  const tool = createRecordFindingTool(dir, "sess-dup");
+  const input = { kind: "bug", component: "chat", summary: "same finding", evidence: "seen twice" };
+  // The tool stamps now(); identical content only dedupes at an equal
+  // timestamp, so freeze the clock for both executes (bun runs files
+  // sequentially — the try/finally keeps the freeze inside this test).
+  setSystemTime(new Date("2026-12-01T00:00:00.000Z"));
+  try {
+    const first = await tool.execute(input);
+    expect(first.isError).toBeUndefined();
+    expect(first.content).toContain("recorded finding LF-");
+    const id = first.content.match(/LF-[0-9a-f]{12}/)?.[0];
+    expect(id).toBeDefined();
+    const second = await tool.execute(input);
+    expect(second.isError).toBeUndefined();
+    expect(second.content).toContain(`already recorded as ${id}`);
+    expect(readJournal(dir).records.length).toBe(1);
+  } finally {
+    setSystemTime();
+  }
+});
+
+// ── CLI ──────────────────────────────────────────────────────────────────
+
+test("learning CLI: default prints the report and writes REPORT.md", async () => {
+  const dir = freshDir("shepherd-learn-cli-report-");
+  const empty = await runCli(["learn", "--cwd", dir]);
+  expect(empty.exitCode).toBe(0);
+  expect(empty.stdout).toContain("No findings recorded yet");
+  expect(existsSync(reportFile(dir))).toBe(true);
+  const rec = await runCli(["learn", "record", "--cwd", dir, "--kind", "bug", "--component", "chat", "--summary", "cli finding", "--evidence", "spawned cli saw it"]);
+  expect(rec.exitCode).toBe(0);
+  expect(rec.stdout).toContain("recorded LF-");
+  const report = await runCli(["learn", "--cwd", dir]);
+  expect(report.exitCode).toBe(0);
+  expect(report.stdout).toContain("## Open findings");
+  expect(report.stdout).toContain("cli finding");
+  expect(readFileSync(reportFile(dir), "utf8")).toContain("## Open findings");
+});
+
+test("learning CLI: record validates flags, kind and caps", async () => {
+  const dir = freshDir("shepherd-learn-cli-record-");
+  const missing = await runCli(["learn", "record", "--cwd", dir, "--kind", "bug", "--component", "chat", "--summary", "s"]);
+  expect(missing.exitCode).toBe(EXIT_CONFIG_ERROR);
+  expect(missing.stderr).toContain("usage: shepherd learn record");
+  const badKind = await runCli(["learn", "record", "--cwd", dir, "--kind", "nope", "--component", "chat", "--summary", "s", "--evidence", "e"]);
+  expect(badKind.exitCode).toBe(EXIT_CONFIG_ERROR);
+  expect(badKind.stderr).toContain("invalid kind");
+  const longComponent = await runCli(["learn", "record", "--cwd", dir, "--kind", "bug", "--component", "c".repeat(81), "--summary", "s", "--evidence", "e"]);
+  expect(longComponent.exitCode).toBe(EXIT_CONFIG_ERROR);
+  expect(longComponent.stderr).toContain("invalid component");
+  const longSummary = await runCli(["learn", "record", "--cwd", dir, "--kind", "bug", "--component", "chat", "--summary", "x".repeat(301), "--evidence", "e"]);
+  expect(longSummary.exitCode).toBe(EXIT_CONFIG_ERROR);
+  expect(longSummary.stderr).toContain("invalid summary");
+  const valid = await runCli(["learn", "record", "--cwd", dir, "--kind", "gap", "--component", "docs", "--summary", "valid record", "--evidence", "e"]);
+  expect(valid.exitCode).toBe(0);
+  expect(valid.stdout).toContain("recorded LF-");
+  const read = readJournal(dir);
+  expect(read.records.length).toBe(1);
+  expect(read.records[0]?.source).toBe("user");
+  expect(read.records[0]?.kind).toBe("gap");
+});
+
+test("learning CLI: collect backfills session telemetry and is idempotent", async () => {
+  const dir = freshDir("shepherd-learn-cli-collect-");
+  writeSessionLog(dir, "sess-cli", [
+    evt({ type: "turn.end", status: "provider-error", reason: "boom", at: "2026-12-01T00:00:00.000Z" }),
+    evt({ type: "turn.end", status: "interrupted", at: "2026-12-02T00:00:00.000Z" }),
+  ]);
+  const first = await runCli(["learn", "collect", "--cwd", dir]);
+  expect(first.exitCode).toBe(0);
+  expect(first.stdout).toContain("1 new findings");
+  expect(first.stdout).toContain("1 sessions scanned");
+  const second = await runCli(["learn", "collect", "--cwd", dir]);
+  expect(second.exitCode).toBe(0);
+  expect(second.stdout).toContain("0 new findings");
+  expect(second.stdout).toContain("1 already recorded");
+  const read = readJournal(dir);
+  expect(read.records.length).toBe(1);
+  expect(read.records[0]?.kind).toBe("bug");
+  expect(read.records[0]?.sessionId).toBe("sess-cli");
+});
+
+test("learning CLI: list folds open groups; resolve closes them; --all includes resolved", async () => {
+  const dir = freshDir("shepherd-learn-cli-list-");
+  const empty = await runCli(["learn", "list", "--cwd", dir]);
+  expect(empty.exitCode).toBe(0);
+  expect(empty.stdout).toContain("no open findings");
+  await runCli(["learn", "record", "--cwd", dir, "--kind", "bug", "--component", "chat", "--summary", "grouped finding", "--evidence", "first"]);
+  await runCli(["learn", "record", "--cwd", dir, "--kind", "bug", "--component", "chat", "--summary", "grouped finding", "--evidence", "second"]);
+  const list = await runCli(["learn", "list", "--cwd", dir]);
+  expect(list.exitCode).toBe(0);
+  expect(list.stdout).toContain("open · bug · chat — grouped finding (2×");
+  const ids = readJournal(dir).records.map((r) => r.id);
+  expect(ids.length).toBe(2);
+  for (const id of ids) {
+    const res = await runCli(["learn", "resolve", "--cwd", dir, id, "--note", "fixed"]);
+    expect(res.exitCode).toBe(0);
+  }
+  const after = await runCli(["learn", "list", "--cwd", dir]);
+  expect(after.stdout).toContain("no open findings");
+  const all = await runCli(["learn", "list", "--cwd", dir, "--all"]);
+  expect(all.stdout).toContain("resolved · bug · chat — grouped finding (2×");
+});
+
+test("learning CLI: resolve enforces the lifecycle", async () => {
+  const dir = freshDir("shepherd-learn-cli-resolve-");
+  const unknown = await runCli(["learn", "resolve", "--cwd", dir, "LF-000000000000", "--note", "n"]);
+  expect(unknown.exitCode).toBe(EXIT_CONFIG_ERROR);
+  expect(unknown.stderr).toContain("unknown finding id");
+  const missingNote = await runCli(["learn", "resolve", "--cwd", dir, "LF-000000000000"]);
+  expect(missingNote.exitCode).toBe(EXIT_CONFIG_ERROR);
+  expect(missingNote.stderr).toContain("usage: shepherd learn resolve");
+  const rec = await runCli(["learn", "record", "--cwd", dir, "--kind", "bug", "--component", "chat", "--summary", "resolve target", "--evidence", "e"]);
+  const id = rec.stdout.match(/LF-[0-9a-f]{12}/)?.[0];
+  expect(id).toBeDefined();
+  const resolved = await runCli(["learn", "resolve", "--cwd", dir, id!, "--note", "fixed it"]);
+  expect(resolved.exitCode).toBe(0);
+  expect(resolved.stdout).toContain(`resolved ${id} (resolved) — fixed it`);
+  const again = await runCli(["learn", "resolve", "--cwd", dir, id!, "--note", "again"]);
+  expect(again.exitCode).toBe(EXIT_CONFIG_ERROR);
+  expect(again.stderr).toContain("already resolved");
+  const rec2 = await runCli(["learn", "record", "--cwd", dir, "--kind", "gap", "--component", "docs", "--summary", "wontfix target", "--evidence", "e"]);
+  const id2 = rec2.stdout.match(/LF-[0-9a-f]{12}/)?.[0];
+  expect(id2).toBeDefined();
+  const wf = await runCli(["learn", "resolve", "--cwd", dir, id2!, "--note", "by design", "--wontfix"]);
+  expect(wf.exitCode).toBe(0);
+  expect(wf.stdout).toContain("(wontfix)");
+});
+
+test("learning CLI: unknown subcommand is a usage error; help names learn", async () => {
+  const dir = freshDir("shepherd-learn-cli-usage-");
+  const bogus = await runCli(["learn", "bogus", "--cwd", dir]);
+  expect(bogus.exitCode).toBe(EXIT_CONFIG_ERROR);
+  expect(bogus.stderr).toContain("usage: shepherd learn");
+  const help = await runCli(["help"]);
+  expect(help.exitCode).toBe(EXIT_CONFIG_ERROR);
+  expect(help.stderr).toContain("shepherd learn");
+  expect(help.stderr).toContain("(record_finding), and manual records");
+});
