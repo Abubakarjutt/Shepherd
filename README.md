@@ -731,9 +731,10 @@ dropped.
 build|check` (code index), `shepherd lint-skills`, `shepherd retro` (session
 retrospectives), `shepherd eval` and `shepherd ablate` (prompt and skill evaluations),
 `shepherd learn` (the harness learning journal: by default prints the findings report and
-writes `.shepherd/learnings/REPORT.md`; `learn collect` backfills failed-turn telemetry from
-the session logs; `learn list` shows open findings folded by recurrence; `learn record` and
-`learn resolve` drive the manual lifecycle). The agent journals harness shortcomings
+writes `.shepherd/learnings/REPORT.md`; `learn collect` backfills turn-defect telemetry —
+failed turns plus completed turns carrying a settle reason — from the session logs; `learn
+list` shows open findings folded by recurrence; `learn record` and `learn resolve` drive the
+manual lifecycle). The agent journals harness shortcomings
 mid-session with the `record_finding` tool — open findings are injected into the chat system
 prompt, so the agent records further evidence instead of silently working around known
 issues. `shepherd --help` lists the flags.

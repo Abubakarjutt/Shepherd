@@ -5,16 +5,19 @@
  * session-level lessons and promotes evidence-backed principles into the chat
  * prompt. This is the harness-level side: an append-only findings journal at
  * .shepherd/learnings/findings.jsonl recording the harness's OWN defects —
- * failed-turn telemetry (live hook + `learn collect` backfill), model-recorded
- * shortcomings (record_finding), and manual records — with a resolve
+ * turn-defect telemetry (live hook + `learn collect` backfill; failed turns
+ * plus completed turns carrying a settle reason), model-recorded shortcomings
+ * (record_finding), and manual records — with a resolve
  * lifecycle and a deterministic report whose recurrence signal shows which
  * fixes did not stick.
  *
  * Properties:
- *  - content-derived ids ("LF-" + a sha256 prefix): recording identical
- *    content twice is idempotent and needs no coordination, and the live
- *    session hook dedupes against `collect` backfill (same content at the
- *    same timestamp -> same id).
+ *  - content-derived ids ("LF-" + a sha256 prefix): the id covers the whole
+ *    record including its timestamp, so identical content dedupes only when
+ *    recorded at the same timestamp — the live session hook and `collect`
+ *    backfill share one timestamp and collapse into one record, while
+ *    separate model/user recordings stamp now() and always append (those
+ *    occurrences are what recurrence counts).
  *  - tolerant reads: malformed lines are skipped and counted, never thrown —
  *    a corrupted journal degrades the report, it doesn't kill the turn.
  *  - append-only: resolving is a new event; recurrence is a new record.
@@ -61,7 +64,7 @@ export const journalFile = (cwd: string): string => path.join(learningsDir(cwd),
 
 export const reportFile = (cwd: string): string => path.join(learningsDir(cwd), "REPORT.md");
 
-/** Content-derived id: identical content records to the same id (idempotent). */
+/** Content-derived id: identical content at the same timestamp records to the same id; a different timestamp is a new occurrence. */
 export function findingId(input: {
   source: FindingSource;
   kind: FindingKind;
@@ -175,7 +178,7 @@ export interface RecordResult {
   duplicate: boolean;
 }
 
-/** Record a finding — idempotent: identical content records to the same id. */
+/** Record a finding — appends; identical content at the same timestamp reports the existing record as a duplicate instead. */
 export function recordFinding(cwd: string, input: RecordInput): RecordResult {
   const at = input.at ?? new Date().toISOString();
   const id = findingId({

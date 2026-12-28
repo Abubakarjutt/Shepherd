@@ -547,6 +547,12 @@ test("learning: record_finding tool duplicate reports the existing id", async ()
   }
 });
 
+test("learning: record_finding description states the real dedupe scope", () => {
+  const tool = createRecordFindingTool(freshDir("shepherd-learn-desc-"), "sess-desc");
+  expect(tool.definition.description).toContain("appends a new occurrence");
+  expect(tool.definition.description).not.toContain("idempotent");
+});
+
 // ── CLI ──────────────────────────────────────────────────────────────────
 
 test("learning CLI: default prints the report and writes REPORT.md", async () => {
