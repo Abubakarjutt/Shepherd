@@ -647,7 +647,7 @@ imports may not be counted. An AI review whose diff had to be truncated routes t
 
 **Test integrity (on by default).** A run ends `needs-human` when the branch deletes, renames or
 edits an existing test, switches one off (`skip`, `only`, an early return, a comment block), or
-changes test settings (`bunfig.toml`, jest/vitest/pytest config, `tsconfig*.json`, `package.json`
+changes test or lint settings (`bunfig.toml`, jest/vitest/pytest config, `tsconfig*.json`, Biome, ESLint and Ruff config, `package.json`
 scripts, CI workflows). Adding tests passes. To allow a change in advance, give the spec on the
 base branch a requirement that starts `Changes existing tests:` and quotes paths or globs.
 Overrides only downgrade a `fail`, so with a required check an undeclared change cannot merge
@@ -662,6 +662,11 @@ where no break is noticed ends `needs-human`. It costs one extra test run per ch
 tests are good, up to `maxMutants` (default 24). One caught
 break proves a block is exercised, not every line of it. Declare code that has no tests with a
 base-spec requirement starting `Untested code:`.
+
+**Declarations run out.** `Changes existing tests:`, `Untested code:` and `Changes the gate:`
+are spent once a file they cover changes on the base branch after they were declared, so an old
+spec cannot be reused. Declare it again in an amendment. A spec marked `status: done` declares
+nothing. This reads the base branch's history, so check out with `fetch-depth: 0`.
 
 **Judging the gate itself.** A workflow that runs the gate from the PR checkout lets a PR rewrite
 the gate. This repository runs the base commit's copy (`source` input of the action), and

@@ -54,6 +54,8 @@ export interface Spec {
   closed: boolean;
   /** The raw text of the original and its amendments, joined. */
   text: string;
+  /** Set when read from a git ref: what dates its declarations. */
+  origin?: { ref: string; files: { path: string; text: string }[] };
 }
 
 /**

@@ -11,10 +11,10 @@
 
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { globMatch } from "../glob";
 import { isTestFile } from "../proveTest";
 import { runCommand } from "../runner";
-import { declaredPaths, type Spec } from "../../specs/parser";
+import { exemption } from "../../specs/exemptions";
+import type { Spec } from "../../specs/parser";
 import type { Evidence, SandboxConfig } from "../../types";
 
 export interface TestProofOptions {
@@ -156,8 +156,8 @@ export async function testProofStage(opts: TestProofOptions): Promise<Evidence> 
   if (base === undefined || base === "") return done("skip", { reason: "no base ref — no changed lines to prove" });
   const all = await targets(opts.cwd, base);
   if (all === null) return done("error", { reason: `cannot compare with ${base}` });
-  const declared = declaredPaths(opts.approvedSpec, "untested code");
-  const blocks = all.filter((t) => !declared.some((d) => d === t.file || globMatch(t.file, d)));
+  const excused = exemption(opts.cwd, opts.approvedSpec, "untested code");
+  const blocks = all.filter((t) => !excused(t.file));
 
   let budget = opts.maxMutants ?? DEFAULT_MAX_MUTANTS;
   const proven = new Set<Block>();

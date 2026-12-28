@@ -119,7 +119,7 @@ export type ChangedLinesResult =
   | { ok: false; error: string };
 
 /**
- * Parse `git diff --unified=0 <base>...HEAD` into the set of lines added on
+ * Parse a zero-context diff from the merge base into the set of lines added on
  * the new side, per file. Hunk headers (`@@ -a,b +c,d @@`) are authoritative:
  * `d` new-side lines starting at `c`. Deletion-only hunks (d=0) contribute
  * nothing; whole new files contribute all their lines.
@@ -189,7 +189,7 @@ export type DiffTextResult =
   | { ok: false; error: string };
 
 /**
- * Produce the review diff: `git diff --no-color <base>...HEAD` (default
+ * Produce the review diff (merge base to working tree, default
  * context), truncated to maxChars characters. An empty diff (no changes
  * since base) yields empty text — callers decide what that means.
  */
@@ -215,25 +215,32 @@ interface GitDiffResult {
   error?: string;
 }
 
+async function git(cwd: string, args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+  const proc = Bun.spawn(["git", "-c", "core.quotepath=false", ...args], { cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+  const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+  return { code, stdout, stderr };
+}
+
+/**
+ * The change from the merge base to the working tree, new files included: the
+ * same code the command gates run. Committed work alone would hide whatever a
+ * task or a fix has not committed yet.
+ */
 async function runGitDiff(cwd: string, baseRef: string, extraArgs: string): Promise<GitDiffResult> {
-  const argv = ["git", "-c", "core.quotepath=false", "diff", extraArgs, `${baseRef}...HEAD`];
   try {
-    const proc = Bun.spawn(argv, {
-      cwd,
-      stdin: "ignore",
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [stdout, stderr, code] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-      proc.exited,
-    ]);
-    if (code !== 0) {
-      const msg = stderr.trim() || `git diff exited with code ${code}`;
-      return { text: "", error: `${msg} (base: ${baseRef})` };
+    const tracked = await git(cwd, ["diff", extraArgs, "--merge-base", baseRef]);
+    if (tracked.code !== 0) {
+      return { text: "", error: `${tracked.stderr.trim() || `git diff exited with code ${tracked.code}`} (base: ${baseRef})` };
     }
-    return { text: stdout };
+    // `.shepherd` holds the harness's own run logs.
+    const others = await git(cwd, ["ls-files", "--others", "--exclude-standard", "-z", "--", ".", ":(exclude).shepherd"]);
+    if (others.code !== 0) return { text: "", error: `cannot list new files: ${others.stderr.trim()}` };
+    let text = tracked.stdout;
+    for (const file of others.stdout.split("\0").filter((p) => p !== "")) {
+      // Exit 1 means "they differ", which a new file always does.
+      text += (await git(cwd, ["diff", extraArgs, "--no-index", "--", "/dev/null", file])).stdout;
+    }
+    return { text };
   } catch (err) {
     return {
       text: "",
