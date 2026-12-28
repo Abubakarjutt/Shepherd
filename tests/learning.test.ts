@@ -142,6 +142,10 @@ test("learning: readJournal skips and counts malformed lines, never throws", () 
   // A missing journal reads empty — never throws.
   const dir2 = freshDir("shepherd-learn-missing-");
   expect(readJournal(dir2)).toEqual({ records: [], resolves: [], malformed: 0 });
+  // An unreadable journal (a directory sits at the path) reads empty — never throws.
+  const dir3 = freshDir("shepherd-learn-eisdir-");
+  mkdirSync(journalFile(dir3), { recursive: true });
+  expect(readJournal(dir3)).toEqual({ records: [], resolves: [], malformed: 0 });
 });
 
 test("learning: resolveFinding enforces unknown-id and already-resolved", () => {
@@ -345,6 +349,11 @@ test("learning: collectTelemetry backfills, dedupes against re-runs and the live
   // No sessions dir → all zeros.
   const dir3 = freshDir("shepherd-learn-emptycollect-");
   expect(collectTelemetry(dir3)).toEqual({ scanned: 0, malformed: 0, recorded: 0, duplicates: 0 });
+  // A regular file where the sessions dir belongs → unreadable, all zeros, never throws.
+  const dir4 = freshDir("shepherd-learn-badsessions-");
+  mkdirSync(join(dir4, ".shepherd"), { recursive: true });
+  writeFileSync(join(dir4, ".shepherd", "sessions"), "not a dir");
+  expect(collectTelemetry(dir4)).toEqual({ scanned: 0, malformed: 0, recorded: 0, duplicates: 0 });
 });
 
 // ── report ───────────────────────────────────────────────────────────────
@@ -463,6 +472,8 @@ test("learning: knownIssuesSection caps groups and chars, injects nothing when e
 test("learning: record_finding tool records a trimmed model-sourced finding", async () => {
   const dir = freshDir("shepherd-learn-tool-");
   const tool = createRecordFindingTool(dir, "sess-tool");
+  // The strict schema flag is load-bearing: the API rejects off-schema fields only when strict.
+  expect(tool.definition.strict).toBe(true);
   const good = await tool.execute({ kind: "shortcoming", component: " chat ", summary: " guard misfires ", evidence: " expected pass, saw fail " });
   expect(good.isError).toBeUndefined();
   expect(good.content).toContain("recorded finding LF-");
@@ -652,4 +663,5 @@ test("learning CLI: unknown subcommand is a usage error; help names learn", asyn
   const help = await runCli(["help"]);
   expect(help.exitCode).toBe(EXIT_CONFIG_ERROR);
   expect(help.stderr).toContain("shepherd learn");
+  expect(help.stderr).toContain("(record_finding), and manual records");
 });

@@ -55,17 +55,11 @@ const KINDS = new Set<string>(["bug", "shortcoming", "gap"]);
 const OUTCOMES = new Set<string>(["resolved", "wontfix"]);
 const ID_RE = /^LF-[0-9a-f]{12}$/;
 
-export function learningsDir(cwd: string): string {
-  return path.join(cwd, ".shepherd", "learnings");
-}
+export const learningsDir = (cwd: string): string => path.join(cwd, ".shepherd", "learnings");
 
-export function journalFile(cwd: string): string {
-  return path.join(learningsDir(cwd), "findings.jsonl");
-}
+export const journalFile = (cwd: string): string => path.join(learningsDir(cwd), "findings.jsonl");
 
-export function reportFile(cwd: string): string {
-  return path.join(learningsDir(cwd), "REPORT.md");
-}
+export const reportFile = (cwd: string): string => path.join(learningsDir(cwd), "REPORT.md");
 
 /** Content-derived id: identical content records to the same id (idempotent). */
 export function findingId(input: {
