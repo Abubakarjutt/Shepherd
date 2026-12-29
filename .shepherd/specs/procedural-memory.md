@@ -28,7 +28,8 @@ procedure` CLI surface for the person.
 - R4: **Per-turn binding in chat** — `send()` in src/chat/session.ts appends the procedures section to that turn's system prompt (both the plan phase and the plan-approved continuation re-issue), recomputed on every send; the section is never persisted into message history. `shepherd task` goals flow through `send()` and need no runner change.
 - R5: **`shepherd learn procedure <record|list|search>`** — src/index.ts records a manual procedure (`--task`, `--approach`), lists recorded procedures, and prints ranked `search` matches (score, task, approach, ids). A missing subcommand, or a missing/empty search query, prints the usage line and exits `EXIT_CONFIG_ERROR`. The `learn` help text gains the `procedure` subcommand.
 - R6: **Docs** — README.md documents the procedures journal, the record_procedure tool, and `learn procedure` beside the existing learnings section; no heading loses its content.
-- R7: **New tests only** — the journal, tool, retrieval, section, CLI and per-turn binding are covered by NEW test blocks in tests/learning.test.ts and tests/chat.test.ts (fresh tmpdir journals, MockProvider, runCli for the CLI; zero live API calls). No existing test is edited.
+- R7: **New tests** — the journal, tool, retrieval, section, CLI and per-turn binding are covered by NEW test blocks in tests/learning.test.ts and tests/chat.test.ts (fresh tmpdir journals, MockProvider, runCli for the CLI; zero live API calls).
+- R8: **Changes existing tests:** `tests/chat.test.ts` — the two exact tool-count assertions change (14 → 15 with record_procedure in the session toolset, 15 → 16 with the question seam); no other existing test line changes.
 
 ## Out of scope
 
@@ -58,7 +59,7 @@ procedure` CLI surface for the person.
 - A4: `proceduresSection` renders the procedures header within 600 chars with a truncation tail, and returns null when nothing is retrieved.
 - A5: a chat turn whose task text matches a procedure carries "# Procedures from past runs (retrieved for this task)" in the provider's system prompt; a turn matching nothing carries no procedures section; the section appears in message history nowhere.
 - A6: `shepherd learn procedure record|list|search` records, lists and searches; a missing subcommand or empty search query prints usage and exits `EXIT_CONFIG_ERROR`; the help text lists `procedure`.
-- A7: `bun run test`, `bun run typecheck` and `bun run lint` pass with the new tests; the full suite shows no failures.
+- A7: `bun run test`, `bun run typecheck` and `bun run lint` pass with the new tests plus the declared count updates in tests/chat.test.ts; the full suite shows no failures.
 
 ## Risks
 
