@@ -1,19 +1,17 @@
 # Harness learnings report
 
-Folded from .shepherd/learnings/findings.jsonl — 3 records, 2 resolves, 0 malformed lines skipped.
+Folded from .shepherd/learnings/findings.jsonl — 3 records, 3 resolves, 0 malformed lines skipped.
 
 ## Open findings
 
-### 1. bug · tools/glob — Glob patterns with dot-prefixed path segments (e.g. ".shepherd/docs/*") return "no files matched" even when matching files exist, misleadingly suggesting the directory is empty.
-- 1 occurrence · first 2026-12-28T19:19:15.900Z · last 2026-12-28T19:19:15.900Z
-  - LF-a1cfec92aa05 (model, session 5a7e9f41-1449-48ac-afbc-dabaf2087d14, 2026-12-28T19:19:15.900Z): Expected glob(pattern=".shepherd/docs/*", path=".") to list the docset files. Got "no files matched \".shepherd/docs/*\"" while .shepherd/docs contains PRD.md, DESIGN.md, PLAN.md — proven by glob(path=".shepherd/docs", pattern="*") returning all three, and `ls -la .shepherd` showing the docs dir. Same failure at the parent level: glob(pattern=".shepherd/*", path=".") returned no matches despite ~90 files under .shepherd (specs/, learnings/, sessions/). A scoped `path` search works; only a dot segment inside the pattern fails. This misleads agents into believing dot-directory content (.shepherd docs/specs) doesn't exist.
-
+No open findings — every recorded issue is resolved or won't-fix.
 ## Recurrence watch
 
 No recurrence — no fix has failed to stick.
 
 ## Resolved / won't fix (recent 20)
 
+- LF-a1cfec92aa05 · resolved · 2026-12-29T08:13:40.239Z — Fixed by glob-dot-prefix (spec #177 → 5523470, feature #178 → 8ca6640): pattern-aware walker descent — a pattern whose literal segments name a skipped directory (e.g. ".shepherd/docs/*") unlocks it for glob and grep; generic scans stay quiet; both descriptions disclose .shepherd and the explicit-targeting exception; two new fixture tests pin the behavior (1600 pass local).
 - LF-7a9f23fcaeb8 · resolved · 2026-12-28T11:04:25.262Z — docs now state the real dedupe scope: ids cover the timestamp, same-timestamp duplicates collapse, later re-records append new occurrences (recurrence counts them): recordFinding.ts header + description, learning.ts header/findingId/recordFinding comments (learning-docs-accuracy)
 - LF-13f7f5eb6c44 · resolved · 2026-12-28T11:04:25.180Z — docs now describe collect/hook as turn-defect telemetry (failed turns plus completed-with-reason turns): README Other commands, --help learn entry, cmdLearn docstring, learning.ts header (learning-docs-accuracy)
 
