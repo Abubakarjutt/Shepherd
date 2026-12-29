@@ -65,7 +65,7 @@ import { runHooks } from "./hooks/engine";
 import { CodeIndex } from "./index/store";
 import { routeFixVerdict, runFixLoop } from "./loop/fixLoop";
 import { runRetro, meditateRetros, pruneMeditateDebt, applySkillProposals } from "./loop/retro";
-import { auditJournal, collectTelemetry, foldJournal, formatGroupLine, readJournal, readProcedures, recordFinding, recordProcedure, resolveFinding, retrieveFindings, retrieveProcedures, writeReport } from "./loop/learning";
+import { auditJournal, collectTelemetry, discoverProcedures, foldJournal, formatGroupLine, readJournal, readProcedures, recordFinding, recordProcedure, resolveFinding, retrieveFindings, retrieveProcedures, writeReport } from "./loop/learning";
 import { loadPermissionRules } from "./permissions/store";
 import { ProviderError, ProviderResolutionError, providerModels, resolveProvider, resolveProviderEntry, withServedWindow } from "./providers";
 import { login as chatgptLogin, logout as chatgptLogout } from "./providers/chatgpt";
@@ -244,7 +244,7 @@ Usage:
                              are validated, deduped, and appended to
                              .shepherd/skills/ with provenance; human invocation
                              is the approval; exit 1 on rejected proposals.
-  shepherd learn    [collect|audit|list|search|record|resolve|procedure]
+  shepherd learn    [collect|audit|discover|list|search|record|resolve|procedure]
                              the harness learning loop: record, resolve, and
                              report the harness's OWN shortcomings — turn-
                              defect telemetry, model-recorded findings
@@ -258,6 +258,10 @@ Usage:
                              against the session logs it claims — flag entries
                              whose support is absent (contradicted) or whose
                              log is missing (unverifiable); informational,
+                             exit 0. discover: mine the session logs for tool
+                             sequences recurring in two or more sessions and
+                             record the top five as telemetry-sourced
+                             procedures; informational,
                              exit 0. list: open groups (--all includes
                              resolved). search: rank journal groups by token
                              overlap against a task query — the retrieval chat
@@ -2146,6 +2150,30 @@ async function cmdLearn(opts: CliOptions): Promise<void> {
     }
     return;
   }
+  if (sub === "discover") {
+    const result = discoverProcedures(cwd);
+    if (result.candidates.length === 0) {
+      console.log("procedure discovery: no recurring tool sequences found");
+      return;
+    }
+    const covered = new Set(readProcedures(cwd).procedures.map((p) => p.approach));
+    const lines: string[] = [];
+    let recorded = 0;
+    for (const candidate of result.candidates) {
+      if (covered.has(candidate.approach)) {
+        lines.push(`already covered — ${candidate.approach}`);
+        continue;
+      }
+      const out = recordProcedure(cwd, { source: "telemetry", task: candidate.task, approach: candidate.approach });
+      recorded += 1;
+      lines.push(`recorded ${out.record.id} — ${candidate.approach} (${String(candidate.sessions.length)} sessions)`);
+    }
+    console.log(
+      `procedure discovery: ${String(recorded)} recorded · ${String(result.candidates.length - recorded)} already covered · ${String(result.totalCandidates - result.candidates.length)} beyond cap`,
+    );
+    for (const line of lines) console.log(line);
+    return;
+  }
   if (sub === "list") {
     const groups = foldJournal(readJournal(cwd));
     const shown = opts.all === true ? groups : groups.filter((g) => g.state === "open");
@@ -2278,7 +2306,7 @@ async function cmdLearn(opts: CliOptions): Promise<void> {
     log(`unknown procedure action: "${action}" — expected record, list, or search`);
     process.exit(EXIT_CONFIG_ERROR);
   }
-  log("usage: shepherd learn [collect|audit|list|search|record|resolve|procedure] [--cwd <path>]");
+  log("usage: shepherd learn [collect|audit|discover|list|search|record|resolve|procedure] [--cwd <path>]");
   process.exit(EXIT_CONFIG_ERROR);
 }
 

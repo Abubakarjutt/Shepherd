@@ -864,7 +864,7 @@ export function retrievedLessonsSection(cwd: string, query: string): string | nu
  * resolve lifecycle.
  * ------------------------------------------------------------------------- */
 
-export type ProcedureSource = "model" | "user";
+export type ProcedureSource = "model" | "user" | "telemetry";
 
 export interface ProcedureRecord {
   id: string;
@@ -877,7 +877,7 @@ export interface ProcedureRecord {
   sessionId?: string;
 }
 
-const PROC_SOURCES = new Set<string>(["model", "user"]);
+const PROC_SOURCES = new Set<string>(["model", "user", "telemetry"]);
 const PROC_ID_RE = /^PR-[0-9a-f]{12}$/;
 
 export const proceduresFile = (cwd: string): string => path.join(learningsDir(cwd), "procedures.jsonl");
@@ -1070,4 +1070,151 @@ export function proceduresSection(cwd: string, query: string): string | null {
   } catch {
     return null;
   }
+}
+
+/* ---------------------------------------------------------------------------
+ * procedure-discovery (R1) — mine the session logs for tool sequences that
+ * recur across sessions. The procedural-memory journal grows from OBSERVED
+ * behavior: disjoint contiguous windows of exactly DISCOVER_NGRAM (3) tool
+ * names, seen in DISCOVER_MIN_SESSIONS (2) or more distinct sessions, become
+ * candidates ranked by session count then occurrences and capped at
+ * DISCOVER_MAX (5). Recording happens in the CLI (R3) through recordProcedure
+ * with source "telemetry" — no model calls, pure window counting. Missing
+ * directories, unreadable files and malformed lines are skipped, never
+ * thrown.
+ * ------------------------------------------------------------------------- */
+
+export const DISCOVER_NGRAM = 3;
+export const DISCOVER_MIN_SESSIONS = 2;
+export const DISCOVER_MAX = 5;
+export const DISCOVER_TASK_MAX = 200;
+
+export interface DiscoveredCandidate {
+  /** The window key — tool names joined with " → ". */
+  approach: string;
+  /** The most recently started observing session's intent, trimmed and sliced; the fallback when empty. */
+  task: string;
+  /** Distinct sessions that observed the window, sorted asc. */
+  sessions: string[];
+  /** Total window observations across all sessions. */
+  occurrences: number;
+}
+
+export interface DiscoverResult {
+  /** Ranked candidates, capped at DISCOVER_MAX. */
+  candidates: DiscoveredCandidate[];
+  /** Every key meeting the threshold before the cap. */
+  totalCandidates: number;
+}
+
+/** Ordered tool names of a session: tool_use blocks with a non-empty string name, in content order. */
+function sessionToolNames(events: Array<Record<string, unknown>>): string[] {
+  const names: string[] = [];
+  for (const event of events) {
+    if (event["type"] !== "message") continue;
+    const message = event["message"];
+    if (typeof message !== "object" || message === null) continue;
+    const content = (message as Record<string, unknown>)["content"];
+    if (!Array.isArray(content)) continue;
+    for (const block of content) {
+      if (typeof block !== "object" || block === null) continue;
+      const b = block as Record<string, unknown>;
+      if (b["type"] !== "tool_use") continue;
+      const name = b["name"];
+      if (typeof name === "string" && name !== "") names.push(name);
+    }
+  }
+  return names;
+}
+
+/** The at string of the session.start event — "" when absent. */
+function sessionStartedAt(events: Array<Record<string, unknown>>): string {
+  for (const event of events) {
+    if (event["type"] !== "session.start") continue;
+    const at = event["at"];
+    if (typeof at === "string" && at !== "") return at;
+  }
+  return "";
+}
+
+/** The trimmed entry.text of the FIRST session.intent event carrying an object entry with a non-empty string text; "" when none. */
+function sessionIntentText(events: Array<Record<string, unknown>>): string {
+  for (const event of events) {
+    if (event["type"] !== "session.intent") continue;
+    const entry = event["entry"];
+    if (typeof entry !== "object" || entry === null) continue;
+    const text = (entry as Record<string, unknown>)["text"];
+    if (typeof text === "string" && text !== "") return text.trim();
+  }
+  return "";
+}
+
+interface MiningHit {
+  sessions: Set<string>;
+  occurrences: number;
+  startedAt: string;
+  sessionId: string;
+  intent: string;
+}
+
+/**
+ * procedure-discovery R1: mine every session log for disjoint contiguous
+ * 3-tool windows; a key seen in DISCOVER_MIN_SESSIONS or more distinct
+ * sessions becomes a candidate, ranked by session count desc, then
+ * occurrences desc, then key asc, capped at DISCOVER_MAX. The task line
+ * comes from the most recently started observing session (startedAt desc,
+ * sessionId asc tie-break), trimmed and sliced to DISCOVER_TASK_MAX; empty
+ * falls back to "recurring tool sequence". Never throws — the corpus degrades,
+ * discovery does not. No model calls.
+ */
+export function discoverProcedures(cwd: string): DiscoverResult {
+  const dir = sessionsDir(cwd);
+  const empty: DiscoverResult = { candidates: [], totalCandidates: 0 };
+  if (!fs.existsSync(dir)) return empty;
+  let files: string[];
+  try {
+    files = fs.readdirSync(dir).filter((f) => f.endsWith(".jsonl")).sort();
+  } catch {
+    return empty;
+  }
+  const mined = new Map<string, MiningHit>();
+  for (const file of files) {
+    const sessionId = file.slice(0, -".jsonl".length);
+    const events = readSessionEvents(cwd, sessionId);
+    if (events === null) continue;
+    const tools = sessionToolNames(events);
+    const startedAt = sessionStartedAt(events);
+    const intent = sessionIntentText(events);
+    for (let i = 0; i + DISCOVER_NGRAM <= tools.length; i += DISCOVER_NGRAM) {
+      const key = tools.slice(i, i + DISCOVER_NGRAM).join(" → ");
+      const hit = mined.get(key);
+      if (hit === undefined) {
+        mined.set(key, { sessions: new Set([sessionId]), occurrences: 1, startedAt, sessionId, intent });
+        continue;
+      }
+      hit.occurrences += 1;
+      hit.sessions.add(sessionId);
+      if (startedAt > hit.startedAt || (startedAt === hit.startedAt && sessionId < hit.sessionId)) {
+        hit.startedAt = startedAt;
+        hit.sessionId = sessionId;
+        hit.intent = intent;
+      }
+    }
+  }
+  const candidates: DiscoveredCandidate[] = [];
+  for (const [key, hit] of mined) {
+    if (hit.sessions.size < DISCOVER_MIN_SESSIONS) continue;
+    candidates.push({
+      approach: key,
+      task: hit.intent === "" ? "recurring tool sequence" : hit.intent.slice(0, DISCOVER_TASK_MAX),
+      sessions: [...hit.sessions].sort(),
+      occurrences: hit.occurrences,
+    });
+  }
+  candidates.sort((a, b) => {
+    if (b.sessions.length !== a.sessions.length) return b.sessions.length - a.sessions.length;
+    if (b.occurrences !== a.occurrences) return b.occurrences - a.occurrences;
+    return a.approach < b.approach ? -1 : a.approach > b.approach ? 1 : 0;
+  });
+  return { candidates: candidates.slice(0, DISCOVER_MAX), totalCandidates: candidates.length };
 }

@@ -50,6 +50,7 @@ import {
   recordProcedure,
   retrieveProcedures,
 } from "../src/loop/learning";
+import { discoverProcedures } from "../src/loop/learning";
 import { createRecordProcedureTool } from "../src/tools/recordProcedure";
 
 const repoRoot = join(import.meta.dir, "..");
@@ -1280,7 +1281,7 @@ test("learn audit: prints the trust summary and flags, exit 0; usage line names 
   expect(out.stdout).toContain("· model · session-missing — session log sess-gone is missing or unreadable");
   const usage = await runCli(["learn", "bogus", "--cwd", dir]);
   expect(usage.exitCode).toBe(EXIT_CONFIG_ERROR);
-  expect(usage.stderr).toContain("[collect|audit|list|search|record|resolve|procedure]");
+  expect(usage.stderr).toContain("[collect|audit|discover|list|search|record|resolve|procedure]");
 });
 
 test("learn audit: clean line when every session-attributed finding verifies", async () => {
@@ -1352,7 +1353,7 @@ test("writeReport: the written report carries the trust section", () => {
 test("learn help documents the audit subcommand verbatim", async () => {
   const help = await runCli(["help"]);
   expect(help.exitCode).toBe(EXIT_CONFIG_ERROR);
-  expect(help.stderr).toContain("[collect|audit|list|search|record|resolve|procedure]");
+  expect(help.stderr).toContain("[collect|audit|discover|list|search|record|resolve|procedure]");
   expect(help.stderr).toContain("audit: cross-check every finding");
   // Verbatim coverage of every changed help-prose line, so a mutation of
   // any single line in the block fails the suite.
@@ -1363,4 +1364,217 @@ test("learn help documents the audit subcommand verbatim", async () => {
   // The pre-existing asserted phrases must survive the help-line edit.
   expect(help.stderr).toContain("(record_finding), and manual records");
   expect(help.stderr).toContain("procedure <record|list|search>");
+});
+
+function toolMessage(names: string[]): string {
+  return evt({
+    type: "message",
+    message: { role: "assistant", content: names.map((name) => ({ type: "tool_use", name })) },
+    at: "2026-12-20T00:00:00.000Z",
+  });
+}
+
+function sessionStart(sessionId: string, at: string): string {
+  return evt({ type: "session.start", sessionId, runId: "run-disc", provider: "test", model: "test", cwd: "/tmp", at });
+}
+
+function intentEvent(text: string): string {
+  return evt({ type: "session.intent", entry: { kind: "user", text }, at: "2026-12-20T00:00:01.000Z" });
+}
+
+test("discoverProcedures: a window qualifies only when two or more distinct sessions observe it", () => {
+  const dir = freshDir("shepherd-disc-min-");
+  writeSessionLog(dir, "s-a", [sessionStart("s-a", "2026-12-01T00:00:00.000Z"), toolMessage(["read", "edit", "bash"])]);
+  writeSessionLog(dir, "s-b", [sessionStart("s-b", "2026-12-02T00:00:00.000Z"), toolMessage(["read", "edit", "bash"])]);
+  writeSessionLog(dir, "s-c", [sessionStart("s-c", "2026-12-03T00:00:00.000Z"), toolMessage(["glob", "grep", "run"])]);
+  const result = discoverProcedures(dir);
+  expect(result.totalCandidates).toBe(1);
+  expect(result.candidates).toEqual([
+    { approach: "read → edit → bash", task: "recurring tool sequence", sessions: ["s-a", "s-b"], occurrences: 2 },
+  ]);
+});
+
+test("discoverProcedures: windows are disjoint contiguous triples joined verbatim", () => {
+  const dir = freshDir("shepherd-disc-ngram-");
+  writeSessionLog(dir, "s-x", [sessionStart("s-x", "2026-12-01T00:00:00.000Z"), toolMessage(["alpha", "beta", "gamma", "delta"])]);
+  writeSessionLog(dir, "s-y", [sessionStart("s-y", "2026-12-02T00:00:00.000Z"), toolMessage(["alpha", "beta", "gamma", "delta"])]);
+  writeSessionLog(dir, "s-z", [sessionStart("s-z", "2026-12-03T00:00:00.000Z"), toolMessage(["solo", "pair"])]);
+  const result = discoverProcedures(dir);
+  expect(result.totalCandidates).toBe(1);
+  expect(result.candidates.map((c) => c.approach)).toEqual(["alpha → beta → gamma"]);
+  expect(result.candidates[0]?.occurrences).toBe(2);
+});
+
+test("discoverProcedures: ranks by sessions desc, occurrences desc, then key asc", () => {
+  const dir = freshDir("shepherd-disc-rank-");
+  writeSessionLog(dir, "s1", [sessionStart("s1", "2026-12-01T00:00:00.000Z"), toolMessage(["p", "q", "r", "p", "q", "r"])]);
+  writeSessionLog(dir, "s2", [sessionStart("s2", "2026-12-02T00:00:00.000Z"), toolMessage(["p", "q", "r"])]);
+  writeSessionLog(dir, "s3", [sessionStart("s3", "2026-12-03T00:00:00.000Z"), toolMessage(["t", "u", "v"])]);
+  writeSessionLog(dir, "s4", [sessionStart("s4", "2026-12-04T00:00:00.000Z"), toolMessage(["t", "u", "v"])]);
+  writeSessionLog(dir, "s5", [sessionStart("s5", "2026-12-05T00:00:00.000Z"), toolMessage(["a", "b", "c"])]);
+  writeSessionLog(dir, "s6", [sessionStart("s6", "2026-12-06T00:00:00.000Z"), toolMessage(["a", "b", "c"])]);
+  writeSessionLog(dir, "s7", [sessionStart("s7", "2026-12-07T00:00:00.000Z"), toolMessage(["z", "w", "v"])]);
+  writeSessionLog(dir, "s8", [sessionStart("s8", "2026-12-08T00:00:00.000Z"), toolMessage(["z", "w", "v"])]);
+  writeSessionLog(dir, "s9", [sessionStart("s9", "2026-12-09T00:00:00.000Z"), toolMessage(["z", "w", "v"])]);
+  const result = discoverProcedures(dir);
+  expect(result.candidates.map((c) => c.approach)).toEqual(["z → w → v", "p → q → r", "a → b → c", "t → u → v"]);
+  expect(result.candidates[1]?.sessions).toEqual(["s1", "s2"]);
+  expect(result.candidates[0]?.occurrences).toBe(3);
+});
+
+test("discoverProcedures: caps at five candidates and reports the true total", () => {
+  const dir = freshDir("shepherd-disc-cap-");
+  const tools: string[] = [];
+  for (let i = 1; i <= 18; i += 1) tools.push(`t${String(i).padStart(2, "0")}`);
+  writeSessionLog(dir, "s-cap-a", [sessionStart("s-cap-a", "2026-12-01T00:00:00.000Z"), toolMessage(tools)]);
+  writeSessionLog(dir, "s-cap-b", [sessionStart("s-cap-b", "2026-12-02T00:00:00.000Z"), toolMessage(tools)]);
+  const result = discoverProcedures(dir);
+  expect(result.totalCandidates).toBe(6);
+  expect(result.candidates.length).toBe(5);
+  expect(result.candidates.map((c) => c.approach)).toEqual([
+    "t01 → t02 → t03",
+    "t04 → t05 → t06",
+    "t07 → t08 → t09",
+    "t10 → t11 → t12",
+    "t13 → t14 → t15",
+  ]);
+});
+
+test("discoverProcedures: task comes from the most recently started observing session, trimmed", () => {
+  const dir = freshDir("shepherd-disc-task-");
+  writeSessionLog(dir, "s-old", [sessionStart("s-old", "2026-12-01T00:00:00.000Z"), intentEvent("old task text"), toolMessage(["aa", "bb", "cc"])]);
+  writeSessionLog(dir, "s-new", [sessionStart("s-new", "2026-12-20T00:00:00.000Z"), intentEvent("   newer task text   "), toolMessage(["aa", "bb", "cc"])]);
+  const result = discoverProcedures(dir);
+  expect(result.candidates[0]?.task).toBe("newer task text");
+});
+
+test("discoverProcedures: task slices the intent to 200 characters and falls back when empty", () => {
+  const dir = freshDir("shepherd-disc-slice-");
+  const long = "x".repeat(250);
+  writeSessionLog(dir, "s-early", [sessionStart("s-early", "2026-12-01T00:00:00.000Z"), toolMessage(["aa", "bb", "cc"])]);
+  writeSessionLog(dir, "s-late", [sessionStart("s-late", "2026-12-02T00:00:00.000Z"), intentEvent(long), toolMessage(["aa", "bb", "cc"])]);
+  writeSessionLog(dir, "s-noint", [sessionStart("s-noint", "2026-12-03T00:00:00.000Z"), toolMessage(["dd", "ee", "ff"])]);
+  writeSessionLog(dir, "s-noint2", [sessionStart("s-noint2", "2026-12-04T00:00:00.000Z"), toolMessage(["dd", "ee", "ff"])]);
+  const result = discoverProcedures(dir);
+  expect(result.candidates.map((c) => c.approach)).toEqual(["aa → bb → cc", "dd → ee → ff"]);
+  expect(result.candidates[0]?.task).toBe(long.slice(0, 200));
+  expect(result.candidates[1]?.task).toBe("recurring tool sequence");
+});
+
+test("discoverProcedures: task tie-break — same startedAt resolves by sessionId asc", () => {
+  const dir = freshDir("shepherd-disc-tie-");
+  writeSessionLog(dir, "bb", [sessionStart("bb", "2026-12-05T00:00:00.000Z"), intentEvent("bb intent"), toolMessage(["aa", "bb", "cc"])]);
+  writeSessionLog(dir, "aa", [sessionStart("aa", "2026-12-05T00:00:00.000Z"), intentEvent("aa intent"), toolMessage(["aa", "bb", "cc"])]);
+  const result = discoverProcedures(dir);
+  expect(result.candidates[0]?.task).toBe("aa intent");
+});
+
+test("discoverProcedures: extracts only tool_use blocks with non-empty string names", () => {
+  const dir = freshDir("shepherd-disc-junk-");
+  writeSessionLog(dir, "s-junk", [
+    sessionStart("s-junk", "2026-12-01T00:00:00.000Z"),
+    evt({
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [
+          { type: "tool_use", name: "read" },
+          { type: "text", text: "ignore me" },
+          { type: "tool_use", name: 42 },
+          { type: "tool_use", name: "" },
+          "plain-string-block",
+          { type: "tool_use", name: "edit" },
+          { type: "tool_use", name: "bash" },
+        ],
+      },
+      at: "2026-12-20T00:00:00.000Z",
+    }),
+    evt({ type: "message", message: { role: "assistant", content: "plain string content" }, at: "2026-12-20T00:00:00.000Z" }),
+    evt({ type: "turn.end", status: "guard-stop", at: "2026-12-20T00:00:00.000Z" }),
+    toolMessage(["read", "edit", "bash"]),
+  ]);
+  writeSessionLog(dir, "s-clean", [sessionStart("s-clean", "2026-12-02T00:00:00.000Z"), toolMessage(["read", "edit", "bash"])]);
+  const result = discoverProcedures(dir);
+  expect(result.candidates.map((c) => c.approach)).toEqual(["read → edit → bash"]);
+  expect(result.candidates[0]?.sessions).toEqual(["s-clean", "s-junk"]);
+});
+
+test("discoverProcedures: malformed lines, unreadable files and a missing directory degrade, never throw", () => {
+  const dir = freshDir("shepherd-disc-mal-");
+  writeSessionLog(dir, "s-mal", [
+    sessionStart("s-mal", "2026-12-01T00:00:00.000Z"),
+    "not json at all {{{",
+    toolMessage(["read", "edit", "bash"]),
+    "",
+    "null",
+    "[1,2,3]",
+    toolMessage(["read", "edit", "bash"]),
+  ]);
+  mkdirSync(join(dir, ".shepherd", "sessions", "s-dir.jsonl"), { recursive: true });
+  writeSessionLog(dir, "s-ok", [sessionStart("s-ok", "2026-12-02T00:00:00.000Z"), toolMessage(["read", "edit", "bash"])]);
+  const result = discoverProcedures(dir);
+  expect(result.candidates.map((c) => c.approach)).toEqual(["read → edit → bash"]);
+  expect(result.candidates[0]?.occurrences).toBe(3);
+  expect(result.candidates[0]?.sessions).toEqual(["s-mal", "s-ok"]);
+  const empty = freshDir("shepherd-disc-empty-");
+  expect(discoverProcedures(empty)).toEqual({ candidates: [], totalCandidates: 0 });
+});
+
+test("learn discover: prints the no-candidates line and exits 0 on an empty corpus", async () => {
+  const dir = freshDir("shepherd-disc-cli-empty-");
+  const out = await runCli(["learn", "discover", "--cwd", dir]);
+  expect(out.exitCode).toBe(0);
+  expect(out.stdout).toContain("procedure discovery: no recurring tool sequences found");
+});
+
+test("learn discover: prints the summary and recorded lines, and records telemetry-sourced procedures", async () => {
+  const dir = freshDir("shepherd-disc-cli-rec-");
+  writeSessionLog(dir, "s-c1", [sessionStart("s-c1", "2026-12-01T00:00:00.000Z"), intentEvent("fix the flaky test"), toolMessage(["read", "edit", "bash"])]);
+  writeSessionLog(dir, "s-c2", [sessionStart("s-c2", "2026-12-02T00:00:00.000Z"), intentEvent("fix the flaky test"), toolMessage(["read", "edit", "bash"])]);
+  const out = await runCli(["learn", "discover", "--cwd", dir]);
+  expect(out.exitCode).toBe(0);
+  expect(out.stdout).toContain("procedure discovery: 1 recorded · 0 already covered · 0 beyond cap");
+  expect(out.stdout).toMatch(/recorded PR-[0-9a-f]{12} — read → edit → bash \(2 sessions\)/);
+  const procedures = readProcedures(dir);
+  expect(procedures.procedures.length).toBe(1);
+  expect(procedures.procedures[0]?.source).toBe("telemetry");
+  expect(procedures.procedures[0]?.task).toBe("fix the flaky test");
+  expect(procedures.procedures[0]?.approach).toBe("read → edit → bash");
+  expect(procedures.procedures[0]?.sessionId).toBeUndefined();
+});
+
+test("learn discover: an approach already in the journal is reported covered, not recorded again", async () => {
+  const dir = freshDir("shepherd-disc-cli-cov-");
+  recordProcedure(dir, { source: "user", task: "prior manual record", approach: "read → edit → bash" });
+  writeSessionLog(dir, "s-d1", [sessionStart("s-d1", "2026-12-01T00:00:00.000Z"), toolMessage(["read", "edit", "bash"])]);
+  writeSessionLog(dir, "s-d2", [sessionStart("s-d2", "2026-12-02T00:00:00.000Z"), toolMessage(["read", "edit", "bash"])]);
+  const out = await runCli(["learn", "discover", "--cwd", dir]);
+  expect(out.exitCode).toBe(0);
+  expect(out.stdout).toContain("procedure discovery: 0 recorded · 1 already covered · 0 beyond cap");
+  expect(out.stdout).toContain("already covered — read → edit → bash");
+  expect(readProcedures(dir).procedures.length).toBe(1);
+});
+
+test("learn discover: the summary counts candidates beyond the cap", async () => {
+  const dir = freshDir("shepherd-disc-cli-cap-");
+  const tools: string[] = [];
+  for (let i = 1; i <= 18; i += 1) tools.push(`t${String(i).padStart(2, "0")}`);
+  writeSessionLog(dir, "s-ca", [sessionStart("s-ca", "2026-12-01T00:00:00.000Z"), toolMessage(tools)]);
+  writeSessionLog(dir, "s-cb", [sessionStart("s-cb", "2026-12-02T00:00:00.000Z"), toolMessage(tools)]);
+  const out = await runCli(["learn", "discover", "--cwd", dir]);
+  expect(out.exitCode).toBe(0);
+  expect(out.stdout).toContain("procedure discovery: 5 recorded · 0 already covered · 1 beyond cap");
+  expect(readProcedures(dir).procedures.length).toBe(5);
+});
+
+test("learn help documents the discover subcommand verbatim", async () => {
+  const help = await runCli(["help"]);
+  expect(help.exitCode).toBe(EXIT_CONFIG_ERROR);
+  expect(help.stderr).toContain("[collect|audit|discover|list|search|record|resolve|procedure]");
+  // Verbatim coverage of every changed help-prose line, so a mutation of
+  // any single line in the block fails the suite.
+  expect(help.stderr).toContain("exit 0. discover: mine the session logs for tool");
+  expect(help.stderr).toContain("sequences recurring in two or more sessions and");
+  expect(help.stderr).toContain("record the top five as telemetry-sourced");
+  expect(help.stderr).toContain("procedures; informational,");
 });
