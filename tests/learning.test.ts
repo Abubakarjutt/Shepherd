@@ -1354,6 +1354,12 @@ test("learn help documents the audit subcommand verbatim", async () => {
   expect(help.exitCode).toBe(EXIT_CONFIG_ERROR);
   expect(help.stderr).toContain("[collect|audit|list|search|record|resolve|procedure]");
   expect(help.stderr).toContain("audit: cross-check every finding");
+  // Verbatim coverage of every changed help-prose line, so a mutation of
+  // any single line in the block fails the suite.
+  expect(help.stderr).toContain("against the session logs it claims — flag entries");
+  expect(help.stderr).toContain("whose support is absent (contradicted) or whose");
+  expect(help.stderr).toContain("log is missing (unverifiable); informational,");
+  expect(help.stderr).toContain("exit 0. list: open groups (--all includes");
   // The pre-existing asserted phrases must survive the help-line edit.
   expect(help.stderr).toContain("(record_finding), and manual records");
   expect(help.stderr).toContain("procedure <record|list|search>");
