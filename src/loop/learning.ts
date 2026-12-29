@@ -428,6 +428,148 @@ export function collectTelemetry(cwd: string): CollectResult {
   return result;
 }
 
+export type AuditFlagReason = "session-missing" | "summary-mismatch" | "no-turn-marker" | "no-tool-call";
+
+export interface AuditFlag {
+  id: string;
+  source: FindingSource;
+  reason: AuditFlagReason;
+  detail: string;
+}
+
+export interface AuditResult {
+  total: number;
+  checked: number;
+  supported: number;
+  unverifiable: number;
+  contradicted: number;
+  exempt: number;
+  flags: AuditFlag[];
+}
+
+/** Session identifiers that can name a log file — anything else (path traversal, empty, odd characters) cannot be verified against a log. */
+const AUDIT_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+
+/** Derive the turn status a telemetry summary claims; null when the summary is not in telemetry form. */
+function telemetryStatusFromSummary(summary: string): string | null {
+  if (summary === "turn ended: completed with a settle reason") return "completed";
+  const prefix = "turn ended: ";
+  if (summary.startsWith(prefix)) {
+    const status = summary.slice(prefix.length);
+    if (STATUS_SET.has(status)) return status;
+  }
+  return null;
+}
+
+/** Read a claimed session log tolerantly: parsed event objects; null when the log is missing or unreadable. Malformed lines are skipped — the audit never throws. */
+function readSessionEvents(cwd: string, sessionId: string): Array<Record<string, unknown>> | null {
+  const file = path.join(sessionsDir(cwd), `${sessionId}.jsonl`);
+  let text: string;
+  try {
+    text = fs.readFileSync(file, "utf8");
+  } catch {
+    return null;
+  }
+  const events: Array<Record<string, unknown>> = [];
+  for (const line of text.split("\n")) {
+    const trimmed = line.trim();
+    if (trimmed === "") continue;
+    try {
+      const obj: unknown = JSON.parse(trimmed);
+      if (typeof obj === "object" && obj !== null && !Array.isArray(obj)) events.push(obj as Record<string, unknown>);
+    } catch {
+      // malformed session line — skipped
+    }
+  }
+  return events;
+}
+
+/** True when a message event carries a record_finding tool_use block matching this record — kind exact, fields compared trimmed (the tool trims before recording). ANY block counts, not just the last. */
+function modelCallMatches(events: Array<Record<string, unknown>>, rec: FindingRecord): boolean {
+  for (const event of events) {
+    if (event["type"] !== "message") continue;
+    const message = event["message"];
+    if (typeof message !== "object" || message === null) continue;
+    const content = (message as Record<string, unknown>)["content"];
+    if (!Array.isArray(content)) continue;
+    for (const block of content) {
+      if (typeof block !== "object" || block === null) continue;
+      const b = block as Record<string, unknown>;
+      if (b["type"] !== "tool_use" || b["name"] !== "record_finding") continue;
+      const input = b["input"];
+      if (typeof input !== "object" || input === null) continue;
+      const inp = input as Record<string, unknown>;
+      if (inp["kind"] !== rec.kind) continue;
+      if (typeof inp["component"] !== "string" || typeof inp["summary"] !== "string" || typeof inp["evidence"] !== "string") continue;
+      if ((inp["component"] as string).trim() === rec.component && (inp["summary"] as string).trim() === rec.summary && (inp["evidence"] as string).trim() === rec.evidence) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * journal-trust (R1): cross-check every finding against the session log it
+ * claims as provenance. Telemetry records are supported by an exact turn.end
+ * marker (status derived from the summary); model records by a matching
+ * record_finding tool_use block inside the claimed session; user records and
+ * session-less records are exempt. A session id that cannot name a log file,
+ * or a missing/unreadable log, is unverifiable — kept distinct from
+ * contradicted (support absent). Never throws.
+ */
+export function auditJournal(cwd: string): AuditResult {
+  const read = readJournal(cwd);
+  const result: AuditResult = { total: 0, checked: 0, supported: 0, unverifiable: 0, contradicted: 0, exempt: 0, flags: [] };
+  for (const rec of read.records) {
+    result.total += 1;
+    const sessionId = rec.sessionId;
+    if (rec.source === "user" || sessionId === undefined) {
+      result.exempt += 1;
+      continue;
+    }
+    result.checked += 1;
+    if (!AUDIT_SESSION_ID_RE.test(sessionId)) {
+      result.unverifiable += 1;
+      result.flags.push({ id: rec.id, source: rec.source, reason: "session-missing", detail: "session identifier is malformed — cannot name a log file" });
+      continue;
+    }
+    const events = readSessionEvents(cwd, sessionId);
+    if (events === null) {
+      result.unverifiable += 1;
+      result.flags.push({ id: rec.id, source: rec.source, reason: "session-missing", detail: `session log ${sessionId} is missing or unreadable` });
+      continue;
+    }
+    if (rec.source === "telemetry") {
+      const status = telemetryStatusFromSummary(rec.summary);
+      if (status === null) {
+        result.contradicted += 1;
+        result.flags.push({ id: rec.id, source: rec.source, reason: "summary-mismatch", detail: `telemetry summary is not a turn status: ${rec.summary}` });
+        continue;
+      }
+      let supported = false;
+      for (const event of events) {
+        if (event["type"] === "turn.end" && event["at"] === rec.at && event["status"] === status) {
+          supported = true;
+          break;
+        }
+      }
+      if (supported) {
+        result.supported += 1;
+      } else {
+        result.contradicted += 1;
+        result.flags.push({ id: rec.id, source: rec.source, reason: "no-turn-marker", detail: `no turn.end marker at ${rec.at} with status ${status}` });
+      }
+      continue;
+    }
+    if (modelCallMatches(events, rec)) {
+      result.supported += 1;
+    } else {
+      result.contradicted += 1;
+      result.flags.push({ id: rec.id, source: rec.source, reason: "no-tool-call", detail: "no record_finding tool_use in the session matches this record" });
+    }
+  }
+  return result;
+}
+
 /** R6: the deterministic report — folded from the journal, no generation timestamp (same journal -> same report). */
 export function renderReport(cwd: string): string {
   const read = readJournal(cwd);
@@ -501,6 +643,24 @@ export function renderReport(cwd: string): string {
   }
   lines.push(`- by source: telemetry ${String(bySource.get("telemetry") ?? 0)} · model ${String(bySource.get("model") ?? 0)} · user ${String(bySource.get("user") ?? 0)}`);
   lines.push(`- by kind: bug ${String(byKind.get("bug") ?? 0)} · shortcoming ${String(byKind.get("shortcoming") ?? 0)} · gap ${String(byKind.get("gap") ?? 0)}`);
+  lines.push("");
+  const audit = auditJournal(cwd);
+  lines.push("## Journal trust");
+  lines.push("");
+  lines.push(
+    `- ${String(audit.total)} records — ${String(audit.supported)} supported · ${String(audit.unverifiable)} unverifiable · ${String(audit.contradicted)} contradicted · ${String(audit.exempt)} exempt`,
+  );
+  if (audit.flags.length === 0) {
+    lines.push(
+      audit.checked === 0
+        ? "- no session-attributed findings to verify"
+        : "- all session-attributed findings verify against their session logs",
+    );
+  } else {
+    for (const flag of audit.flags) {
+      lines.push(`- ${flag.id} · ${flag.source} · ${flag.reason} — ${flag.detail}`);
+    }
+  }
   lines.push("");
   lines.push("## Improvement");
   lines.push("");

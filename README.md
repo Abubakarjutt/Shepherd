@@ -733,7 +733,10 @@ retrospectives), `shepherd eval` and `shepherd ablate` (prompt and skill evaluat
 `shepherd learn` (the harness learning journal: by default prints the findings report and
 writes `.shepherd/learnings/REPORT.md`; `learn collect` backfills turn-defect telemetry —
 failed turns plus completed turns carrying a settle reason — from the session logs; `learn
-list` shows open findings folded by recurrence; `learn search <query>` ranks journal groups
+audit` cross-checks every finding against the session log it claims — entries whose support
+is absent (contradicted) or whose log is missing (unverifiable) are flagged, and the report
+carries the same trust summary; informational, exit 0; `learn list` shows open findings folded
+by recurrence; `learn search <query>` ranks journal groups
 by token overlap against task text; `learn record` and `learn resolve` drive the
 manual lifecycle; `learn procedure <record|list|search>` manages the procedural-memory
 journal — `record --task/--approach` writes a reusable approach, `list` shows recorded
