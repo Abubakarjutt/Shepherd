@@ -694,3 +694,220 @@ export function retrievedLessonsSection(cwd: string, query: string): string | nu
     return null;
   }
 }
+
+/* ---------------------------------------------------------------------------
+ * Procedural memory — reusable procedures distilled from what worked
+ * (procedural-memory R1-R3). A parallel journal to findings.jsonl: findings
+ * record what went WRONG; procedures record the reusable approach that SOLVED
+ * a class of problem. Retrieval is the same deterministic token overlap — no
+ * model calls, no embeddings. Procedures are append-only records with no
+ * resolve lifecycle.
+ * ------------------------------------------------------------------------- */
+
+export type ProcedureSource = "model" | "user";
+
+export interface ProcedureRecord {
+  id: string;
+  at: string;
+  source: ProcedureSource;
+  /** The situation the procedure applies to — the retrieval key. */
+  task: string;
+  /** The reusable strategy — the concrete steps, not the outcome. */
+  approach: string;
+  sessionId?: string;
+}
+
+const PROC_SOURCES = new Set<string>(["model", "user"]);
+const PROC_ID_RE = /^PR-[0-9a-f]{12}$/;
+
+export const proceduresFile = (cwd: string): string => path.join(learningsDir(cwd), "procedures.jsonl");
+
+/** Content-derived id: identical content at the same timestamp records to the same id; a different timestamp is a new record. */
+export function procedureId(input: {
+  source: ProcedureSource;
+  task: string;
+  approach: string;
+  sessionId?: string;
+  at: string;
+}): string {
+  const basis = [input.source, input.task, input.approach, input.sessionId ?? "", input.at].join("|");
+  return `PR-${createHash("sha256").update(basis).digest("hex").slice(0, 12)}`;
+}
+
+function parseProcedure(obj: Record<string, unknown>): ProcedureRecord | null {
+  const id = obj["id"];
+  const at = obj["at"];
+  const source = obj["source"];
+  const task = obj["task"];
+  const approach = obj["approach"];
+  if (typeof id !== "string" || !PROC_ID_RE.test(id)) return null;
+  if (typeof at !== "string" || at === "") return null;
+  if (typeof source !== "string" || !PROC_SOURCES.has(source)) return null;
+  if (typeof task !== "string" || task === "") return null;
+  if (typeof approach !== "string" || approach === "") return null;
+  const record: ProcedureRecord = { id, at, source: source as ProcedureSource, task, approach };
+  const sessionId = obj["sessionId"];
+  if (typeof sessionId === "string" && sessionId !== "") record.sessionId = sessionId;
+  return record;
+}
+
+export interface ProceduresRead {
+  procedures: ProcedureRecord[];
+  malformed: number;
+}
+
+/** Tolerant procedures read: malformed lines are skipped and counted, never thrown. */
+export function readProcedures(cwd: string): ProceduresRead {
+  const file = proceduresFile(cwd);
+  const read: ProceduresRead = { procedures: [], malformed: 0 };
+  if (!fs.existsSync(file)) return read;
+  let text: string;
+  try {
+    text = fs.readFileSync(file, "utf8");
+  } catch {
+    return read;
+  }
+  for (const line of text.split("\n")) {
+    const trimmed = line.trim();
+    if (trimmed === "") continue;
+    let obj: unknown;
+    try {
+      obj = JSON.parse(trimmed);
+    } catch {
+      read.malformed += 1;
+      continue;
+    }
+    if (typeof obj !== "object" || obj === null || Array.isArray(obj)) {
+      read.malformed += 1;
+      continue;
+    }
+    const proc = parseProcedure(obj as Record<string, unknown>);
+    if (proc !== null) read.procedures.push(proc);
+    else read.malformed += 1;
+  }
+  return read;
+}
+
+function appendProcedureLine(cwd: string, line: Record<string, unknown>): void {
+  fs.mkdirSync(learningsDir(cwd), { recursive: true });
+  fs.appendFileSync(proceduresFile(cwd), `${JSON.stringify(line)}\n`);
+}
+
+export interface RecordProcedureInput {
+  source: ProcedureSource;
+  task: string;
+  approach: string;
+  sessionId?: string;
+  at?: string;
+}
+
+export interface RecordProcedureResult {
+  record: ProcedureRecord;
+  duplicate: boolean;
+}
+
+/** Record a procedure — appends; identical content at the same timestamp reports the existing record as a duplicate instead. */
+export function recordProcedure(cwd: string, input: RecordProcedureInput): RecordProcedureResult {
+  const at = input.at ?? new Date().toISOString();
+  const id = procedureId({
+    source: input.source,
+    task: input.task,
+    approach: input.approach,
+    ...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
+    at,
+  });
+  const record: ProcedureRecord = { id, at, source: input.source, task: input.task, approach: input.approach };
+  if (input.sessionId !== undefined) record.sessionId = input.sessionId;
+  const existing = readProcedures(cwd);
+  if (existing.procedures.some((p) => p.id === id)) return { record, duplicate: true };
+  appendProcedureLine(cwd, { ...record });
+  return { record, duplicate: false };
+}
+
+export const PROCEDURES_MAX_GROUPS = 3;
+export const PROCEDURES_MAX_CHARS = 600;
+
+export interface RetrievedProcedure {
+  procedure: ProcedureRecord;
+  /** Distinct query tokens the procedure's text carries. */
+  score: number;
+}
+
+/**
+ * Score procedures against the query: distinct token overlap across the
+ * procedure's task and approach. Score >= 1 keeps; rank by score desc, `at`
+ * desc, id asc; cap at PROCEDURES_MAX_GROUPS. Pure — no I/O, no model calls.
+ */
+function scoreProcedures(procedures: ProcedureRecord[], query: string): RetrievedProcedure[] {
+  const queryTokens = new Set(tokenize(query));
+  if (queryTokens.size === 0) return [];
+  const hits: RetrievedProcedure[] = [];
+  for (const proc of procedures) {
+    const procTokens = new Set(tokenize(`${proc.task} ${proc.approach}`));
+    let score = 0;
+    for (const t of queryTokens) {
+      if (procTokens.has(t)) score++;
+    }
+    if (score >= 1) hits.push({ procedure: proc, score });
+  }
+  hits.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    if (a.procedure.at !== b.procedure.at) return a.procedure.at > b.procedure.at ? -1 : 1;
+    return a.procedure.id < b.procedure.id ? -1 : a.procedure.id > b.procedure.id ? 1 : 0;
+  });
+  return hits.slice(0, PROCEDURES_MAX_GROUPS);
+}
+
+/**
+ * procedural-memory R3: deterministic token-overlap retrieval over the
+ * procedures journal — the procedures whose text matches the query, ranked,
+ * capped. Never throws; an empty query, a missing journal or a malformed-only
+ * journal retrieve nothing. No model calls anywhere in this module.
+ */
+export function retrieveProcedures(cwd: string, query: string): RetrievedProcedure[] {
+  try {
+    return scoreProcedures(readProcedures(cwd).procedures, query);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * procedural-memory R3: the per-turn procedures section — retrieved
+ * procedures rendered for the turn's system prompt. Never throws; nothing
+ * retrieved injects nothing.
+ */
+export function proceduresSection(cwd: string, query: string): string | null {
+  try {
+    if (tokenize(query).length === 0) return null;
+    const hits = scoreProcedures(readProcedures(cwd).procedures, query);
+    if (hits.length === 0) return null;
+    const header = [
+      "# Procedures from past runs (retrieved for this task)",
+      "",
+      "The procedures journal holds reusable approaches relevant to this task — apply them when they fit:",
+      "",
+    ];
+    const body: string[] = [];
+    let length = header.join("\n").length;
+    let truncated = false;
+    for (const hit of hits) {
+      const proc = hit.procedure;
+      const line = `- [${proc.task}] ${proc.approach}`;
+      if (length + line.length + 1 > PROCEDURES_MAX_CHARS) {
+        truncated = true;
+        break;
+      }
+      body.push(line);
+      length += line.length + 1;
+    }
+    if (truncated) {
+      const note = "- … more relevant procedures — run `shepherd learn procedure search`";
+      if (length + note.length + 1 <= PROCEDURES_MAX_CHARS) body.push(note);
+    }
+    if (body.length === 0) return null;
+    return [...header, ...body].join("\n");
+  } catch {
+    return null;
+  }
+}
