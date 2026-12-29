@@ -65,7 +65,7 @@ import { runHooks } from "./hooks/engine";
 import { CodeIndex } from "./index/store";
 import { routeFixVerdict, runFixLoop } from "./loop/fixLoop";
 import { runRetro, meditateRetros, pruneMeditateDebt, applySkillProposals } from "./loop/retro";
-import { collectTelemetry, foldJournal, formatGroupLine, readJournal, recordFinding, resolveFinding, retrieveFindings, writeReport } from "./loop/learning";
+import { collectTelemetry, foldJournal, formatGroupLine, readJournal, readProcedures, recordFinding, recordProcedure, resolveFinding, retrieveFindings, retrieveProcedures, writeReport } from "./loop/learning";
 import { loadPermissionRules } from "./permissions/store";
 import { ProviderError, ProviderResolutionError, providerModels, resolveProvider, resolveProviderEntry, withServedWindow } from "./providers";
 import { login as chatgptLogin, logout as chatgptLogout } from "./providers/chatgpt";
@@ -146,6 +146,10 @@ interface CliOptions {
   all?: boolean;
   /** learn resolve: --wontfix — resolve as won't-fix instead of resolved. */
   wontfix?: boolean;
+  /** learn procedure record: --task <text> — the situation the procedure applies to. */
+  task?: string;
+  /** learn procedure record: --approach <text> — the reusable strategy. */
+  approach?: string;
   /** ablate: --apply — delete candidate sections in place. */
   apply?: boolean;
   /** eval: --cases <dir> — case directory (default: the package's evals/pressure-cases). */
@@ -240,7 +244,7 @@ Usage:
                              are validated, deduped, and appended to
                              .shepherd/skills/ with provenance; human invocation
                              is the approval; exit 1 on rejected proposals.
-  shepherd learn    [collect|list|search|record|resolve]
+  shepherd learn    [collect|list|search|record|resolve|procedure]
                              the harness learning loop: record, resolve, and
                              report the harness's OWN shortcomings — turn-
                              defect telemetry, model-recorded findings
@@ -255,7 +259,11 @@ Usage:
                              overlap against a task query — the retrieval chat
                              turns receive. record/resolve: manual lifecycle —
                              resolving an unknown or already-resolved id is a
-                             usage error. Exit 0 · 3 usage error.
+                             usage error. procedure <record|list|search>: the
+                             procedural-memory journal — record a reusable
+                             approach (--task/--approach), list recorded
+                             procedures, or search them by task text. Exit 0 ·
+                             3 usage error.
   shepherd ablate   [path] [--apply]
                              prose-ablation audit of agent-facing docs (default:
                              .shepherd/skills): score each ## section by directive
@@ -423,6 +431,8 @@ const VALUE_FLAGS = {
   summary: "summary",
   evidence: "evidence",
   note: "note",
+  task: "task",
+  approach: "approach",
 } as const;
 const BOOL_FLAGS = { "no-fix": "noFix", "worktree-config": "worktreeConfig", global: "global", latest: "latest", apply: "apply", live: "live", judge: "judge", meditate: "meditate", prune: "prune", "apply-proposals": "applyProposals", "no-verify": "noVerify", all: "all", wontfix: "wontfix" } as const;
 
@@ -2193,7 +2203,56 @@ async function cmdLearn(opts: CliOptions): Promise<void> {
     console.log(`resolved ${id} (${result.resolve.outcome}) — ${result.resolve.note}`);
     return;
   }
-  log("usage: shepherd learn [collect|list|search|record|resolve] [--cwd <path>]");
+  if (sub === "procedure") {
+    const action = opts.positional?.[1];
+    if (action === undefined) {
+      log("usage: shepherd learn procedure <record|list|search> [--cwd <path>]");
+      process.exit(EXIT_CONFIG_ERROR);
+    }
+    if (action === "record") {
+      const task = opts.task;
+      const approach = opts.approach;
+      if (task === undefined || approach === undefined || task.trim() === "" || approach.trim() === "") {
+        log("usage: shepherd learn procedure record --task <text> --approach <text>");
+        process.exit(EXIT_CONFIG_ERROR);
+      }
+      const out = recordProcedure(cwd, { source: "user", task: task.trim(), approach: approach.trim() });
+      if (out.duplicate) console.log(`already recorded as ${out.record.id} — identical procedure content is in the journal`);
+      else console.log(`recorded ${out.record.id} (task: ${task.trim()})`);
+      return;
+    }
+    if (action === "list") {
+      const read = readProcedures(cwd);
+      if (read.procedures.length === 0) {
+        console.log("no procedures recorded yet");
+        return;
+      }
+      for (const proc of read.procedures) {
+        const provenance = proc.sessionId === undefined ? "" : `, session ${proc.sessionId}`;
+        console.log(`${proc.id} · [${proc.task}] ${proc.approach} (${proc.source}${provenance})`);
+      }
+      return;
+    }
+    if (action === "search") {
+      const query = opts.positional?.[2];
+      if (query === undefined || query.trim() === "") {
+        log("usage: shepherd learn procedure search <query> [--cwd <path>]");
+        process.exit(EXIT_CONFIG_ERROR);
+      }
+      const hits = retrieveProcedures(cwd, query.trim());
+      if (hits.length === 0) {
+        console.log(`no procedures match "${query.trim()}"`);
+        return;
+      }
+      for (const hit of hits) {
+        console.log(`${String(hit.score)} · ${hit.procedure.id} · [${hit.procedure.task}] ${hit.procedure.approach}`);
+      }
+      return;
+    }
+    log(`unknown procedure action: "${action}" — expected record, list, or search`);
+    process.exit(EXIT_CONFIG_ERROR);
+  }
+  log("usage: shepherd learn [collect|list|search|record|resolve|procedure] [--cwd <path>]");
   process.exit(EXIT_CONFIG_ERROR);
 }
 

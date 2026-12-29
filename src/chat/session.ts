@@ -47,13 +47,14 @@ import type { NotifyFn, NotifyEvent } from "./notify";
 import { UsageLedger, estimateModelCost, type CostRow } from "./cost";
 import { webFetchTool } from "../tools/webFetch";
 import { createRecordFindingTool } from "../tools/recordFinding";
+import { createRecordProcedureTool } from "../tools/recordProcedure";
 import { LoopGuards } from "../loop/guards";
 import { runAgentTurn } from "../loop/step";
 import type { AgentTurnOptions, AgentTurnResult } from "../loop/step";
 import { appendFeedback } from "../loop/history";
 import { createTaskTool } from "../loop/task";
 import { loadPromotedPrinciples } from "../loop/retro";
-import { knownIssuesSection, recordFinding, retrievedLessonsSection, telemetryFinding } from "../loop/learning";
+import { knownIssuesSection, proceduresSection, recordFinding, retrievedLessonsSection, telemetryFinding } from "../loop/learning";
 import { loadMemory } from "./memory";
 import type { ToolHookConfig } from "../hooks/tools";
 import type { StopHookConfig } from "../hooks/stop";
@@ -623,6 +624,12 @@ export class ChatSession {
     if (!seen.has("record_finding")) {
       extra.push(createRecordFindingTool(options.cwd, this.sessionId));
     }
+    // procedural-memory R2: record_procedure — the agent distills reusable
+    // procedures from what worked (source "model", session provenance).
+    // Session-level only: subagent children run on workspaceTools.
+    if (!seen.has("record_procedure")) {
+      extra.push(createRecordProcedureTool(options.cwd, this.sessionId));
+    }
     this.tools = withDiagnostics([...workspace, ...extra], lsp);
     // C6 plan mode: exit_plan_mode exists only when a host approval seam is
     // present — a headless session has no one to approve a plan, so the tool
@@ -825,9 +832,13 @@ export class ChatSession {
     // learning-retrieval: bind journal lessons relevant to THIS turn's task
     // text to the turn's system prompt — recomputed on every send, never
     // persisted into message history (AEB-style experience binding).
+    // procedural-memory: bind reusable procedures relevant to THIS turn's
+    // task text alongside the lessons — same recomputed-per-send binding.
     const lessons = retrievedLessonsSection(this.cwd, expandedText);
+    const procedures = proceduresSection(this.cwd, expandedText);
     const baseSystem = lessons === null ? this.system : `${this.system}\n\n${lessons}`;
-    const turnSystem = planMode ? `${baseSystem}\n\n${PLAN_MODE_NOTE}` : baseSystem;
+    const fullSystem = procedures === null ? baseSystem : `${baseSystem}\n\n${procedures}`;
+    const turnSystem = planMode ? `${fullSystem}\n\n${PLAN_MODE_NOTE}` : fullSystem;
     /** Build one runAgentTurn option set. permissionMode reads this.currentMode
      *  at BUILD time, so the execution re-issue picks up "default" after
      *  onPlanApproved flipped the mode. */
@@ -912,7 +923,10 @@ export class ChatSession {
           this.messages,
           `The user approved your plan — execute it now with the full toolset:\n\n${plan}\n\nBegin execution.`,
         );
-        result = await runAgentTurn(buildTurnOptions(baseSystem, this.tools));
+        // R4: the continuation re-issues under the SAME retrieved context as
+        // the plan phase — lessons AND procedures ride fullSystem (only the
+        // PLAN_MODE_NOTE drops, since the mode is now default).
+        result = await runAgentTurn(buildTurnOptions(fullSystem, this.tools));
       }
       // C11: turn-complete fires right before the return, for every terminal
       // status except "interrupted" — a user-steered interrupt means the user
