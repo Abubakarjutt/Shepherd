@@ -39,6 +39,17 @@ import {
   type JournalRead,
 } from "../src/loop/learning";
 import { createRecordFindingTool } from "../src/tools/recordFinding";
+import {
+  PROCEDURES_MAX_CHARS,
+  PROCEDURES_MAX_GROUPS,
+  procedureId,
+  proceduresFile,
+  proceduresSection,
+  readProcedures,
+  recordProcedure,
+  retrieveProcedures,
+} from "../src/loop/learning";
+import { createRecordProcedureTool } from "../src/tools/recordProcedure";
 
 const repoRoot = join(import.meta.dir, "..");
 const tempDirs: string[] = [];
@@ -789,4 +800,306 @@ test("learning CLI: search ranks matches, reports misses, validates the query", 
   const noQuery = await runCli(["learn", "search", "--cwd", dir]);
   expect(noQuery.exitCode).toBe(EXIT_CONFIG_ERROR);
   expect(noQuery.stderr).toContain("usage: shepherd learn search");
+});
+
+// ── procedural-memory (R7) ──────────────────────────────────────────────
+// The procedures journal: content-derived ids, append + same-timestamp
+// duplicate, tolerant read, token-overlap retrieval, the per-turn section,
+// the record_procedure tool, and the `shepherd learn procedure` CLI. Fresh
+// tmpdirs throughout; the CLI tests spawn the real entrypoint. No model calls.
+
+/** Write a procedures.jsonl fixture (one JSON record per line). */
+function writeProcedures(dir: string, lines: string[]): void {
+  mkdirSync(learningsDir(dir), { recursive: true });
+  writeFileSync(proceduresFile(dir), `${lines.join("\n")}\n`);
+}
+
+test("procedural: procedureId is content-derived and deterministic", () => {
+  const input = { source: "model" as const, task: "fix the gate", approach: "re-gate after merge", at: "2026-12-01T00:00:00.000Z" };
+  const id = procedureId(input);
+  expect(id).toMatch(/^PR-[0-9a-f]{12}$/);
+  expect(procedureId(input)).toBe(id);
+  // A different timestamp, task, approach, source or session yields a different id.
+  expect(procedureId({ ...input, at: "2026-12-02T00:00:00.000Z" })).not.toBe(id);
+  expect(procedureId({ ...input, task: "fix the tests" })).not.toBe(id);
+  expect(procedureId({ ...input, approach: "re-gate after push" })).not.toBe(id);
+  expect(procedureId({ ...input, source: "user" })).not.toBe(id);
+  expect(procedureId({ ...input, sessionId: "sess-a" })).not.toBe(id);
+});
+
+test("procedural: recordProcedure appends and reports same-timestamp duplicates", () => {
+  // Fresh dir with NO .shepherd — the record must create the journal directory.
+  const dir = freshDir("shepherd-proc-record-");
+  const input = { source: "user" as const, task: "fix the gate", approach: "re-gate after merge", at: "2026-12-01T00:00:00.000Z" };
+  const first = recordProcedure(dir, input);
+  expect(first.duplicate).toBe(false);
+  expect(first.record.id).toMatch(/^PR-[0-9a-f]{12}$/);
+  expect(readProcedures(dir).procedures).toHaveLength(1);
+  // Identical content at the same timestamp reports the existing record.
+  const again = recordProcedure(dir, input);
+  expect(again.duplicate).toBe(true);
+  expect(again.record.id).toBe(first.record.id);
+  expect(readProcedures(dir).procedures).toHaveLength(1);
+  // A different timestamp appends a new record.
+  const later = recordProcedure(dir, { ...input, at: "2026-12-02T00:00:00.000Z" });
+  expect(later.duplicate).toBe(false);
+  expect(readProcedures(dir).procedures).toHaveLength(2);
+});
+
+test("procedural: recordProcedure carries session provenance into the id", () => {
+  const dir = freshDir("shepherd-proc-session-");
+  const input = { source: "model" as const, task: "ship the docs", approach: "commit then push", sessionId: "sess-proc", at: "2026-12-01T00:00:00.000Z" };
+  const rec = recordProcedure(dir, input);
+  expect(rec.record.sessionId).toBe("sess-proc");
+  // The id covers the session, so the same content without one differs.
+  expect(rec.record.id).toBe(procedureId(input));
+  const noSession = recordProcedure(dir, { ...input, sessionId: undefined });
+  expect(noSession.record.id).not.toBe(rec.record.id);
+  expect(readProcedures(dir).procedures).toHaveLength(2);
+});
+
+test("procedural: readProcedures returns valid records and counts malformed lines", () => {
+  const dir = freshDir("shepherd-proc-read-");
+  const valid1 = { source: "model" as const, task: "fix the gate", approach: "re-gate after merge", at: "2026-12-01T00:00:00.000Z" };
+  const valid2 = { source: "user" as const, task: "ship the docs", approach: "commit then push", sessionId: "sess-x", at: "2026-12-02T00:00:00.000Z" };
+  const lines = [
+    JSON.stringify({ id: procedureId(valid1), ...valid1 }),
+    "",
+    "{ broken",
+    JSON.stringify([1, 2]),
+    "null",
+    JSON.stringify({ id: "PR-XYZ", at: "2026-12-01T00:00:00.000Z", source: "model", task: "t", approach: "a" }),
+    JSON.stringify({ id: "PR-aaaaaaaaaaaa", at: "2026-12-01T00:00:00.000Z", source: "robot", task: "t", approach: "a" }),
+    JSON.stringify({ id: "PR-bbbbbbbbbbbb", at: "2026-12-01T00:00:00.000Z", source: "model", task: "", approach: "a" }),
+    JSON.stringify({ id: "PR-cccccccccccc", at: "2026-12-01T00:00:00.000Z", source: "model", task: "t", approach: "" }),
+    JSON.stringify({ id: procedureId(valid2), ...valid2 }),
+  ];
+  writeProcedures(dir, lines);
+  const read = readProcedures(dir);
+  expect(read.procedures).toHaveLength(2);
+  expect(read.malformed).toBe(7);
+  expect(read.procedures[0]?.id).toBe(procedureId(valid1));
+  expect(read.procedures[1]?.sessionId).toBe("sess-x");
+});
+
+test("procedural: readProcedures treats an unreadable journal as empty, never throws", () => {
+  const dir = freshDir("shepherd-proc-unreadable-");
+  mkdirSync(learningsDir(dir), { recursive: true });
+  // A directory where the journal file should be — readFileSync throws EISDIR.
+  mkdirSync(proceduresFile(dir));
+  const read = readProcedures(dir);
+  expect(read.procedures).toEqual([]);
+  expect(read.malformed).toBe(0);
+  // A missing journal directory is also empty.
+  const missing = freshDir("shepherd-proc-missing-");
+  expect(readProcedures(missing).procedures).toEqual([]);
+});
+
+test("procedural: retrieveProcedures ranks token overlap against the task text", () => {
+  const dir = freshDir("shepherd-proc-retrieve-");
+  const match = { source: "model" as const, task: "gate tests skipped", approach: "re-gate after merge", at: "2026-12-01T00:00:00.000Z" };
+  const miss = { source: "model" as const, task: "quantum chromodynamics lattice gauge", approach: "lattice QCD solver", at: "2026-12-02T00:00:00.000Z" };
+  writeProcedures(dir, [JSON.stringify({ id: procedureId(match), ...match }), JSON.stringify({ id: procedureId(miss), ...miss })]);
+  const hits = retrieveProcedures(dir, "gate tests skipped");
+  expect(hits).toHaveLength(1);
+  expect(hits[0]?.score).toBe(3);
+  expect(hits[0]?.procedure.task).toBe("gate tests skipped");
+  // Stopword-only, empty, missing and malformed-only journals retrieve nothing.
+  expect(retrieveProcedures(dir, "the and for")).toEqual([]);
+  expect(retrieveProcedures(dir, "")).toEqual([]);
+  const missing = freshDir("shepherd-proc-retrieve-missing-");
+  expect(retrieveProcedures(missing, "gate tests")).toEqual([]);
+  const malformedOnly = freshDir("shepherd-proc-retrieve-malformed-");
+  writeProcedures(malformedOnly, ["{ broken"]);
+  expect(retrieveProcedures(malformedOnly, "gate tests")).toEqual([]);
+});
+
+test("procedural: retrieveProcedures caps at PROCEDURES_MAX_GROUPS and ranks newest first", () => {
+  const dir = freshDir("shepherd-proc-cap-");
+  const lines: string[] = [];
+  for (let i = 0; i < 5; i++) {
+    const rec = { source: "model" as const, task: `retrieval issue ${i}`, approach: "collect the journal and search it", at: "2026-12-01T00:00:00.000Z" };
+    lines.push(JSON.stringify({ id: procedureId(rec), ...rec }));
+  }
+  const newest = { source: "model" as const, task: "retrieval issue newest", approach: "collect the journal and search it", at: "2026-12-05T00:00:00.000Z" };
+  lines.push(JSON.stringify({ id: procedureId(newest), ...newest }));
+  writeProcedures(dir, lines);
+  const hits = retrieveProcedures(dir, "retrieval");
+  expect(hits).toHaveLength(PROCEDURES_MAX_GROUPS);
+  expect(hits.every((h) => h.score === 1)).toBe(true);
+  expect(hits[0]?.procedure.at).toBe("2026-12-05T00:00:00.000Z");
+});
+
+test("procedural: proceduresSection renders matches within the char budget", () => {
+  const dir = freshDir("shepherd-proc-section-");
+  const rec = { source: "model" as const, task: "the gate mislabels skipped tests", approach: "re-gate after merging main", at: "2026-12-01T00:00:00.000Z" };
+  writeProcedures(dir, [JSON.stringify({ id: procedureId(rec), ...rec })]);
+  const section = proceduresSection(dir, "the gate mislabels skipped tests");
+  expect(section).not.toBeNull();
+  expect(section).toContain("# Procedures from past runs (retrieved for this task)");
+  expect(section).toContain("[the gate mislabels skipped tests]");
+  expect(section).toContain("re-gate after merging main");
+  expect(section!.length).toBeLessThanOrEqual(PROCEDURES_MAX_CHARS);
+  // One short match does not trip the truncation tail.
+  expect(section).not.toContain("more relevant procedures");
+});
+
+test("procedural: proceduresSection truncates with the tail line when the budget binds", () => {
+  const dir = freshDir("shepherd-proc-truncate-");
+  const lines: string[] = [];
+  for (let i = 0; i < 3; i++) {
+    const rec = { source: "model" as const, task: `retrieval issue ${i}`, approach: "x".repeat(300), at: "2026-12-01T00:00:00.000Z" };
+    lines.push(JSON.stringify({ id: procedureId(rec), ...rec }));
+  }
+  writeProcedures(dir, lines);
+  const section = proceduresSection(dir, "retrieval");
+  expect(section).not.toBeNull();
+  // The first long line fits, the rest break — the tail line carries the rest.
+  const bodyLines = section!.split("\n").filter((l) => l.startsWith("- ["));
+  expect(bodyLines).toHaveLength(1);
+  expect(bodyLines[0]!.length).toBe(322);
+  expect(section).toContain("more relevant procedures");
+  expect(section!.length).toBeLessThanOrEqual(PROCEDURES_MAX_CHARS);
+});
+
+test("procedural: proceduresSection injects nothing when there is nothing to retrieve", () => {
+  const dir = freshDir("shepherd-proc-none-");
+  const rec = { source: "model" as const, task: "the gate mislabels skipped tests", approach: "re-gate after merging main", at: "2026-12-01T00:00:00.000Z" };
+  writeProcedures(dir, [JSON.stringify({ id: procedureId(rec), ...rec })]);
+  // Empty query, no overlap, missing journal, malformed-only journal → null.
+  expect(proceduresSection(dir, "")).toBeNull();
+  expect(proceduresSection(dir, "quantum chromodynamics lattice gauge")).toBeNull();
+  const missing = freshDir("shepherd-proc-none-missing-");
+  expect(proceduresSection(missing, "the gate mislabels")).toBeNull();
+  const malformedOnly = freshDir("shepherd-proc-none-malformed-");
+  writeProcedures(malformedOnly, ["{ broken"]);
+  expect(proceduresSection(malformedOnly, "gate tests")).toBeNull();
+});
+
+test("procedural: record_procedure tool records a trimmed model-sourced procedure", async () => {
+  const dir = freshDir("shepherd-proc-tool-");
+  const tool = createRecordProcedureTool(dir, "sess-tool");
+  // The strict schema flag is load-bearing: the API rejects off-schema fields only when strict.
+  expect(tool.definition.strict).toBe(true);
+  const res = await tool.execute({ task: " fix the gate ", approach: " re-gate after merge " });
+  expect(res.isError).toBeUndefined();
+  expect(res.content).toContain("recorded procedure PR-");
+  const read = readProcedures(dir);
+  expect(read.procedures).toHaveLength(1);
+  expect(read.procedures[0]?.source).toBe("model");
+  expect(read.procedures[0]?.sessionId).toBe("sess-tool");
+  expect(read.procedures[0]?.task).toBe("fix the gate");
+  expect(read.procedures[0]?.approach).toBe("re-gate after merge");
+});
+
+test("procedural: record_procedure tool rejects invalid input with isError results", async () => {
+  const dir = freshDir("shepherd-proc-tool-invalid-");
+  const tool = createRecordProcedureTool(dir, "sess-tool");
+  // Missing required field.
+  const missing = await tool.execute({ task: "t" });
+  expect(missing.isError).toBe(true);
+  expect(missing.content).toContain("missing required field");
+  // Unknown field — the schema is strict (additionalProperties false).
+  const extra = await tool.execute({ task: "t", approach: "a", bogus: 1 });
+  expect(extra.isError).toBe(true);
+  expect(extra.content).toContain("unknown field");
+  // Non-object input.
+  const notJson = await tool.execute("hello");
+  expect(notJson.isError).toBe(true);
+  expect(notJson.content).toContain("INVALID_JSON");
+  const nullInput = await tool.execute(null);
+  expect(nullInput.isError).toBe(true);
+  // Length caps.
+  const longTask = await tool.execute({ task: "t".repeat(201), approach: "a" });
+  expect(longTask.isError).toBe(true);
+  expect(longTask.content).toContain("task must be a non-empty string");
+  const longApproach = await tool.execute({ task: "t", approach: "a".repeat(1001) });
+  expect(longApproach.isError).toBe(true);
+  expect(longApproach.content).toContain("approach must be a non-empty string");
+  // Blank strings.
+  const blankTask = await tool.execute({ task: "   ", approach: "a" });
+  expect(blankTask.isError).toBe(true);
+  const blankApproach = await tool.execute({ task: "t", approach: "   " });
+  expect(blankApproach.isError).toBe(true);
+  // Exactly at the caps is accepted — and only that record landed.
+  const atCap = await tool.execute({ task: "t".repeat(200), approach: "a".repeat(1000) });
+  expect(atCap.isError).toBeUndefined();
+  expect(readProcedures(dir).procedures).toHaveLength(1);
+});
+
+test("procedural: record_procedure tool duplicate reports the existing id", async () => {
+  const dir = freshDir("shepherd-proc-tool-dup-");
+  const tool = createRecordProcedureTool(dir, "sess-tool");
+  const input = { task: "ship the docs", approach: "commit then push" };
+  // The tool stamps now(); identical content only dedupes at an equal
+  // timestamp, so freeze the clock for both executes (bun runs files
+  // sequentially — the try/finally keeps the freeze inside this test).
+  setSystemTime(new Date("2026-12-01T00:00:00.000Z"));
+  try {
+    const first = await tool.execute(input);
+    expect(first.isError).toBeUndefined();
+    expect(first.content).toContain("recorded procedure PR-");
+    const id = first.content.match(/PR-[0-9a-f]{12}/)?.[0];
+    expect(id).toBeDefined();
+    const second = await tool.execute(input);
+    expect(second.isError).toBeUndefined();
+    expect(second.content).toContain(`already recorded as ${id}`);
+    expect(readProcedures(dir).procedures).toHaveLength(1);
+  } finally {
+    setSystemTime();
+  }
+});
+
+test("procedural CLI: record validates flags and records a user-sourced procedure", async () => {
+  const dir = freshDir("shepherd-proc-cli-");
+  const ok = await runCli(["learn", "procedure", "record", "--cwd", dir, "--task", "fix the gate", "--approach", "re-gate after merge"]);
+  expect(ok.exitCode).toBe(0);
+  expect(ok.stdout).toContain("recorded PR-");
+  const read = readProcedures(dir);
+  expect(read.procedures).toHaveLength(1);
+  expect(read.procedures[0]?.source).toBe("user");
+  const noApproach = await runCli(["learn", "procedure", "record", "--cwd", dir, "--task", "fix the gate"]);
+  expect(noApproach.exitCode).toBe(EXIT_CONFIG_ERROR);
+  expect(noApproach.stderr).toContain("usage: shepherd learn procedure record");
+  const noTask = await runCli(["learn", "procedure", "record", "--cwd", dir, "--approach", "re-gate after merge"]);
+  expect(noTask.exitCode).toBe(EXIT_CONFIG_ERROR);
+  expect(noTask.stderr).toContain("usage: shepherd learn procedure record");
+});
+
+test("procedural CLI: missing action, list, search and unknown action", async () => {
+  const dir = freshDir("shepherd-proc-cli-lifecycle-");
+  const noAction = await runCli(["learn", "procedure", "--cwd", dir]);
+  expect(noAction.exitCode).toBe(EXIT_CONFIG_ERROR);
+  expect(noAction.stderr).toContain("usage: shepherd learn procedure <record|list|search>");
+  const bogus = await runCli(["learn", "procedure", "bogus", "--cwd", dir]);
+  expect(bogus.exitCode).toBe(EXIT_CONFIG_ERROR);
+  expect(bogus.stderr).toContain("unknown procedure action");
+  const empty = await runCli(["learn", "procedure", "list", "--cwd", dir]);
+  expect(empty.exitCode).toBe(0);
+  expect(empty.stdout).toContain("no procedures recorded yet");
+  // Record via the library, then list and search it through the CLI.
+  recordProcedure(dir, { source: "user", task: "ship the docs", approach: "commit then push", sessionId: "sess-cli", at: "2026-12-01T00:00:00.000Z" });
+  const list = await runCli(["learn", "procedure", "list", "--cwd", dir]);
+  expect(list.exitCode).toBe(0);
+  expect(list.stdout).toContain("ship the docs");
+  expect(list.stdout).toContain("(user, session sess-cli)");
+  const search = await runCli(["learn", "procedure", "search", "docs commit", "--cwd", dir]);
+  expect(search.exitCode).toBe(0);
+  expect(search.stdout).toContain("ship the docs");
+  const miss = await runCli(["learn", "procedure", "search", "quantum chromodynamics", "--cwd", dir]);
+  expect(miss.exitCode).toBe(0);
+  expect(miss.stdout).toContain("no procedures match");
+  const noQuery = await runCli(["learn", "procedure", "search", "--cwd", dir]);
+  expect(noQuery.exitCode).toBe(EXIT_CONFIG_ERROR);
+  expect(noQuery.stderr).toContain("usage: shepherd learn procedure search");
+});
+
+test("procedural CLI: help documents the procedure journal verbatim", async () => {
+  const help = await runCli(["help"]);
+  expect(help.exitCode).toBe(EXIT_CONFIG_ERROR);
+  expect(help.stderr).toContain("procedure <record|list|search>");
+  expect(help.stderr).toContain("procedural-memory journal");
+  // The help text is prose the gate mutates — assert the exact phrase so the
+  // or→and swap on the help line is killed.
+  expect(help.stderr).toContain("or search them by task text");
 });

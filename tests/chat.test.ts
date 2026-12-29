@@ -1244,7 +1244,7 @@ test("chat: session exposes the task tool alongside the workspace tools", async 
   expect(names).toContain("run_command");
   expect(names).toContain("todo");
   expect(names).toContain("web_fetch");
-  expect(names.length).toBe(14); // 10 workspace (incl. 4 index) + task + todo + web_fetch + record_finding (no skills, no question seam)
+  expect(names.length).toBe(15); // 10 workspace (incl. 4 index) + task + todo + web_fetch + record_finding + record_procedure (no skills, no question seam)
 });
 
 test("chat: the question tool is offered only when a question seam is present", async () => {
@@ -1261,7 +1261,7 @@ test("chat: the question tool is offered only when a question seam is present", 
   await session2.send("hi");
   const names2 = (provider2.stepCalls[0]?.tools ?? []).map((t) => t.name);
   expect(names2).toContain("question");
-  expect(names2.length).toBe(15); // 14 + question
+  expect(names2.length).toBe(16); // 15 + question
 });
 
 test("chat: delegation through send() — the child runs isolated and only its report returns", async () => {
@@ -1464,5 +1464,71 @@ test("no empty assistant turn is stored, wherever the reply runs out", async () 
   const session = makeSession(provider);
   for (const q of ["q1", "q2", "q3"]) await session.send(q);
   expect(session.messages.filter((m) => m.role === "assistant" && m.content.length === 0)).toEqual([]);
+});
+
+test("procedural-memory: a procedure matching the task text rides in the turn system prompt", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "shepherd-chat-proc-"));
+  learningDirs.push(dir);
+  mkdirSync(learningsDir(dir), { recursive: true });
+  // A single procedure whose task text matches the turn — no findings journal.
+  const proc = {
+    id: "PR-a1b2c3d4e5f6",
+    at: "2026-12-01T00:00:00.000Z",
+    source: "model",
+    task: "the gate mislabels skipped tests",
+    approach: "re-gate after merging main",
+  };
+  writeFileSync(join(learningsDir(dir), "procedures.jsonl"), `${JSON.stringify(proc)}\n`);
+  const provider = new MockProvider();
+  provider.enqueue(mockMessage());
+  provider.enqueue(mockMessage());
+  const session = makeSession(provider, { cwd: dir });
+  await session.send("the gate mislabels skipped tests");
+  const system = provider.stepCalls[0]?.system ?? "";
+  expect(system).toContain("# Procedures from past runs (retrieved for this task)");
+  expect(system).toContain("[the gate mislabels skipped tests]");
+  expect(system).toContain("re-gate after merging main");
+  // The section rides the turn's system prompt — never message history.
+  expect(JSON.stringify(session.messages)).not.toContain("Procedures from past runs");
+  // A turn whose text matches nothing retrieves nothing.
+  await session.send("quantum chromodynamics lattice gauge theory");
+  const system2 = provider.stepCalls[1]?.system ?? "";
+  expect(system2).not.toContain("# Procedures from past runs");
+});
+
+test("procedural-memory: the plan-approved continuation re-issue carries the procedures section", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "shepherd-chat-proc-plan-"));
+  learningDirs.push(dir);
+  mkdirSync(learningsDir(dir), { recursive: true });
+  const proc = {
+    id: "PR-a1b2c3d4e5f6",
+    at: "2026-12-01T00:00:00.000Z",
+    source: "model",
+    task: "the gate mislabels skipped tests",
+    approach: "re-gate after merging main",
+  };
+  writeFileSync(join(learningsDir(dir), "procedures.jsonl"), `${JSON.stringify(proc)}\n`);
+  const provider = new MockProvider();
+  // Plan phase: the model presents a plan; the approval seam grants it.
+  provider.enqueue(
+    mockMessage({
+      stop_reason: "tool_use",
+      content: [toolUseBlock("tu_1", "exit_plan_mode", { plan: "1. inspect the gate label" })],
+    }),
+  );
+  // Execution phase: the continuation re-issue runs on the full toolset.
+  provider.enqueue(mockMessage());
+  const session = makeSession(provider, {
+    cwd: dir,
+    permissionMode: "plan",
+    approval: async () => true,
+  });
+  await session.send("the gate mislabels skipped tests");
+  // R4: the procedures section rides the plan-approved continuation re-issue too.
+  const continuation = provider.stepCalls[1]?.system ?? "";
+  expect(continuation).toContain("# Procedures from past runs (retrieved for this task)");
+  expect(continuation).toContain("re-gate after merging main");
+  // The section rides the system prompt — never message history.
+  expect(JSON.stringify(session.messages)).not.toContain("Procedures from past runs");
 });
 

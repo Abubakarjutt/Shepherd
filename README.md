@@ -735,11 +735,17 @@ writes `.shepherd/learnings/REPORT.md`; `learn collect` backfills turn-defect te
 failed turns plus completed turns carrying a settle reason — from the session logs; `learn
 list` shows open findings folded by recurrence; `learn search <query>` ranks journal groups
 by token overlap against task text; `learn record` and `learn resolve` drive the
-manual lifecycle). The agent journals harness shortcomings
-mid-session with the `record_finding` tool — open findings are injected into the chat system
-prompt, so the agent records further evidence instead of silently working around known
-issues, and findings relevant to the current task text are retrieved into that turn's system
-prompt (deterministic token overlap — no model calls). `shepherd --help` lists the flags.
+manual lifecycle; `learn procedure <record|list|search>` manages the procedural-memory
+journal — `record --task/--approach` writes a reusable approach, `list` shows recorded
+procedures, `search <query>` ranks them by token overlap against task text). The agent
+journals harness shortcomings mid-session with the `record_finding` tool — open findings are
+injected into the chat system prompt, so the agent records further evidence instead of
+silently working around known issues, and findings relevant to the current task text are
+retrieved into that turn's system prompt (deterministic token overlap — no model calls). The
+agent also records reusable procedures mid-session with the `record_procedure` tool; they
+land in `.shepherd/learnings/procedures.jsonl`, and procedures whose task text matches the
+current turn are retrieved into that turn's system prompt alongside findings (same
+deterministic token overlap — no model calls). `shepherd --help` lists the flags.
 
 ## Audit, overrides & hooks (M4)
 

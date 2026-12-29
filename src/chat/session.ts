@@ -923,7 +923,10 @@ export class ChatSession {
           this.messages,
           `The user approved your plan — execute it now with the full toolset:\n\n${plan}\n\nBegin execution.`,
         );
-        result = await runAgentTurn(buildTurnOptions(baseSystem, this.tools));
+        // R4: the continuation re-issues under the SAME retrieved context as
+        // the plan phase — lessons AND procedures ride fullSystem (only the
+        // PLAN_MODE_NOTE drops, since the mode is now default).
+        result = await runAgentTurn(buildTurnOptions(fullSystem, this.tools));
       }
       // C11: turn-complete fires right before the return, for every terminal
       // status except "interrupted" — a user-steered interrupt means the user
