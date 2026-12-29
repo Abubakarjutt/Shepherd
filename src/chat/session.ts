@@ -831,7 +831,7 @@ export class ChatSession {
     /** Build one runAgentTurn option set. permissionMode reads this.currentMode
      *  at BUILD time, so the execution re-issue picks up "default" after
      *  onPlanApproved flipped the mode. */
-    const buildTurnOptions = (system: string, tools: ToolExecutor[], withPlanSeam: boolean): AgentTurnOptions => ({
+    const buildTurnOptions = (system: string, tools: ToolExecutor[], withPlanSeam?: boolean): AgentTurnOptions => ({
       provider: this.provider,
       system,
       messages: this.messages,
@@ -912,7 +912,7 @@ export class ChatSession {
           this.messages,
           `The user approved your plan — execute it now with the full toolset:\n\n${plan}\n\nBegin execution.`,
         );
-        result = await runAgentTurn(buildTurnOptions(baseSystem, this.tools, false));
+        result = await runAgentTurn(buildTurnOptions(baseSystem, this.tools));
       }
       // C11: turn-complete fires right before the return, for every terminal
       // status except "interrupted" — a user-steered interrupt means the user

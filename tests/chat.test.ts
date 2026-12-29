@@ -515,6 +515,54 @@ test("learning-retrieval: lessons matching the task text ride in the turn system
   expect(system2).not.toContain("# Known harness issues");
 });
 
+test("learning-retrieval: the plan-approved continuation re-issue carries the retrieved lessons", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "shepherd-chat-retrieve-plan-"));
+  learningDirs.push(dir);
+  mkdirSync(learningsDir(dir), { recursive: true });
+  const basis = {
+    source: "user" as const,
+    kind: "bug" as const,
+    component: "gate",
+    summary: "gate mislabels skipped tests",
+    evidence: "seen in run X",
+    at: "2026-12-01T00:00:00.000Z",
+  };
+  // Record + resolve: the static known-issues injection carries OPEN groups
+  // only, so this resolved lesson can reach the continuation only through retrieval.
+  const resolve = {
+    event: "resolve",
+    id: findingId(basis),
+    at: "2026-12-02T00:00:00.000Z",
+    outcome: "resolved",
+    note: "fixed by the label patch",
+  };
+  writeFileSync(journalFile(dir), `${JSON.stringify({ event: "record", id: findingId(basis), ...basis })}\n${JSON.stringify(resolve)}\n`);
+  const provider = new MockProvider();
+  // Plan phase: the model presents a plan; the approval seam grants it, flipping
+  // the session to default mode and settling the turn as "plan-approved".
+  provider.enqueue(
+    mockMessage({
+      stop_reason: "tool_use",
+      content: [toolUseBlock("tu_1", "exit_plan_mode", { plan: "1. inspect the gate label" })],
+    }),
+  );
+  // Execution phase: the continuation re-issue runs on the full toolset.
+  provider.enqueue(mockMessage());
+  const session = makeSession(provider, {
+    cwd: dir,
+    permissionMode: "plan",
+    approval: async () => true,
+  });
+  await session.send("the gate mislabels skipped tests");
+  // R3: the lessons section rides the plan-approved continuation re-issue too.
+  const continuation = provider.stepCalls[1]?.system ?? "";
+  expect(continuation).toContain("# Lessons from past runs (retrieved for this task)");
+  expect(continuation).toContain("[resolved · bug · gate]");
+  expect(continuation).toContain("fixed by the label patch");
+  // The section rides the system prompt — never message history.
+  expect(JSON.stringify(session.messages)).not.toContain("Lessons from past runs");
+});
+
 test("compaction: past the threshold the history is replaced by one summary message", async () => {
   const events: SessionEvent[] = [];
   const provider = new MockProvider();
