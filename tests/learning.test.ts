@@ -18,6 +18,7 @@ import {
   KNOWN_ISSUES_MAX_GROUPS,
   RETRIEVED_MAX_CHARS,
   RETRIEVED_MAX_GROUPS,
+  auditJournal,
   collectTelemetry,
   findingId,
   foldJournal,
@@ -1102,4 +1103,264 @@ test("procedural CLI: help documents the procedure journal verbatim", async () =
   // The help text is prose the gate mutates — assert the exact phrase so the
   // or→and swap on the help line is killed.
   expect(help.stderr).toContain("or search them by task text");
+});
+
+// ── journal-trust: auditJournal, `learn audit`, the report trust section ──
+
+test("audit: telemetry record supported by an exact turn.end marker", () => {
+  const dir = freshDir("shepherd-jt-telemetry-");
+  writeSessionLog(dir, "sess-audit", [
+    evt({ type: "message", message: { role: "user", content: "hello" }, at: "2026-12-01T00:00:00.000Z" }),
+    evt({ type: "turn.end", status: "guard-stop", reason: "gate failed", at: "2026-12-01T00:05:00.000Z" }),
+  ]);
+  recordFinding(dir, {
+    source: "telemetry",
+    kind: "bug",
+    component: "engine",
+    summary: "turn ended: guard-stop",
+    evidence: "session sess-audit; status guard-stop; reason gate failed; at 2026-12-01T00:05:00.000Z",
+    sessionId: "sess-audit",
+    at: "2026-12-01T00:05:00.000Z",
+  });
+  const audit = auditJournal(dir);
+  expect(audit.total).toBe(1);
+  expect(audit.checked).toBe(1);
+  expect(audit.supported).toBe(1);
+  expect(audit.unverifiable).toBe(0);
+  expect(audit.contradicted).toBe(0);
+  expect(audit.exempt).toBe(0);
+  expect(audit.flags).toHaveLength(0);
+});
+
+test("audit: settled-completed telemetry derives its status from the settle summary", () => {
+  const dir = freshDir("shepherd-jt-settle-");
+  writeSessionLog(dir, "sess-settle", [evt({ type: "turn.end", status: "completed", reason: "budget reached", at: "2026-12-02T00:00:00.000Z" })]);
+  recordFinding(dir, {
+    source: "telemetry",
+    kind: "shortcoming",
+    component: "engine",
+    summary: "turn ended: completed with a settle reason",
+    evidence: "session sess-settle; status completed; reason budget reached; at 2026-12-02T00:00:00.000Z",
+    sessionId: "sess-settle",
+    at: "2026-12-02T00:00:00.000Z",
+  });
+  const audit = auditJournal(dir);
+  expect(audit.supported).toBe(1);
+  expect(audit.contradicted).toBe(0);
+  expect(audit.flags).toHaveLength(0);
+});
+
+test("audit: model record supported by ANY matching record_finding tool_use block, fields compared trimmed", () => {
+  const dir = freshDir("shepherd-jt-model-");
+  writeSessionLog(dir, "sess-model", [
+    evt({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "tool_use", name: "record_finding", input: { kind: "bug", component: "other", summary: "different", evidence: "thing" } }] },
+      at: "2026-12-03T00:00:00.000Z",
+    }),
+    evt({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "tool_use", name: "record_finding", input: { kind: "shortcoming", component: " docs ", summary: " stale docs ", evidence: " saw it " } }] },
+      at: "2026-12-03T00:01:00.000Z",
+    }),
+  ]);
+  recordFinding(dir, { source: "model", kind: "shortcoming", component: "docs", summary: "stale docs", evidence: "saw it", sessionId: "sess-model", at: "2026-12-03T00:01:00.000Z" });
+  const audit = auditJournal(dir);
+  expect(audit.supported).toBe(1);
+  expect(audit.contradicted).toBe(0);
+  expect(audit.flags).toHaveLength(0);
+});
+
+test("audit: missing log or malformed session id is unverifiable, never contradicted", () => {
+  const dir = freshDir("shepherd-jt-missing-");
+  recordFinding(dir, { source: "model", kind: "bug", component: "x", summary: "s", evidence: "e", sessionId: "sess-gone", at: "2026-12-04T00:00:00.000Z" });
+  recordFinding(dir, { source: "model", kind: "bug", component: "y", summary: "s2", evidence: "e2", sessionId: "../evil", at: "2026-12-04T00:01:00.000Z" });
+  const audit = auditJournal(dir);
+  expect(audit.total).toBe(2);
+  expect(audit.checked).toBe(2);
+  expect(audit.unverifiable).toBe(2);
+  expect(audit.contradicted).toBe(0);
+  expect(audit.supported).toBe(0);
+  expect(audit.exempt).toBe(0);
+  for (const flag of audit.flags) expect(flag.reason).toBe("session-missing");
+  // The flag text is prose the gate mutates — assert the exact details so prose mutants are killed.
+  expect(audit.flags[0]?.detail).toBe("session log sess-gone is missing or unreadable");
+  expect(audit.flags[1]?.detail).toBe("session identifier is malformed — cannot name a log file");
+});
+
+test("audit: unparseable telemetry summary flags summary-mismatch; absent or mismatched marker flags no-turn-marker", () => {
+  const dir = freshDir("shepherd-jt-tflags-");
+  writeSessionLog(dir, "sess-t1", [
+    evt({ type: "turn.end", status: "completed", at: "2026-12-05T00:00:00.000Z" }),
+    evt({ type: "turn.end", status: "provider-error", at: "2026-12-05T00:04:00.000Z" }),
+  ]);
+  recordFinding(dir, { source: "telemetry", kind: "bug", component: "engine", summary: "hand-edited nonsense", evidence: "e", sessionId: "sess-t1", at: "2026-12-05T00:00:00.000Z" });
+  recordFinding(dir, { source: "telemetry", kind: "bug", component: "engine", summary: "turn ended: guard-stop", evidence: "session sess-t1; status guard-stop; reason boom; at 2026-12-05T00:00:00.000Z", sessionId: "sess-t1", at: "2026-12-05T00:00:00.000Z" });
+  recordFinding(dir, { source: "telemetry", kind: "bug", component: "engine", summary: "turn ended: not-a-status", evidence: "e", sessionId: "sess-t1", at: "2026-12-05T00:01:00.000Z" });
+  recordFinding(dir, { source: "telemetry", kind: "bug", component: "engine", summary: "turn ended: provider-error", evidence: "session sess-t1; status provider-error; reason boom; at 2026-12-05T00:03:00.000Z", sessionId: "sess-t1", at: "2026-12-05T00:03:00.000Z" });
+  const audit = auditJournal(dir);
+  expect(audit.contradicted).toBe(4);
+  expect(audit.supported).toBe(0);
+  expect(audit.flags).toHaveLength(4);
+  expect(audit.flags[0]?.reason).toBe("summary-mismatch");
+  expect(audit.flags[0]?.detail).toBe("telemetry summary is not a turn status: hand-edited nonsense");
+  expect(audit.flags[1]?.reason).toBe("no-turn-marker");
+  expect(audit.flags[1]?.detail).toBe("no turn.end marker at 2026-12-05T00:00:00.000Z with status guard-stop");
+  expect(audit.flags[2]?.reason).toBe("summary-mismatch");
+  expect(audit.flags[2]?.detail).toBe("telemetry summary is not a turn status: turn ended: not-a-status");
+  expect(audit.flags[3]?.reason).toBe("no-turn-marker");
+  expect(audit.flags[3]?.detail).toBe("no turn.end marker at 2026-12-05T00:03:00.000Z with status provider-error");
+});
+
+test("audit: model record without a matching tool_use block is contradicted", () => {
+  const dir = freshDir("shepherd-jt-notool-");
+  writeSessionLog(dir, "sess-nt", [
+    evt({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "tool_use", name: "record_finding", input: { kind: "bug", component: "z", summary: "never recorded", evidence: "fabricated" } }] },
+      at: "2026-12-06T00:00:00.000Z",
+    }),
+  ]);
+  recordFinding(dir, { source: "model", kind: "gap", component: "z", summary: "never recorded", evidence: "fabricated", sessionId: "sess-nt", at: "2026-12-06T00:01:00.000Z" });
+  const audit = auditJournal(dir);
+  expect(audit.contradicted).toBe(1);
+  expect(audit.supported).toBe(0);
+  expect(audit.flags[0]?.reason).toBe("no-tool-call");
+  // The flag text is prose the gate mutates — assert the exact detail so prose mutants are killed.
+  expect(audit.flags[0]?.detail).toBe("no record_finding tool_use in the session matches this record");
+});
+
+test("audit: user and session-less records are exempt; malformed session lines are skipped", () => {
+  const dir = freshDir("shepherd-jt-exempt-");
+  // A user record carrying a session claim is STILL exempt — the user source never requires support.
+  recordFinding(dir, { source: "user", kind: "gap", component: "manual", summary: "manual record", evidence: "seen by the person", sessionId: "sess-u", at: "2026-12-07T00:00:00.000Z" });
+  writeSessionLog(dir, "sess-u", [evt({ type: "message", message: { role: "assistant", content: [] }, at: "2026-12-07T00:00:00.000Z" })]);
+  recordFinding(dir, { source: "model", kind: "bug", component: "no-session", summary: "no session claim", evidence: "e", at: "2026-12-07T00:01:00.000Z" });
+  writeSessionLog(dir, "sess-mal", [
+    "not json at all",
+    "{broken",
+    "[1,2,3]",
+    "null",
+    evt({ type: "turn.end", status: "guard-stop", at: "2026-12-07T00:02:00.000Z" }),
+  ]);
+  recordFinding(dir, { source: "telemetry", kind: "bug", component: "engine", summary: "turn ended: guard-stop", evidence: "session sess-mal; status guard-stop; reason gate failed; at 2026-12-07T00:02:00.000Z", sessionId: "sess-mal", at: "2026-12-07T00:02:00.000Z" });
+  const audit = auditJournal(dir);
+  expect(audit.total).toBe(3);
+  expect(audit.exempt).toBe(2);
+  expect(audit.checked).toBe(1);
+  expect(audit.supported).toBe(1);
+  expect(audit.contradicted).toBe(0);
+  expect(audit.unverifiable).toBe(0);
+  expect(audit.flags).toHaveLength(0);
+});
+
+test("audit: empty journal audits nothing", () => {
+  const dir = freshDir("shepherd-jt-empty-");
+  const audit = auditJournal(dir);
+  expect(audit.total).toBe(0);
+  expect(audit.checked).toBe(0);
+  expect(audit.supported).toBe(0);
+  expect(audit.unverifiable).toBe(0);
+  expect(audit.contradicted).toBe(0);
+  expect(audit.exempt).toBe(0);
+  expect(audit.flags).toHaveLength(0);
+});
+
+test("learn audit: prints the trust summary and flags, exit 0; usage line names audit", async () => {
+  const dir = freshDir("shepherd-jt-cli-");
+  const empty = await runCli(["learn", "audit", "--cwd", dir]);
+  expect(empty.exitCode).toBe(0);
+  expect(empty.stdout).toContain("journal trust: no findings recorded");
+  writeSessionLog(dir, "sess-cli", [evt({ type: "turn.end", status: "guard-stop", reason: "gate failed", at: "2026-12-08T00:00:00.000Z" })]);
+  recordFinding(dir, { source: "telemetry", kind: "bug", component: "engine", summary: "turn ended: guard-stop", evidence: "session sess-cli; status guard-stop; reason gate failed; at 2026-12-08T00:00:00.000Z", sessionId: "sess-cli", at: "2026-12-08T00:00:00.000Z" });
+  recordFinding(dir, { source: "model", kind: "bug", component: "fabricated", summary: "never recorded", evidence: "e", sessionId: "sess-gone", at: "2026-12-08T00:01:00.000Z" });
+  const out = await runCli(["learn", "audit", "--cwd", dir]);
+  expect(out.exitCode).toBe(0);
+  expect(out.stdout).toContain("journal trust: 2 records — 1 supported · 1 unverifiable · 0 contradicted · 0 exempt");
+  expect(out.stdout).toContain("· model · session-missing — session log sess-gone is missing or unreadable");
+  const usage = await runCli(["learn", "bogus", "--cwd", dir]);
+  expect(usage.exitCode).toBe(EXIT_CONFIG_ERROR);
+  expect(usage.stderr).toContain("[collect|audit|list|search|record|resolve|procedure]");
+});
+
+test("learn audit: clean line when every session-attributed finding verifies", async () => {
+  const dir = freshDir("shepherd-jt-clean-");
+  writeSessionLog(dir, "sess-clean", [evt({ type: "turn.end", status: "guard-stop", reason: "gate failed", at: "2026-12-09T00:00:00.000Z" })]);
+  recordFinding(dir, { source: "telemetry", kind: "bug", component: "engine", summary: "turn ended: guard-stop", evidence: "session sess-clean; status guard-stop; reason gate failed; at 2026-12-09T00:00:00.000Z", sessionId: "sess-clean", at: "2026-12-09T00:00:00.000Z" });
+  const out = await runCli(["learn", "audit", "--cwd", dir]);
+  expect(out.exitCode).toBe(0);
+  expect(out.stdout).toContain("all session-attributed findings verify against their session logs");
+});
+
+test("learn audit: exempt-only journal reports nothing to verify", async () => {
+  const dir = freshDir("shepherd-jt-excli-");
+  recordFinding(dir, { source: "user", kind: "gap", component: "manual", summary: "m", evidence: "e", at: "2026-12-13T00:00:00.000Z" });
+  const out = await runCli(["learn", "audit", "--cwd", dir]);
+  expect(out.exitCode).toBe(0);
+  expect(out.stdout).toContain("journal trust: 1 records — 0 supported · 0 unverifiable · 0 contradicted · 1 exempt");
+  expect(out.stdout).toContain("no session-attributed findings to verify");
+});
+
+test("renderReport: Journal trust sits between Telemetry summary and Improvement, deterministic", () => {
+  const dir = freshDir("shepherd-jt-report-");
+  writeSessionLog(dir, "sess-rep", [evt({ type: "turn.end", status: "guard-stop", reason: "gate failed", at: "2026-12-10T00:00:00.000Z" })]);
+  recordFinding(dir, { source: "telemetry", kind: "bug", component: "engine", summary: "turn ended: guard-stop", evidence: "session sess-rep; status guard-stop; reason gate failed; at 2026-12-10T00:00:00.000Z", sessionId: "sess-rep", at: "2026-12-10T00:00:00.000Z" });
+  const md = renderReport(dir);
+  expect(md).toContain("## Journal trust");
+  expect(md.indexOf("## Journal trust")).toBeGreaterThan(md.indexOf("## Telemetry summary"));
+  expect(md.indexOf("## Improvement")).toBeGreaterThan(md.indexOf("## Journal trust"));
+  expect(md).toContain("- 1 records — 1 supported · 0 unverifiable · 0 contradicted · 0 exempt");
+  expect(md).toContain("- all session-attributed findings verify against their session logs");
+  expect(renderReport(dir)).toBe(md);
+});
+
+test("renderReport: Journal trust lists flags for unverifiable findings", () => {
+  const dir = freshDir("shepherd-jt-rflags-");
+  recordFinding(dir, { source: "model", kind: "bug", component: "x", summary: "s", evidence: "e", sessionId: "sess-absent", at: "2026-12-11T00:00:00.000Z" });
+  const md = renderReport(dir);
+  expect(md).toContain("## Journal trust");
+  expect(md).toContain("- 1 records — 0 supported · 1 unverifiable · 0 contradicted · 0 exempt");
+  const id = findingId({ source: "model", kind: "bug", component: "x", summary: "s", evidence: "e", sessionId: "sess-absent", at: "2026-12-11T00:00:00.000Z" });
+  // The flag line format is prose the gate mutates — assert the exact line so format mutants are killed.
+  expect(md).toContain(`- ${id} · model · session-missing — session log sess-absent is missing or unreadable`);
+});
+
+test("renderReport: trust section reports exempt-only journals as nothing to verify", () => {
+  const dir = freshDir("shepherd-jt-rex-");
+  recordFinding(dir, { source: "user", kind: "gap", component: "manual", summary: "m", evidence: "e", at: "2026-12-14T00:00:00.000Z" });
+  const md = renderReport(dir);
+  expect(md).toContain("## Journal trust");
+  expect(md).toContain("- no session-attributed findings to verify");
+});
+
+test("renderReport: empty journal keeps the empty-state report with no trust section", () => {
+  const dir = freshDir("shepherd-jt-reempty-");
+  const md = renderReport(dir);
+  expect(md).toContain("No findings recorded yet");
+  expect(md).not.toContain("## Journal trust");
+});
+
+test("writeReport: the written report carries the trust section", () => {
+  const dir = freshDir("shepherd-jt-wr-");
+  writeSessionLog(dir, "sess-wr", [evt({ type: "turn.end", status: "guard-stop", reason: "gate failed", at: "2026-12-12T00:00:00.000Z" })]);
+  recordFinding(dir, { source: "telemetry", kind: "bug", component: "engine", summary: "turn ended: guard-stop", evidence: "session sess-wr; status guard-stop; reason gate failed; at 2026-12-12T00:00:00.000Z", sessionId: "sess-wr", at: "2026-12-12T00:00:00.000Z" });
+  const md = writeReport(dir);
+  expect(md).toContain("## Journal trust");
+  expect(readFileSync(reportFile(dir), "utf8")).toBe(md);
+});
+
+test("learn help documents the audit subcommand verbatim", async () => {
+  const help = await runCli(["help"]);
+  expect(help.exitCode).toBe(EXIT_CONFIG_ERROR);
+  expect(help.stderr).toContain("[collect|audit|list|search|record|resolve|procedure]");
+  expect(help.stderr).toContain("audit: cross-check every finding");
+  // Verbatim coverage of every changed help-prose line, so a mutation of
+  // any single line in the block fails the suite.
+  expect(help.stderr).toContain("against the session logs it claims — flag entries");
+  expect(help.stderr).toContain("whose support is absent (contradicted) or whose");
+  expect(help.stderr).toContain("log is missing (unverifiable); informational,");
+  expect(help.stderr).toContain("exit 0. list: open groups (--all includes");
+  // The pre-existing asserted phrases must survive the help-line edit.
+  expect(help.stderr).toContain("(record_finding), and manual records");
+  expect(help.stderr).toContain("procedure <record|list|search>");
 });
