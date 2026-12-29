@@ -296,6 +296,48 @@ test("grep never follows symlinked directories", async () => {
   rmSync(join(root, "leakdir"), { force: true });
 });
 
+// ── Explicit targeting of skipped directories (LF-a1cfec92aa05) ─────────
+
+test("glob and grep reach skipped directories when the pattern explicitly targets them", async () => {
+  mkdirSync(join(root, ".shepherd/docs"), { recursive: true });
+  await writeFile(join(root, ".shepherd/docs/PRD.md"), "# PRD\nconst target = 5;\n");
+  await writeFile(join(root, ".shepherd/notes.md"), "const target = 7;\n");
+  await writeFile(join(root, ".shepherd/code.ts"), "const target = 9;\n");
+
+  // A literal segment naming .shepherd unlocks the walk into it.
+  const docs = await get("glob").execute({ pattern: ".shepherd/docs/*", path: null });
+  expect(docs.isError).toBeUndefined();
+  expect(docs.content).toBe(".shepherd/docs/PRD.md");
+
+  // Scoped paths keep working — the walk starts inside the directory.
+  const scoped = await get("glob").execute({ pattern: "*", path: ".shepherd/docs" });
+  expect(scoped.content).toBe(".shepherd/docs/PRD.md");
+
+  // Generic scans stay quiet: the skipped directory is never walked.
+  const quiet = await get("glob").execute({ pattern: "**/*.ts", path: null });
+  expect(quiet.content).not.toContain(".shepherd");
+
+  // Grep's glob filter unlocks the same way; the filter still selects files.
+  const hit = await get("grep").execute({ pattern: "target", path: null, glob: ".shepherd/*.md", ignore_case: null, output_mode: null, max_results: null });
+  expect(hit.isError).toBeUndefined();
+  expect(hit.content).toBe(".shepherd/notes.md:1:const target = 7;");
+
+  // Unfiltered grep stays quiet about .shepherd.
+  const unfiltered = await get("grep").execute({ pattern: "target", path: null, glob: null, ignore_case: null, output_mode: null, max_results: null });
+  expect(unfiltered.content).not.toContain(".shepherd");
+
+  rmSync(join(root, ".shepherd"), { recursive: true, force: true });
+});
+
+test("glob and grep descriptions disclose the skip set and the explicit-targeting exception", () => {
+  const globDesc = get("glob").definition.description;
+  expect(globDesc).toContain(".shepherd");
+  expect(globDesc).toContain("explicitly targets");
+  const grepDesc = get("grep").definition.description;
+  expect(grepDesc).toContain(".shepherd");
+  expect(grepDesc).toContain("explicitly targets");
+});
+
 // ── Definitions ─────────────────────────────────────────────────────────
 
 test("all tool definitions are strict schemas", () => {

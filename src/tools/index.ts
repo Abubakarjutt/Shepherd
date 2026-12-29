@@ -206,7 +206,9 @@ function intOrNull(rec: Record<string, unknown>, key: string): number | null {
 
 // ── Workspace scan (glob/grep) ─────────────────────────────────
 
-/** Directories never scanned — dependency/VCS/build noise dominates results. */
+/** Directories never scanned by default — dependency/VCS/build noise dominates
+ *  results. A pattern that explicitly names one as a literal path segment
+ *  unlocks it for that search (see explicitScanTargets). */
 const SCAN_SKIP_DIRS = new Set(["node_modules", ".git", "dist", "build", "coverage", ".shepherd"]);
 /** Hard cap on files examined per search — keeps scans bounded on huge trees. */
 const MAX_SCAN_FILES = 5_000;
@@ -218,11 +220,26 @@ const MAX_GREP_LINE_CHARS = 500;
 const GREP_SCAN_DEADLINE_MS = 30_000;
 
 /**
+ * The literal path segments of a glob pattern that name a skipped directory —
+ * an explicit target unlocks that directory name for the walk (learning
+ * finding LF-a1cfec92aa05: ".shepherd/docs/*" must reach .shepherd/docs).
+ * Segments carrying glob metacharacters (* ? [ ] {) never count as explicit.
+ */
+function explicitScanTargets(pattern: string): Set<string> {
+  const allowed = new Set<string>();
+  for (const seg of pattern.split("/")) {
+    if (seg !== "" && !/[*?[\]{}]/.test(seg) && SCAN_SKIP_DIRS.has(seg)) allowed.add(seg);
+  }
+  return allowed;
+}
+
+/**
  * Depth-first file list under `base`. Symlinked entries are skipped entirely
  * (escape + cycle risk — the same rule path confinement enforces), plus the
- * noise directories above. Order is not guaranteed; callers sort.
+ * noise directories above — unless `allowed` explicitly targets them. Order
+ * is not guaranteed; callers sort.
  */
-function walkWorkspaceFiles(base: string): string[] {
+function walkWorkspaceFiles(base: string, allowed: ReadonlySet<string>): string[] {
   const files: string[] = [];
   const stack: string[] = [base];
   while (stack.length > 0 && files.length < MAX_SCAN_FILES) {
@@ -238,7 +255,7 @@ function walkWorkspaceFiles(base: string): string[] {
       if (entry.isSymbolicLink()) continue;
       const full = join(dir, entry.name);
       if (entry.isDirectory()) {
-        if (!SCAN_SKIP_DIRS.has(entry.name)) stack.push(full);
+        if (!SCAN_SKIP_DIRS.has(entry.name) || allowed.has(entry.name)) stack.push(full);
       } else if (entry.isFile()) {
         files.push(full);
         if (files.length >= MAX_SCAN_FILES) break;
@@ -769,7 +786,7 @@ function globTool(root: string): ToolExecutor {
     definition: {
       name: "glob",
       description:
-        "List workspace files matching a glob pattern (e.g. \"**/*.ts\", \"src/*.md\"). Patterns match paths relative to the search directory: * and ? do not cross /, ** crosses any number of directories. Prefer this over run_command for locating files. node_modules, .git, dist, build, coverage are never scanned; symlinks are never followed.",
+        "List workspace files matching a glob pattern (e.g. \"**/*.ts\", \"src/*.md\"). Patterns match paths relative to the search directory: * and ? do not cross /, ** crosses any number of directories. Prefer this over run_command for locating files. node_modules, .git, dist, build, coverage, .shepherd are not scanned unless the pattern explicitly targets inside them — a literal path segment naming one, e.g. \".shepherd/docs/*\", unlocks it; symlinks are never followed.",
       strict: true,
       input_schema: {
         type: "object",
@@ -828,7 +845,7 @@ function globTool(root: string): ToolExecutor {
         const relFromRoot = relative(realRoot, base);
         if (glob.match(relFromRoot) || glob.match(basename(base))) matches.push(relFromRoot);
       } else {
-        const scanned = walkWorkspaceFiles(base);
+        const scanned = walkWorkspaceFiles(base, explicitScanTargets(pattern));
         scanCapped = scanned.length >= MAX_SCAN_FILES;
         for (const abs of scanned) {
           if (glob.match(relative(base, abs))) matches.push(relative(realRoot, abs));
@@ -874,7 +891,7 @@ function grepTool(root: string, index: CodeIndex): ToolExecutor {
     definition: {
       name: "grep",
       description:
-        "Search workspace file contents for a regular expression (JS syntax). output_mode: content (default — path:line:match lines), files_with_matches (matching file list), count (matching lines per file). group_by_symbol groups content matches under their enclosing symbol (function/class/method) from the code index — much cheaper to read than flat path:line output; the index builds lazily on first grouped search. The glob filter limits which files are searched: \"*.ts\" matches basenames at any depth; a pattern containing / matches paths relative to the search directory. Prefer this over run_command for searching contents. Binary files, files over 1MB, node_modules, .git, dist, build, coverage are skipped; symlinks are never followed.",
+        "Search workspace file contents for a regular expression (JS syntax). output_mode: content (default — path:line:match lines), files_with_matches (matching file list), count (matching lines per file). group_by_symbol groups content matches under their enclosing symbol (function/class/method) from the code index — much cheaper to read than flat path:line output; the index builds lazily on first grouped search. The glob filter limits which files are searched: \"*.ts\" matches basenames at any depth; a pattern containing / matches paths relative to the search directory. Prefer this over run_command for searching contents. Binary files, files over 1MB, node_modules, .git, dist, build, coverage, .shepherd are skipped unless the glob filter explicitly targets inside them (e.g. \".shepherd/*.md\"); symlinks are never followed.",
       strict: true,
       input_schema: {
         type: "object",
@@ -978,7 +995,7 @@ function grepTool(root: string, index: CodeIndex): ToolExecutor {
         return globPattern.includes("/") ? filter.match(relative(target, abs)) : filter.match(basename(abs));
       };
 
-      const files = (st.isFile() ? [target] : walkWorkspaceFiles(target)).sort();
+      const files = (st.isFile() ? [target] : walkWorkspaceFiles(target, explicitScanTargets(globPattern))).sort();
       const scanCapped = !st.isFile() && files.length >= MAX_SCAN_FILES;
       const hits: string[] = [];
       const groupedHits: GrepHit[] = []; // structured hits when grouping by symbol
