@@ -475,6 +475,46 @@ test("learning-loop: open findings are injected into the system prompt as known 
   expect(system2).not.toContain("# Known harness issues");
 });
 
+test("learning-retrieval: lessons matching the task text ride in the turn system prompt", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "shepherd-chat-retrieve-"));
+  learningDirs.push(dir);
+  mkdirSync(learningsDir(dir), { recursive: true });
+  const basis = {
+    source: "user" as const,
+    kind: "bug" as const,
+    component: "gate",
+    summary: "gate mislabels skipped tests",
+    evidence: "seen in run X",
+    at: "2026-12-01T00:00:00.000Z",
+  };
+  // Record + resolve: the static known-issues injection carries OPEN groups
+  // only, so this resolved lesson can reach a turn only through retrieval.
+  const resolve = {
+    event: "resolve",
+    id: findingId(basis),
+    at: "2026-12-02T00:00:00.000Z",
+    outcome: "resolved",
+    note: "fixed by the label patch",
+  };
+  writeFileSync(journalFile(dir), `${JSON.stringify({ event: "record", id: findingId(basis), ...basis })}\n${JSON.stringify(resolve)}\n`);
+  const provider = new MockProvider();
+  provider.enqueue(mockMessage());
+  provider.enqueue(mockMessage());
+  const session = makeSession(provider, { cwd: dir });
+  await session.send("the gate mislabels skipped tests");
+  const system = provider.stepCalls[0]?.system ?? "";
+  expect(system).toContain("# Lessons from past runs (retrieved for this task)");
+  expect(system).toContain("[resolved · bug · gate]");
+  expect(system).toContain("fixed by the label patch");
+  // The section rides the turn's system prompt — never message history.
+  expect(JSON.stringify(session.messages)).not.toContain("Lessons from past runs");
+  // A turn whose text matches nothing retrieves nothing.
+  await session.send("quantum chromodynamics lattice gauge theory");
+  const system2 = provider.stepCalls[1]?.system ?? "";
+  expect(system2).not.toContain("# Lessons from past runs");
+  expect(system2).not.toContain("# Known harness issues");
+});
+
 test("compaction: past the threshold the history is replaced by one summary message", async () => {
   const events: SessionEvent[] = [];
   const provider = new MockProvider();

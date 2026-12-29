@@ -53,7 +53,7 @@ import type { AgentTurnOptions, AgentTurnResult } from "../loop/step";
 import { appendFeedback } from "../loop/history";
 import { createTaskTool } from "../loop/task";
 import { loadPromotedPrinciples } from "../loop/retro";
-import { knownIssuesSection, recordFinding, telemetryFinding } from "../loop/learning";
+import { knownIssuesSection, recordFinding, retrievedLessonsSection, telemetryFinding } from "../loop/learning";
 import { loadMemory } from "./memory";
 import type { ToolHookConfig } from "../hooks/tools";
 import type { StopHookConfig } from "../hooks/stop";
@@ -822,7 +822,12 @@ export class ChatSession {
     const turnTools = planMode
       ? [...filterPlanModeTools(this.tools), ...(this.exitPlanTool !== undefined ? [this.exitPlanTool] : [])]
       : this.tools;
-    const turnSystem = planMode ? `${this.system}\n\n${PLAN_MODE_NOTE}` : this.system;
+    // learning-retrieval: bind journal lessons relevant to THIS turn's task
+    // text to the turn's system prompt — recomputed on every send, never
+    // persisted into message history (AEB-style experience binding).
+    const lessons = retrievedLessonsSection(this.cwd, expandedText);
+    const baseSystem = lessons === null ? this.system : `${this.system}\n\n${lessons}`;
+    const turnSystem = planMode ? `${baseSystem}\n\n${PLAN_MODE_NOTE}` : baseSystem;
     /** Build one runAgentTurn option set. permissionMode reads this.currentMode
      *  at BUILD time, so the execution re-issue picks up "default" after
      *  onPlanApproved flipped the mode. */
@@ -907,7 +912,7 @@ export class ChatSession {
           this.messages,
           `The user approved your plan — execute it now with the full toolset:\n\n${plan}\n\nBegin execution.`,
         );
-        result = await runAgentTurn(buildTurnOptions(this.system, this.tools, false));
+        result = await runAgentTurn(buildTurnOptions(baseSystem, this.tools, false));
       }
       // C11: turn-complete fires right before the return, for every terminal
       // status except "interrupted" — a user-steered interrupt means the user
