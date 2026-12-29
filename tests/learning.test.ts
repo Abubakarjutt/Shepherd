@@ -16,6 +16,8 @@ import { EXIT_CONFIG_ERROR } from "../src/gates/verdict";
 import {
   KNOWN_ISSUES_MAX_CHARS,
   KNOWN_ISSUES_MAX_GROUPS,
+  RETRIEVED_MAX_CHARS,
+  RETRIEVED_MAX_GROUPS,
   collectTelemetry,
   findingId,
   foldJournal,
@@ -27,6 +29,8 @@ import {
   renderReport,
   reportFile,
   resolveFinding,
+  retrieveFindings,
+  retrievedLessonsSection,
   sortGroups,
   telemetryFinding,
   writeReport,
@@ -670,4 +674,119 @@ test("learning CLI: unknown subcommand is a usage error; help names learn", asyn
   expect(help.exitCode).toBe(EXIT_CONFIG_ERROR);
   expect(help.stderr).toContain("shepherd learn");
   expect(help.stderr).toContain("(record_finding), and manual records");
+});
+
+// ── retrieval ───────────────────────────────────────────────────────────
+
+test("learning: retrieveFindings ranks overlap, scores evidence and notes, never throws", () => {
+  const dir = freshDir("shepherd-learn-retrieve-rank-");
+  const glob = { source: "model" as const, kind: "bug" as const, component: "glob", summary: "glob dot-prefix patterns skipped directories", evidence: "dogfood run missed hidden dirs", at: "2026-12-20T00:00:00.000Z" };
+  const gate = { source: "model" as const, kind: "shortcoming" as const, component: "gate", summary: "gate mislabels skipped tests", evidence: "seen in run X", at: "2026-12-19T00:00:00.000Z" };
+  recordFinding(dir, glob);
+  recordFinding(dir, gate);
+  // glob scores 4 (glob, patterns, skipped, directories), gate scores 1 (skipped).
+  const hits = retrieveFindings(dir, "glob patterns skipped directories");
+  expect(hits).toHaveLength(2);
+  expect(hits[0]?.group.component).toBe("glob");
+  expect(hits[0]?.score).toBe(4);
+  expect(hits[1]?.group.component).toBe("gate");
+  expect(hits[1]?.score).toBe(1);
+  // Stopwords carry no signal: an all-stopword query retrieves nothing.
+  expect(retrieveFindings(dir, "the and for with")).toEqual([]);
+  // Empty query, missing journal, malformed-only journal → [] without throwing.
+  expect(retrieveFindings(dir, "")).toEqual([]);
+  const emptyDir = freshDir("shepherd-learn-retrieve-empty-");
+  expect(retrieveFindings(emptyDir, "glob patterns")).toEqual([]);
+  const brokenDir = freshDir("shepherd-learn-retrieve-broken-");
+  writeJournal(brokenDir, ["{ broken", "not json"]);
+  expect(retrieveFindings(brokenDir, "anything here")).toEqual([]);
+  // Evidence and resolve notes are scored alongside component and summary.
+  const notesDir = freshDir("shepherd-learn-retrieve-notes-");
+  const basis = { source: "model" as const, kind: "bug" as const, component: "chat", summary: "turn timeout miscounts waiting", evidence: "idle turns counted as work", at: "2026-12-01T00:00:00.000Z" };
+  recordFinding(notesDir, basis);
+  resolveFinding(notesDir, findingId(basis), "waits now excluded from the timeout budget");
+  // waiting = summary-only; excluded + budget = note-only → score 3.
+  expect(retrieveFindings(notesDir, "waiting excluded budget")[0]?.score).toBe(3);
+  // idle + turns = evidence-only → score 2.
+  expect(retrieveFindings(notesDir, "idle turns")[0]?.score).toBe(2);
+});
+
+test("learning: retrieveFindings caps at RETRIEVED_MAX_GROUPS, ties break by lastSeen then identity", () => {
+  const dir = freshDir("shepherd-learn-retrieve-cap-");
+  for (let i = 0; i < 5; i++) {
+    recordFinding(dir, { source: "model" as const, kind: "bug" as const, component: `comp${i}`, summary: `retrieval issue ${i}`, evidence: "e", at: "2026-12-01T00:00:00.000Z" });
+  }
+  recordFinding(dir, { source: "model" as const, kind: "bug" as const, component: "recent", summary: "retrieval issue newer", evidence: "e", at: "2026-12-05T00:00:00.000Z" });
+  // All six share the token "retrieval" (score 1): newest lastSeen ranks first,
+  // equal lastSeen breaks by identity ascending, and the cap holds at 3.
+  const hits = retrieveFindings(dir, "retrieval");
+  expect(hits).toHaveLength(RETRIEVED_MAX_GROUPS);
+  expect(hits.every((h) => h.score === 1)).toBe(true);
+  expect(hits.map((h) => h.group.component)).toEqual(["recent", "comp0", "comp1"]);
+});
+
+test("learning: retrievedLessonsSection renders tags and notes, skips known-issues identities", () => {
+  const basis = { source: "model" as const, kind: "bug" as const, component: "gate", summary: "gate mislabels skipped tests", evidence: "seen in run X", at: "2026-12-01T00:00:00.000Z" };
+  // Resolved finding matching the query → header, state tag, resolve note.
+  const dir1 = freshDir("shepherd-learn-section-resolved-");
+  recordFinding(dir1, basis);
+  resolveFinding(dir1, findingId(basis), "fixed by the label patch");
+  const section = retrievedLessonsSection(dir1, "gate mislabels skipped tests");
+  expect(section).not.toBeNull();
+  expect(section).toContain("# Lessons from past runs (retrieved for this task)");
+  expect(section).toContain("[resolved · bug · gate]");
+  expect(section).toContain("gate mislabels skipped tests");
+  expect(section).toContain("fixed by the label patch");
+  expect((section ?? "").length).toBeLessThanOrEqual(RETRIEVED_MAX_CHARS);
+  // The same finding while OPEN is carried by the static injection → skipped → null.
+  const dir2 = freshDir("shepherd-learn-section-open-");
+  recordFinding(dir2, basis);
+  expect(retrievedLessonsSection(dir2, "gate mislabels skipped tests")).toBeNull();
+  // An open group OUTSIDE the top KNOWN_ISSUES_MAX_GROUPS is not covered → rendered.
+  const dir3 = freshDir("shepherd-learn-section-rank-");
+  for (let i = 0; i < KNOWN_ISSUES_MAX_GROUPS; i++) {
+    recordFinding(dir3, { source: "model" as const, kind: "bug" as const, component: `filler${i}`, summary: `filler issue ${i}`, evidence: "e", at: "2026-12-02T00:00:00.000Z" });
+  }
+  recordFinding(dir3, basis); // older lastSeen → sixth open group, outside the top five
+  const section3 = retrievedLessonsSection(dir3, "gate mislabels skipped tests");
+  expect(section3).not.toBeNull();
+  expect(section3).toContain("[open · bug · gate]");
+  // Char budget binds: long notes truncate with the tail line, total stays within budget.
+  const dir4 = freshDir("shepherd-learn-section-chars-");
+  for (let i = 0; i < 3; i++) {
+    const b = { source: "model" as const, kind: "bug" as const, component: "chat", summary: `retrieval issue ${i}`, evidence: "e", at: "2026-12-01T00:00:00.000Z" };
+    recordFinding(dir4, b);
+    resolveFinding(dir4, findingId(b), "x".repeat(200));
+  }
+  const section4 = retrievedLessonsSection(dir4, "retrieval");
+  expect(section4).not.toBeNull();
+  const lines4 = section4?.split("\n").filter((l) => l.startsWith("- [")) ?? [];
+  expect(lines4.length).toBeLessThan(RETRIEVED_MAX_GROUPS);
+  expect(section4).toContain("… more relevant findings");
+  expect((section4 ?? "").length).toBeLessThanOrEqual(RETRIEVED_MAX_CHARS);
+  // Empty query, missing journal, malformed-only journal → null, never throws.
+  expect(retrievedLessonsSection(dir1, "")).toBeNull();
+  const emptyDir = freshDir("shepherd-learn-section-empty-");
+  expect(retrievedLessonsSection(emptyDir, "gate tests")).toBeNull();
+  const brokenDir = freshDir("shepherd-learn-section-broken-");
+  writeJournal(brokenDir, ["{ broken"]);
+  expect(retrievedLessonsSection(brokenDir, "gate tests")).toBeNull();
+});
+
+test("learning CLI: search ranks matches, reports misses, validates the query", async () => {
+  const dir = freshDir("shepherd-learn-cli-search-");
+  const basis = { source: "model" as const, kind: "bug" as const, component: "glob", summary: "glob dot-prefix patterns skipped directories", evidence: "dogfood run", at: "2026-12-20T00:00:00.000Z" };
+  recordFinding(dir, basis);
+  resolveFinding(dir, findingId(basis), "fixed by glob-dot-prefix");
+  const hit = await runCli(["learn", "search", "glob patterns skipped", "--cwd", dir]);
+  expect(hit.exitCode).toBe(0);
+  expect(hit.stdout).toContain("glob dot-prefix patterns skipped directories");
+  expect(hit.stdout).toContain("resolved · bug · glob");
+  expect(hit.stdout).toContain("fixed by glob-dot-prefix");
+  const miss = await runCli(["learn", "search", "quantum chromodynamics", "--cwd", dir]);
+  expect(miss.exitCode).toBe(0);
+  expect(miss.stdout).toContain("no findings match");
+  const noQuery = await runCli(["learn", "search", "--cwd", dir]);
+  expect(noQuery.exitCode).toBe(EXIT_CONFIG_ERROR);
+  expect(noQuery.stderr).toContain("usage: shepherd learn search");
 });

@@ -65,7 +65,7 @@ import { runHooks } from "./hooks/engine";
 import { CodeIndex } from "./index/store";
 import { routeFixVerdict, runFixLoop } from "./loop/fixLoop";
 import { runRetro, meditateRetros, pruneMeditateDebt, applySkillProposals } from "./loop/retro";
-import { collectTelemetry, foldJournal, formatGroupLine, readJournal, recordFinding, resolveFinding, writeReport } from "./loop/learning";
+import { collectTelemetry, foldJournal, formatGroupLine, readJournal, recordFinding, resolveFinding, retrieveFindings, writeReport } from "./loop/learning";
 import { loadPermissionRules } from "./permissions/store";
 import { ProviderError, ProviderResolutionError, providerModels, resolveProvider, resolveProviderEntry, withServedWindow } from "./providers";
 import { login as chatgptLogin, logout as chatgptLogout } from "./providers/chatgpt";
@@ -240,7 +240,7 @@ Usage:
                              are validated, deduped, and appended to
                              .shepherd/skills/ with provenance; human invocation
                              is the approval; exit 1 on rejected proposals.
-  shepherd learn    [collect|list|record|resolve]
+  shepherd learn    [collect|list|search|record|resolve]
                              the harness learning loop: record, resolve, and
                              report the harness's OWN shortcomings — turn-
                              defect telemetry, model-recorded findings
@@ -251,7 +251,9 @@ Usage:
                              watch showing which fixes did not stick. collect:
                              backfill telemetry from .shepherd/sessions/
                              (idempotent). list: open groups (--all includes
-                             resolved). record/resolve: manual lifecycle —
+                             resolved). search: rank journal groups by token
+                             overlap against a task query — the retrieval chat
+                             turns receive. record/resolve: manual lifecycle —
                              resolving an unknown or already-resolved id is a
                              usage error. Exit 0 · 3 usage error.
   shepherd ablate   [path] [--apply]
@@ -2118,6 +2120,23 @@ async function cmdLearn(opts: CliOptions): Promise<void> {
     for (const group of shown) console.log(formatGroupLine(group));
     return;
   }
+  if (sub === "search") {
+    const query = opts.positional?.[1];
+    if (query === undefined || query.trim() === "") {
+      log("usage: shepherd learn search <query> [--cwd <path>]");
+      process.exit(EXIT_CONFIG_ERROR);
+    }
+    const hits = retrieveFindings(cwd, query.trim());
+    if (hits.length === 0) {
+      console.log(`no findings match "${query.trim()}"`);
+      return;
+    }
+    for (const hit of hits) {
+      console.log(`${String(hit.score)} · ${formatGroupLine(hit.group)}`);
+      for (const r of hit.group.resolutions) console.log(`   ${r.outcome}: ${r.note}`);
+    }
+    return;
+  }
   if (sub === "record") {
     const kind = opts.kind;
     const component = opts.component;
@@ -2174,7 +2193,7 @@ async function cmdLearn(opts: CliOptions): Promise<void> {
     console.log(`resolved ${id} (${result.resolve.outcome}) — ${result.resolve.note}`);
     return;
   }
-  log("usage: shepherd learn [collect|list|record|resolve] [--cwd <path>]");
+  log("usage: shepherd learn [collect|list|search|record|resolve] [--cwd <path>]");
   process.exit(EXIT_CONFIG_ERROR);
 }
 

@@ -559,3 +559,138 @@ export function knownIssuesSection(cwd: string): string | null {
     return null;
   }
 }
+
+export const RETRIEVED_MAX_GROUPS = 3;
+export const RETRIEVED_MAX_CHARS = 800;
+
+/**
+ * Fixed stopword list for retrieval scoring — function words carry no task
+ * signal. Tokens under 3 chars are dropped by length before this list is
+ * consulted, so it only carries words of 3+ chars. Domain words like "run",
+ * "fix", "test", "seen" deliberately stay retrievable.
+ */
+const RETRIEVED_STOPWORDS = new Set<string>([
+  "also", "about", "after", "again", "all", "and", "any", "are", "because", "been", "before",
+  "being", "both", "but", "cannot", "could", "does", "doing", "down", "each", "even", "ever",
+  "every", "few", "for", "from", "further", "get", "got", "give", "have", "her", "here", "him",
+  "his", "into", "its", "just", "like", "make", "made", "might", "more", "most", "must", "need",
+  "not", "once", "only", "our", "other", "out", "over", "please", "same", "she", "should",
+  "some", "such", "take", "than", "that", "the", "their", "them", "then", "there", "these",
+  "they", "this", "those", "through", "too", "took", "under", "until", "very", "want", "was",
+  "were", "what", "when", "where", "which", "will", "with", "would", "your",
+]);
+
+/** Retrieval tokens: lowercase, split on non-alphanumerics, drop short tokens and stopwords. */
+function tokenize(text: string): string[] {
+  return text
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((t) => t.length >= 3 && !RETRIEVED_STOPWORDS.has(t));
+}
+
+export interface RetrievedFinding {
+  group: FindingGroup;
+  /** Distinct query tokens the group's text carries. */
+  score: number;
+}
+
+/**
+ * Score folded groups against the query: distinct token overlap across the
+ * group's component, summary, occurrence evidence and resolve notes. Score
+ * >= 1 keeps; rank by score desc, lastSeen desc, identity asc; cap at
+ * RETRIEVED_MAX_GROUPS. Pure — no I/O, no model calls.
+ */
+function scoreGroups(groups: FindingGroup[], query: string): RetrievedFinding[] {
+  const queryTokens = new Set(tokenize(query));
+  if (queryTokens.size === 0) return [];
+  const hits: RetrievedFinding[] = [];
+  for (const group of groups) {
+    const groupTokens = new Set(
+      tokenize(
+        [
+          group.component,
+          group.summary,
+          ...group.occurrences.map((o) => o.evidence),
+          ...group.resolutions.map((r) => r.note),
+        ].join(" "),
+      ),
+    );
+    let score = 0;
+    for (const t of queryTokens) {
+      if (groupTokens.has(t)) score++;
+    }
+    if (score >= 1) hits.push({ group, score });
+  }
+  hits.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    if (a.group.lastSeen !== b.group.lastSeen) return a.group.lastSeen > b.group.lastSeen ? -1 : 1;
+    return a.group.identity < b.group.identity ? -1 : a.group.identity > b.group.identity ? 1 : 0;
+  });
+  return hits.slice(0, RETRIEVED_MAX_GROUPS);
+}
+
+/**
+ * learning-retrieval R1: deterministic token-overlap retrieval over the
+ * journal — the groups whose text matches the query, ranked, capped. Never
+ * throws; an empty query, a missing journal or a malformed-only journal
+ * retrieve nothing. No model calls anywhere in this module.
+ */
+export function retrieveFindings(cwd: string, query: string): RetrievedFinding[] {
+  try {
+    return scoreGroups(foldJournal(readJournal(cwd)), query);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * learning-retrieval R2: the per-turn lessons section — retrieved groups
+ * rendered for the turn's system prompt, skipping identities the static
+ * known-issues injection already carries (top KNOWN_ISSUES_MAX_GROUPS open
+ * groups) so the prompt holds each finding once. Resolved and wontfix notes
+ * ride along — they are what fixed the issue. Never throws; nothing
+ * retrieved injects nothing.
+ */
+export function retrievedLessonsSection(cwd: string, query: string): string | null {
+  try {
+    if (tokenize(query).length === 0) return null;
+    const groups = foldJournal(readJournal(cwd));
+    const covered = new Set(
+      groups
+        .filter((g) => g.state === "open")
+        .slice(0, KNOWN_ISSUES_MAX_GROUPS)
+        .map((g) => g.identity),
+    );
+    const hits = scoreGroups(groups, query).filter((h) => !covered.has(h.group.identity));
+    if (hits.length === 0) return null;
+    const header = [
+      "# Lessons from past runs (retrieved for this task)",
+      "",
+      "The findings journal holds past incidents relevant to this task — apply them; resolved entries carry what fixed the issue:",
+      "",
+    ];
+    const body: string[] = [];
+    let length = header.join("\n").length;
+    let truncated = false;
+    for (const hit of hits) {
+      const group = hit.group;
+      const count = String(group.occurrences.length);
+      const notes = group.resolutions.map((r) => `"${r.note}"`).join("; ");
+      const line = `- [${group.state} · ${group.kind} · ${group.component}] ${group.summary} (${count} occurrence${count === "1" ? "" : "s"})${notes === "" ? "" : ` — ${notes}`}`;
+      if (length + line.length + 1 > RETRIEVED_MAX_CHARS) {
+        truncated = true;
+        break;
+      }
+      body.push(line);
+      length += line.length + 1;
+    }
+    if (truncated) {
+      const note = "- … more relevant findings — run `shepherd learn search`";
+      if (length + note.length + 1 <= RETRIEVED_MAX_CHARS) body.push(note);
+    }
+    if (body.length === 0) return null;
+    return [...header, ...body].join("\n");
+  } catch {
+    return null;
+  }
+}
