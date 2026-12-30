@@ -159,6 +159,20 @@ export async function testProofStage(opts: TestProofOptions): Promise<Evidence> 
   const excused = exemption(opts.cwd, opts.approvedSpec, "untested code");
   const blocks = all.filter((t) => !excused(t.file));
 
+  // Joint success (TestPrism 2026): a break proves a block only against a
+  // green baseline — the suite must pass on the real code and fail on each
+  // mutant. The pipeline runs this stage only once the tests stage passed,
+  // but the stage keeps its own baseline so the contract holds for every caller.
+  let baselineState = "skipped";
+  if (blocks.length > 0) {
+    const baseline = await runCommand(opts.command, { sandbox: opts.sandbox, timeoutMs: opts.timeoutMs, cwd: opts.cwd });
+    if (!baseline.ok) return done("error", { reason: baseline.error });
+    if (baseline.timedOut || baseline.exitCode !== 0) {
+      return done("error", { baseline: "fail", reason: "the suite is not green on the real code — mutation proof needs joint success: tests pass on the real code and fail on each mutant" });
+    }
+    baselineState = "pass";
+  }
+
   let budget = opts.maxMutants ?? DEFAULT_MAX_MUTANTS;
   const proven = new Set<Block>();
   const survived = new Map<Block, number[]>();
@@ -194,7 +208,7 @@ export async function testProofStage(opts: TestProofOptions): Promise<Evidence> 
         ? `${t.file}:${String(t.start)} (not checked: over the mutant limit)`
         : `${t.file}:${String(t.start)} (broke line ${lines.join(", ")}; tests still passed)`;
     });
-  const details = { provenCount: proven.size, unprovenCount: unproven.length, unproven: unproven.slice(0, 20) };
+  const details = { provenCount: proven.size, unprovenCount: unproven.length, unproven: unproven.slice(0, 20), baseline: baselineState };
   if (unproven.length === 0) return done("pass", details);
   const reason =
     `the tests do not prove ${String(unproven.length)} changed block(s) — add a test that fails when they break, ` +
