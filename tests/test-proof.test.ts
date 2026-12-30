@@ -13,6 +13,10 @@ const SOURCE = "export function add(a: number, b: number): number {\n  return a 
 const HONEST = 'import { expect, test } from "bun:test";\nimport { add } from "../src/math";\ntest("adds", () => expect(add(2, 3)).toBe(5));\n';
 /** Never touches the code it claims to test. */
 const FAKE = 'import { expect, test } from "bun:test";\nconst add = (a: number, b: number) => a + b;\ntest("adds", () => expect(add(2, 3)).toBe(5));\n';
+/** A suite that fails on the real code — the baseline is red. */
+const WRONG = 'import { expect, test } from "bun:test";\nimport { add } from "../src/math";\ntest("adds", () => expect(add(2, 3)).toBe(6));\n';
+/** A suite that never finishes — the baseline hangs. */
+const HANGS = 'import { test } from "bun:test";\ntest("hangs", async () => {\n  await new Promise((resolve) => setTimeout(resolve, 30_000));\n});\n';
 
 /** A repo whose branch adds src/math.ts together with `suite`. */
 async function prove(suite: string, spec?: Spec, source = SOURCE, maxMutants?: number) {
@@ -44,6 +48,36 @@ async function prove(suite: string, spec?: Spec, source = SOURCE, maxMutants?: n
   });
   const restored = readFileSync(join(dir, "src/math.ts"), "utf8") === source;
   return { status: ev.status, restored, ...(maxMutants !== undefined ? { reason: String(ev.details?.["reason"]) } : {}) };
+}
+
+/** The prove() fixture again, but returning the stage's baseline details. */
+async function proveBaseline(suite: string, source = SOURCE, timeoutMs = 60_000) {
+  const dir = mkdtempSync(join(tmpdir(), "tpb-"));
+  const put = (file: string, text: string): void => {
+    mkdirSync(dirname(join(dir, file)), { recursive: true });
+    writeFileSync(join(dir, file), text);
+  };
+  const git = (...args: string[]): void => {
+    Bun.spawnSync(["git", "-c", "user.email=t@t", "-c", "user.name=t", ...args], { cwd: dir });
+  };
+  put("README.md", "x\n");
+  git("init", "-q", "-b", "main");
+  git("add", "-A");
+  git("commit", "-qm", "base");
+  git("checkout", "-qb", "work");
+  put("src/math.ts", source);
+  put("tests/math.test.ts", suite);
+  git("add", "-A");
+  git("commit", "-qm", "work");
+  const ev = await testProofStage({
+    cwd: dir,
+    baseRef: "main",
+    command: "bun test",
+    sandbox: { mode: "local" },
+    timeoutMs,
+  });
+  const restored = readFileSync(join(dir, "src/math.ts"), "utf8") === source;
+  return { status: ev.status, restored, baseline: ev.details?.["baseline"], reason: String(ev.details?.["reason"]) };
 }
 
 describe("test proof", () => {
@@ -87,6 +121,36 @@ describe("test proof", () => {
     expect(mutate("  return total;")).toBe("  return undefined as never;");
     expect(mutate('  log("a === b"); // x && y')).toBeUndefined();
     expect(mutate('import { a } from "b";')).toBeUndefined();
+  });
+});
+
+describe("joint success baseline", () => {
+  test("a red baseline errors before any mutant is attempted", async () => {
+    const result = await proveBaseline(WRONG);
+    expect(result.status).toBe("error");
+    expect(result.restored).toBe(true);
+    expect(result.baseline).toBe("fail");
+    expect(result.reason).toContain("joint success");
+  });
+
+  test("a hung baseline errors before any mutant", async () => {
+    const result = await proveBaseline(HANGS, SOURCE, 400);
+    expect(result.status).toBe("error");
+    expect(result.baseline).toBe("fail");
+    expect(result.reason).toContain("joint success");
+  });
+
+  test("a green baseline proceeds and still proves a caught break", async () => {
+    const result = await proveBaseline(HONEST);
+    expect(result.status).toBe("pass");
+    expect(result.restored).toBe(true);
+    expect(result.baseline).toBe("pass");
+  });
+
+  test("a diff with no blocks skips the baseline", async () => {
+    const result = await proveBaseline(HONEST, "// nothing here\n");
+    expect(result.status).toBe("pass");
+    expect(result.baseline).toBe("skipped");
   });
 });
 

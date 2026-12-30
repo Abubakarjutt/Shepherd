@@ -658,7 +658,10 @@ that stubs the code under test, or tests written inside source files. Turn it of
 **Test proof (opt-in).** `gates.testProof.enabled: true` breaks changed source lines on purpose
 (`===` to `!==`, `true` to `false`, a dropped return value) and reruns the tests. A changed
 JavaScript, TypeScript or Python block (a run of changed lines, split at functions and classes)
-where no break is noticed ends `needs-human`. It costs one extra test run per changed block when
+where no break is noticed ends `needs-human`. A break only counts against a green baseline — the
+suite must pass on the real code and fail on each mutant (joint success, TestPrism 2026): a red
+or hung baseline errors before any mutant is attempted, and the baseline state rides in the
+stage's details. It costs one baseline run plus one extra test run per changed block when
 tests are good, up to `maxMutants` (default 24). One caught
 break proves a block is exercised, not every line of it. Declare code that has no tests with a
 base-spec requirement starting `Untested code:`.
