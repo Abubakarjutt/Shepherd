@@ -735,7 +735,9 @@ writes `.shepherd/learnings/REPORT.md`; `learn collect` backfills turn-defect te
 failed turns plus completed turns carrying a settle reason — from the session logs; `learn
 audit` cross-checks every finding against the session log it claims — entries whose support
 is absent (contradicted) or whose log is missing (unverifiable) are flagged, and the report
-carries the same trust summary; informational, exit 0; `learn list` shows open findings folded
+carries the same trust summary; informational, exit 0; `learn discover` mines the session logs
+for tool sequences recurring across two or more distinct sessions and records the top five as
+telemetry-sourced procedures; `learn list` shows open findings folded
 by recurrence; `learn search <query>` ranks journal groups
 by token overlap against task text; `learn record` and `learn resolve` drive the
 manual lifecycle; `learn procedure <record|list|search>` manages the procedural-memory
