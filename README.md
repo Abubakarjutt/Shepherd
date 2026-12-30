@@ -689,7 +689,7 @@ PRGate's spec semantics — and name it in the PR description as `Spec: <id>`. T
 extracts that line into `SHEPHERD_SPEC`; Shepherd loads the spec **from the base ref** when one
 is known (via `git show`), so a PR branch cannot tamper with the spec it is reviewed against.
 Amendments (`<id>.amend-1.md`, …) add or replace items in place; a bare `status: done` line
-closes the spec, and a closed spec no longer satisfies the spec requirement for code changes. A missing or unparseable spec errors the ingest stage → `needs-human`.
+closes the spec, and a closed spec no longer satisfies the spec requirement for code changes. A missing or unparseable spec errors the ingest stage → `needs-human`. The conformance stage also checks **coverage**: every mechanically checkable Expected place must be touched by the diff, and a place the diff never touched routes the run to `needs-human` naming it — closing the satisficing gap where an agent satisfies part of a spec and skips the rest.
 
 ## Docs-driven development
 
