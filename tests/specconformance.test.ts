@@ -120,9 +120,12 @@ test("conformance: a file the spec names in prose links (whole-token match)", ()
     ),
     [],
   );
-  const out = checkSpecConformance(spec, ["src/helper.ts"]);
+  // The prose-named file links; the two declared places are touched as well
+  // so coverage passes — helper.ts alone would miss both places.
+  const out = checkSpecConformance(spec, ["src/demo.ts", "src/thing.util.ts", "src/helper.ts"]);
   expect(out.status).toBe("pass");
-  expect(out.linked).toEqual(["src/helper.ts"]);
+  expect(out.missed).toEqual([]);
+  expect(out.linked).toEqual(["src/demo.ts", "src/thing.util.ts", "src/helper.ts"]);
 });
 
 test("conformance: word boundaries — a filename inside another name does not link, in either direction", () => {
@@ -186,7 +189,7 @@ test("conformance: a violation outranks unlinked files (fail, not error)", () =>
 });
 
 test("conformance: changelog links as a companion of a linked change, never alone", () => {
-  const together = checkSpecConformance(demoSpec(), ["src/demo.ts", "CHANGELOG.md"]);
+  const together = checkSpecConformance(demoSpec(), ["src/demo.ts", "src/thing.util.ts", "CHANGELOG.md"]);
   expect(together.status).toBe("pass");
   expect(together.linked).toContain("CHANGELOG.md");
   const alone = checkSpecConformance(demoSpec(), ["CHANGELOG.md"]);
@@ -207,6 +210,89 @@ test("conformance: no changed files passes vacuously", () => {
   expect(out.linked).toEqual([]);
   expect(out.unlinked).toEqual([]);
   expect(out.violations).toEqual([]);
+  expect(out.missed).toEqual([]); // coverage is skipped on an empty diff
+});
+
+test("conformance: a declared place the diff never touches lands in missed → error", () => {
+  const out = checkSpecConformance(demoSpec(), ["src/demo.ts"]);
+  expect(out.status).toBe("error");
+  expect(out.linked).toEqual(["src/demo.ts"]);
+  expect(out.unlinked).toEqual([]);
+  expect(out.missed).toEqual(["src/*.util.ts"]);
+});
+
+test("conformance: coverage judges every changed file; violations still outrank missed places", () => {
+  const out = checkSpecConformance(demoSpec(), ["src/legacy/auth.ts", "src/thing.util.ts"]);
+  expect(out.status).toBe("fail");
+  expect(out.violations).toEqual(["src/legacy/auth.ts"]);
+  expect(out.missed).toEqual(["src/demo.ts"]);
+});
+
+test("conformance: directory places are covered by prefix, other places by glob match", () => {
+  const mk = (places: string[]) =>
+    parseSpec(
+      "demo-spec",
+      bytes(`# Coverage
+
+## Goal
+Touch the declared places.
+
+## Requirements
+- R1: Document the feature.
+
+## Out of scope
+- none
+
+## Expected places
+${places.map((p) => `- ${p}`).join("\n")}
+
+## Acceptance checks
+- A1: ok.
+
+## Risks
+None.
+`),
+      [],
+    );
+  const covered = checkSpecConformance(mk(["docs/", "docs/readme.md"]), ["docs/readme.md"]);
+  expect(covered.status).toBe("pass");
+  expect(covered.missed).toEqual([]);
+  // A deeper file covers the directory place (prefix) but not the literal one.
+  const deep = checkSpecConformance(mk(["docs/", "docs/readme.md"]), ["docs/deep/readme.md"]);
+  expect(deep.missed).toEqual(["docs/readme.md"]);
+  expect(deep.status).toBe("error");
+});
+
+test("conformance: a prose-shaped place is left to ai-review, never counted missed", () => {
+  const spec = parseSpec(
+    "demo-spec",
+    bytes(`# Prose place
+
+## Goal
+Refactor the demo.
+
+## Requirements
+- R1: Keep the public interface.
+
+## Out of scope
+- none
+
+## Expected places
+- the legacy auth module
+- src/demo.ts
+
+## Acceptance checks
+- A1: ok.
+
+## Risks
+None.
+`),
+    [],
+  );
+  const out = checkSpecConformance(spec, ["src/demo.ts"]);
+  expect(out.missed).toEqual([]); // the prose place is skipped; src/demo.ts is covered
+  expect(out.status).toBe("pass");
+  expect(out.linked).toEqual(["src/demo.ts"]);
 });
 
 // ── Stage wrapper (git fixtures) ────────────────────────────────────────
@@ -266,11 +352,11 @@ test("stage: broken base ref → error fail-closed", async () => {
 });
 
 test("stage: linked change → pass with the link listed", async () => {
-  const { dir, baseSha } = await makeRepo(["src/demo.ts"]);
+  const { dir, baseSha } = await makeRepo(["src/demo.ts", "src/thing.util.ts"]);
   const ev = await specConformanceStage({ cwd: dir, spec: demoSpec(), baseRef: baseSha });
   expect(ev.status).toBe("pass");
   expect(ev.details?.linked).toContain("src/demo.ts");
-  expect(ev.details?.files).toBe(1);
+  expect(ev.details?.files).toBe(2);
 });
 
 test("stage: out-of-scope touch → fail with the violation listed", async () => {
@@ -291,8 +377,18 @@ test("stage: unlinked file → error listing it for a human", async () => {
   expect(ev.outputExcerpt).toContain("no mechanical link");
 });
 
-test("stage: harness rollout artifacts are excluded from the changed set", async () => {
+test("stage: a missed declared place → error naming it for a human", async () => {
   const { dir, baseSha } = await makeRepo(["src/demo.ts"]);
+  const ev = await specConformanceStage({ cwd: dir, spec: demoSpec(), baseRef: baseSha });
+  expect(ev.status).toBe("error");
+  expect(ev.details?.missed).toContain("src/*.util.ts");
+  expect(ev.details?.missedCount).toBe(1);
+  expect(JSON.stringify(ev.details?.reason)).toContain("are not touched by the diff");
+  expect(ev.outputExcerpt).toContain("src/*.util.ts");
+});
+
+test("stage: harness rollout artifacts are excluded from the changed set", async () => {
+  const { dir, baseSha } = await makeRepo(["src/demo.ts", "src/thing.util.ts"]);
   // A gate run writes its rollout inside cwd (.shepherd/runs/<runId>.jsonl).
   // Untracked in repos that do not gitignore .shepherd/, it would otherwise
   // pollute the changed set and force needs-human on every run.
@@ -300,14 +396,14 @@ test("stage: harness rollout artifacts are excluded from the changed set", async
   writeFileSync(join(dir, ".shepherd", "runs", "11111111-2222-3333-4444-555555555555.jsonl"), "{}\n");
   const ev = await specConformanceStage({ cwd: dir, spec: demoSpec(), baseRef: baseSha });
   expect(ev.status).toBe("pass");
-  expect(ev.details?.files).toBe(1);
+  expect(ev.details?.files).toBe(2);
   expect(ev.details?.linked).toContain("src/demo.ts");
 });
 
 // ── Pipeline wiring ──────────────────────────────────────────────────────
 
 test("pipeline: spec loaded → conformance evidence; no spec → skip evidence; never counted", async () => {
-  const { dir, baseSha } = await makeRepo(["src/demo.ts"]);
+  const { dir, baseSha } = await makeRepo(["src/demo.ts", "src/thing.util.ts"]);
   const withSpec = await runConfiguredGates({
     config: configWith({}),
     sandbox,
