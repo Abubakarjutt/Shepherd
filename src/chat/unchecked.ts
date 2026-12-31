@@ -6,15 +6,16 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
-/** A command segment that starts a test run, a typecheck, a lint or a build. */
+/** A command segment that starts a test run, a typecheck, a lint, a build or a gate. */
 const CHECKS: readonly RegExp[] = [
-  /^(?:bun|npm|pnpm|yarn)(?:\s+run)?\s+(?:test|typecheck|type-check|lint|build|check)(?![\w-])/,
+  /^(?:bun|npm|pnpm|yarn)(?:\s+run)?\s+(?:test|typecheck|type-check|lint|build|check|gate)(?![\w-])/,
   /^(?:(?:bunx|npx)\s+)?(?:tsc|vitest|jest|mocha|eslint|biome|playwright\s+test)(?![\w-])/,
   /^(?:python3?\s+-m\s+)?(?:pytest|unittest|mypy|ruff)(?![\w-])/,
   /^cargo\s+(?:test|check|build|clippy|nextest|tauri\s+build)(?![\w-])/,
   /^(?:go|swift|zig|dotnet)\s+(?:test|build|vet)(?![\w-])/,
   /^(?:mvn|gradle|\.\/gradlew)\s+(?:\S+\s+)*?(?:test|build|check|verify)(?![\w-])/,
   /^(?:make|just)(?:\s+(?:test|check|lint|build|all))?\s*$/,
+  /^shepherd\s+gate(?![\w-])/,
 ];
 
 /** Files whose edits nothing needs to run. */
