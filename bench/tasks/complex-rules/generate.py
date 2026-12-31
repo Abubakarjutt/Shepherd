@@ -77,7 +77,7 @@ def main(into: str, solution: bool) -> None:
         words = {"t": t, "rate": rate, "cap": cap, "free": cap * 10, "fee": rate * 10, "stale": rate * 10 + 25, "a": i - 2, "b": i - 1}
         code = (FIXED if solution else BROKEN)[kind].format(**words)
         (root / "rules" / f"r{i:02}.py").write_text(f'"""Rule r{i:02}: see docs/r{i:02}.md."""\n\n\ndef apply(amount, qty):\n    {code}\n')
-        body = paragraphs(100 + i, 60)
+        body = paragraphs(100 + i, 100)
         if kind == 4:
             body.insert(3, f"Earlier wording, withdrawn: this rule once applied r{i - 1:02} first, then r{i - 2:02} to that result.")
             body.insert(12 + i % 23, "Rule in force: " + TEXT[4].format(**words))
