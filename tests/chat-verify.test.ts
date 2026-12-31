@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ChatSession } from "../src/chat/session";
+import { CHAT_SYSTEM_PROMPT } from "../src/chat/prompt";
 import { CheckWatch, isCheckCommand } from "../src/chat/unchecked";
 import { MockProvider, mockMessage, toolUseBlock } from "./mockProvider";
 
@@ -26,6 +27,15 @@ test("the project's own command counts exactly as configured, and never as a sub
   const own = "bun test --path-ignore-patterns 'research/**'";
   expect(isCheckCommand(own, [own])).toBe(true);
   expect(isCheckCommand(`echo ${own}`, [own])).toBe(false);
+});
+
+test("gate runs count as checks", () => {
+  for (const c of ["shepherd gate", "bun run gate", "npm run gate", "pnpm gate", "yarn gate"]) {
+    expect(isCheckCommand(c)).toBe(true);
+  }
+  for (const c of ["shepherd gate --help", "bun run gatekeeper", "echo shepherd gate"]) {
+    expect(isCheckCommand(c)).toBe(false);
+  }
 });
 
 test("a change made through the shell is noticed", () => {
@@ -94,4 +104,9 @@ test("a configured check needs no allow rule, and a denied one still fails the t
   expect((await run([])).checksFailed).toBeUndefined();
   rmSync(join(dir, "fixed.ts"));
   expect((await run([{ action: "run_command", resource: "test -f fixed.ts", effect: "deny" }])).checksFailed).toBe(true);
+});
+
+test("the system prompt mentions gate verification", () => {
+  expect(CHAT_SYSTEM_PROMPT).toContain("run the project's tests, typecheck or gate");
+  expect(CHAT_SYSTEM_PROMPT).toContain("available, and report what you ran and the actual result");
 });
