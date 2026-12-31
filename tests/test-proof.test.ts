@@ -4,7 +4,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { mutate, testProofStage } from "../src/gates/stages/testProof";
+import { mutate, removedGuardsIn, testProofStage } from "../src/gates/stages/testProof";
 import { undeclared } from "../scripts/gate-guard";
 import { mountArgs } from "../src/gates/runner";
 import type { Spec } from "../src/specs/parser";
@@ -17,6 +17,19 @@ const FAKE = 'import { expect, test } from "bun:test";\nconst add = (a: number, 
 const WRONG = 'import { expect, test } from "bun:test";\nimport { add } from "../src/math";\ntest("adds", () => expect(add(2, 3)).toBe(6));\n';
 /** A suite that never finishes — the baseline hangs. */
 const HANGS = 'import { test } from "bun:test";\ntest("hangs", async () => {\n  await new Promise((resolve) => setTimeout(resolve, 30_000));\n});\n';
+
+/** Source with a guard the proof cannot mutate once the change removes it. */
+const GUARDED = "export function guarded(n: number): number {\n  if (n < 0) return 0;\n  return n;\n}\n";
+/** The same source with the guard line deleted. */
+const GUARDED_NO_GUARD = "export function guarded(n: number): number {\n  return n;\n}\n";
+/** A suite green on both the guarded source and the guard-free one. */
+const GUARDED_TEST = 'import { expect, test } from "bun:test";\nimport { guarded } from "../src/math";\ntest("guards", () => expect(guarded(5)).toBe(5));\n';
+/** A constant change — the changed line offers no operator to swap. */
+const FACTOR_BASE = "export function triple(n: number): number {\n  const factor = 2;\n  return n * factor;\n}\n";
+const FACTOR_WORK = "export function triple(n: number): number {\n  const factor = 3;\n  return n * factor;\n}\n";
+/** A file outside the mutation-provable languages. */
+const GO_BASE = "package main\n\nfunc main() {\n  println(\"hi\")\n}\n";
+const GO_WORK = "package main\n\nfunc main() {\n  println(\"hi there\")\n}\n";
 
 /** A repo whose branch adds src/math.ts together with `suite`. */
 async function prove(suite: string, spec?: Spec, source = SOURCE, maxMutants?: number) {
@@ -78,6 +91,44 @@ async function proveBaseline(suite: string, source = SOURCE, timeoutMs = 60_000)
   });
   const restored = readFileSync(join(dir, "src/math.ts"), "utf8") === source;
   return { status: ev.status, restored, baseline: ev.details?.["baseline"], reason: String(ev.details?.["reason"]) };
+}
+
+/**
+ * A repo whose work branch rewrites the base files — for deletion and modify
+ * scenarios the add-only prove()/proveBaseline() fixtures cannot express.
+ */
+async function proveDiff(
+  base: Record<string, string>,
+  work: Record<string, string>,
+  opts?: { command?: string; spec?: Spec; timeoutMs?: number; watch?: string },
+) {
+  const dir = mkdtempSync(join(tmpdir(), "tpd-"));
+  const put = (file: string, text: string): void => {
+    mkdirSync(dirname(join(dir, file)), { recursive: true });
+    writeFileSync(join(dir, file), text);
+  };
+  const git = (...args: string[]): void => {
+    Bun.spawnSync(["git", "-c", "user.email=t@t", "-c", "user.name=t", ...args], { cwd: dir });
+  };
+  git("init", "-q", "-b", "main");
+  for (const [file, text] of Object.entries(base)) put(file, text);
+  git("add", "-A");
+  git("commit", "-qm", "base");
+  git("checkout", "-qb", "work");
+  for (const [file, text] of Object.entries(work)) put(file, text);
+  git("add", "-A");
+  git("commit", "-qm", "work");
+  const ev = await testProofStage({
+    cwd: dir,
+    baseRef: "main",
+    command: opts?.command ?? "bun test",
+    sandbox: { mode: "local" },
+    timeoutMs: opts?.timeoutMs ?? 60_000,
+    ...(opts?.spec !== undefined ? { approvedSpec: opts.spec } : {}),
+  });
+  const watch = opts?.watch;
+  const restored = watch !== undefined && work[watch] !== undefined ? readFileSync(join(dir, watch), "utf8") === work[watch] : true;
+  return { status: ev.status, restored, details: ev.details, reason: String(ev.details?.["reason"] ?? "") };
 }
 
 describe("test proof", () => {
@@ -151,6 +202,41 @@ describe("joint success baseline", () => {
     const result = await proveBaseline(HONEST, "// nothing here\n");
     expect(result.status).toBe("pass");
     expect(result.baseline).toBe("skipped");
+  });
+});
+
+describe("test proof hardening", () => {
+  test("removedGuardsIn collects deleted guard lines, not file headers", () => {
+    const diff = "--- a/src/x.ts\n+++ b/src/x.ts\n@@ -1,3 +1,2 @@\n export function f() {\n-  if (x) return;\n   g();\n }\n";
+    expect(removedGuardsIn(diff)).toEqual(["if (x) return;"]);
+  });
+
+  test("a removed guard errors before any baseline run", async () => {
+    const base = { "src/math.ts": GUARDED, "tests/math.test.ts": GUARDED_TEST };
+    const work = { "src/math.ts": GUARDED_NO_GUARD, "tests/math.test.ts": GUARDED_TEST };
+    const result = await proveDiff(base, work, { watch: "src/math.ts" });
+    expect(result.status).toBe("error");
+    expect(result.restored).toBe(true);
+    expect(result.reason).toContain("if (n < 0) return 0;");
+    expect(result.reason).toContain("Untested code");
+  });
+
+  test("an operator-less block is recorded in the details and the stage passes", async () => {
+    const base = { "src/math.ts": FACTOR_BASE };
+    const work = { "src/math.ts": FACTOR_WORK };
+    const result = await proveDiff(base, work, { watch: "src/math.ts" });
+    expect(result.status).toBe("pass");
+    expect(result.restored).toBe(true);
+    expect(result.details?.["unmutated"]).toContain("src/math.ts:2");
+    expect(result.details?.["unsupported"]).toEqual([]);
+  });
+
+  test("a file outside the mutation languages is recorded in the details and the stage passes", async () => {
+    const base = { "script.go": GO_BASE };
+    const work = { "script.go": GO_WORK };
+    const result = await proveDiff(base, work);
+    expect(result.status).toBe("pass");
+    expect(result.details?.["unsupported"]).toContain("script.go");
   });
 });
 

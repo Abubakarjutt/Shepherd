@@ -41,6 +41,8 @@ const DECLARATION = /^(?:export\s+)?(?:default\s+)?(?:(?:async\s+)?function|(?:a
 const CODE = /\.([cm]?[jt]sx?|py)$/;
 /** Lines whose mutation cannot change behaviour. */
 const INERT = /^\s*(\/\/|\/\*|\*|#|import\b|export\s+(type|interface)\b|type\s|interface\s|from\s)/;
+/** A deleted line that reads like a guard — control flow the proof cannot mutate. */
+const GUARD = /^\s*\}?\s*(?:if|else|elif|throw|raise|switch|case|catch|except|assert|break|continue|finally)\b/;
 
 const SWAPS: Array<[RegExp, string]> = [
   [/===/, "!=="],
@@ -98,6 +100,22 @@ function addedLines(diff: string): number[] {
   return out;
 }
 
+/**
+ * The deleted lines of a diff that read like guards — control flow the proof
+ * cannot mutate, because a removed guard leaves no line to break. `--- a/…`
+ * and `--- /dev/null` headers are skipped; the rest are diff `-` lines.
+ */
+export function removedGuardsIn(diff: string): string[] {
+  const out: string[] = [];
+  for (const line of diff.split("\n")) {
+    if (!line.startsWith("-")) continue;
+    if (line.startsWith("--- ")) continue;
+    const content = line.slice(1);
+    if (GUARD.test(content)) out.push(content.trim());
+  }
+  return out;
+}
+
 interface Block {
   file: string;
   /** First changed line of the block. */
@@ -105,15 +123,31 @@ interface Block {
   mutants: Mutant[];
 }
 
-/** Changed blocks of source with the mutants their lines offer. */
-async function targets(cwd: string, base: string): Promise<Block[] | null> {
+/** What the proof found in the changed files, and what it cannot prove. */
+interface ProofTargets {
+  /** Changed blocks whose lines offer at least one mutant. */
+  blocks: Block[];
+  /** Deleted guard-like lines the proof cannot mutate — control flow removed. */
+  removedGuards: Array<{ file: string; text: string }>;
+  /** Changed files outside the mutation-provable languages, reported not proven. */
+  unsupported: string[];
+  /** Changed code blocks whose lines offer no mutant — reported, not enforced. */
+  unmutated: Block[];
+}
+
+/** Changed blocks of source with the mutants their lines offer, plus what the proof cannot break. */
+async function targets(cwd: string, base: string): Promise<ProofTargets | null> {
   const tracked = await git(cwd, ["diff", "--merge-base", base, "--name-only", "--diff-filter=AMR", "-z"]);
   const untracked = await git(cwd, ["ls-files", "--others", "--exclude-standard", "-z"]);
   if (!tracked.ok || !untracked.ok) return null;
   const fresh = new Set(untracked.out.split("\0").filter((p) => p !== ""));
   const files = [...tracked.out.split("\0").filter((p) => p !== ""), ...fresh];
   const out: Block[] = [];
+  const removedGuards: Array<{ file: string; text: string }> = [];
+  const unsupported: string[] = [];
+  const unmutated: Block[] = [];
   for (const file of files) {
+    if (!CODE.test(file) && !file.endsWith(".d.ts") && !isTestFile(file)) unsupported.push(file);
     if (!CODE.test(file) || file.endsWith(".d.ts") || isTestFile(file)) continue;
     let lines: string[];
     try {
@@ -126,6 +160,7 @@ async function targets(cwd: string, base: string): Promise<Block[] | null> {
       const diff = await git(cwd, ["diff", "--merge-base", base, "-M", "--unified=0", "--no-color", "--", file]);
       if (!diff.ok) return null;
       changed = addedLines(diff.out);
+      for (const text of removedGuardsIn(diff.out)) removedGuards.push({ file, text });
     }
     let block: Block | undefined;
     let previous = 0;
@@ -138,8 +173,11 @@ async function targets(cwd: string, base: string): Promise<Block[] | null> {
       if (block.mutants.length === 0) out.push(block);
       block.mutants.push({ line: n, text });
     }
+    if (block) {
+      if (!block.mutants.length) unmutated.push(block);
+    }
   }
-  return out;
+  return { blocks: out, removedGuards, unsupported, unmutated };
 }
 
 export async function testProofStage(opts: TestProofOptions): Promise<Evidence> {
@@ -157,7 +195,21 @@ export async function testProofStage(opts: TestProofOptions): Promise<Evidence> 
   const all = await targets(opts.cwd, base);
   if (all === null) return done("error", { reason: `cannot compare with ${base}` });
   const excused = exemption(opts.cwd, opts.approvedSpec, "untested code");
-  const blocks = all.filter((t) => !excused(t.file));
+  const blocks = all.blocks.filter((t) => !excused(t.file));
+  const removedGuards = all.removedGuards.filter((t) => !excused(t.file));
+  const unsupported = all.unsupported.filter((file) => !excused(file));
+  const unmutated = all.unmutated.filter((t) => !excused(t.file));
+
+  // A removed guard leaves no line to break, so the proof cannot cover it —
+  // refuse before any baseline run rather than pass the change silently.
+  if (removedGuards.length > 0) {
+    const listed = removedGuards.map((t) => `${t.file}: ${t.text}`).join("\n");
+    return done("error", {
+      reason:
+        `the change removes ${String(removedGuards.length)} guard-like line(s) the proof cannot mutate — ` +
+        `a removed guard is never exercised by a mutant, so restore it or declare the file in the base spec ("Untested code: \`path\`"):\n${listed}`,
+    });
+  }
 
   // Joint success (TestPrism 2026): a break proves a block only against a
   // green baseline — the suite must pass on the real code and fail on each
@@ -208,7 +260,14 @@ export async function testProofStage(opts: TestProofOptions): Promise<Evidence> 
         ? `${t.file}:${String(t.start)} (not checked: over the mutant limit)`
         : `${t.file}:${String(t.start)} (broke line ${lines.join(", ")}; tests still passed)`;
     });
-  const details = { provenCount: proven.size, unprovenCount: unproven.length, unproven: unproven.slice(0, 20), baseline: baselineState };
+  const details = {
+    provenCount: proven.size,
+    unprovenCount: unproven.length,
+    unproven: unproven.slice(0, 20),
+    unmutated: unmutated.slice(0, 20).map((t) => `${t.file}:${String(t.start)}`),
+    unsupported: unsupported.slice(0, 20),
+    baseline: baselineState,
+  };
   if (unproven.length === 0) return done("pass", details);
   const reason =
     `the tests do not prove ${String(unproven.length)} changed block(s) — add a test that fails when they break, ` +
