@@ -663,8 +663,13 @@ suite must pass on the real code and fail on each mutant (joint success, TestPri
 or hung baseline errors before any mutant is attempted, and the baseline state rides in the
 stage's details. It costs one baseline run plus one extra test run per changed block when
 tests are good, up to `maxMutants` (default 24). One caught
-break proves a block is exercised, not every line of it. Declare code that has no tests with a
-base-spec requirement starting `Untested code:`.
+break proves a block is exercised, not every line of it. The proof is honest about what it
+cannot break: a change that removes a guard-like line (`if`, `else`, `throw`, `switch`, …) ends
+`needs-human` before any baseline run, because a removed guard leaves no line for a mutant to
+break; a changed block whose lines offer no operator to swap, and a changed file in a language
+the proof does not cover, ride in the stage's details (`unmutated`, `unsupported`) rather than
+passing silently. Declare code that has no tests with a base-spec requirement starting
+`Untested code:`.
 
 **Declarations run out.** `Changes existing tests:`, `Untested code:` and `Changes the gate:`
 are spent once a file they cover changes on the base branch after they were declared, so an old
