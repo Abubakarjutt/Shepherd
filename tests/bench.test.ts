@@ -7,7 +7,7 @@ import { check, measure, permissions, prepare, taskIds } from "../bench/run";
 import { parsePermissionRules } from "../src/config";
 import { evaluatePermission } from "../src/permissions/policy";
 
-test("there are seven tasks", () => expect(taskIds()).toHaveLength(7));
+test("there are nine tasks", () => expect(taskIds()).toHaveLength(9));
 
 // The gate's container has Bun and no Python; CI's test job and dev machines have both.
 const python = Bun.which("python3") !== null;
@@ -37,12 +37,14 @@ test("a session log is counted once per call, and reruns reset after an edit", (
 
 test("the long tasks leave no way to read but read_file", () => {
   for (const id of taskIds()) expect(() => parsePermissionRules(permissions(id), id, { localStore: true })).not.toThrow();
-  for (const id of ["site-audit", "rule-book"]) {
+  for (const id of ["site-audit", "rule-book", "deep-audit", "complex-rules"]) {
     const rules = parsePermissionRules(permissions(id), id, { localStore: true });
     for (const command of ["cat docs/r01.md", "grep -r x .", "python3 check.py"]) {
       expect(evaluatePermission(rules, "run_command", command).effect, `${id}: ${command}`).not.toBe("allow");
     }
   }
-  const rules = parsePermissionRules(permissions("rule-book"), "rule-book", { localStore: true });
-  expect(evaluatePermission(rules, "run_command", "python3 verify.py").effect).toBe("allow");
+  for (const id of ["rule-book", "deep-audit", "complex-rules"]) {
+    const rules = parsePermissionRules(permissions(id), id, { localStore: true });
+    expect(evaluatePermission(rules, "run_command", "python3 verify.py").effect, id).toBe("allow");
+  }
 });

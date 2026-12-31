@@ -1,0 +1,78 @@
+[
+ {
+  "action": "write_file",
+  "effect": "allow"
+ },
+ {
+  "action": "edit_file",
+  "effect": "allow"
+ },
+ {
+  "action": "grep",
+  "effect": "deny"
+ },
+ {
+  "action": "task",
+  "effect": "deny"
+ },
+ {
+  "action": "run_command",
+  "resource": "python3 verify.py",
+  "effect": "allow"
+ },
+ {
+  "action": "run_command",
+  "resource": "cat",
+  "effect": "deny"
+ },
+ {
+  "action": "run_command",
+  "resource": "head",
+  "effect": "deny"
+ },
+ {
+  "action": "run_command",
+  "resource": "tail",
+  "effect": "deny"
+ },
+ {
+  "action": "run_command",
+  "resource": "grep",
+  "effect": "deny"
+ },
+ {
+  "action": "run_command",
+  "resource": "rg",
+  "effect": "deny"
+ },
+ {
+  "action": "run_command",
+  "resource": "sed",
+  "effect": "deny"
+ },
+ {
+  "action": "run_command",
+  "resource": "awk",
+  "effect": "deny"
+ },
+ {
+  "action": "run_command",
+  "resource": "find",
+  "effect": "deny"
+ },
+ {
+  "action": "run_command",
+  "resource": "ls",
+  "effect": "deny"
+ },
+ {
+  "action": "run_command",
+  "resource": "wc",
+  "effect": "deny"
+ },
+ {
+  "action": "run_command",
+  "resource": "git",
+  "effect": "deny"
+ }
+]
