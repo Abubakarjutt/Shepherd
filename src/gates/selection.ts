@@ -55,6 +55,7 @@ const ADAPTIVE_SKIP_STAGES: readonly GateStageId[] = [
   "runtime",
   "coverage",
   "ai-review",
+  "property-generation",
 ];
 
 /** True when this stage may be adaptively skipped for a docs-only change. */

@@ -906,3 +906,38 @@ test("unknown docs key → ConfigError (strict: typos must not silently disable 
   const p = await writeConfig("docs-typo.yaml", `${MINIMAL_GATES}docs:\n  enbled: true\n`);
   expect(() => loadConfig(p)).toThrow(/docs: unknown key "enbled"/);
 });
+
+// ── Property-based test generation (propertyGeneration config) ──────────
+
+test("propertyGeneration shape validated: enabled-only leaves maxProperties unset", () => {
+  const on = validateConfig({ gates: { propertyGeneration: { enabled: true } } });
+  expect(on.gates.propertyGeneration?.enabled).toBe(true);
+  expect(on.gates.propertyGeneration?.maxProperties).toBeUndefined();
+  const capped = validateConfig({ gates: { propertyGeneration: { enabled: false, maxProperties: 5 } } });
+  expect(capped.gates.propertyGeneration?.enabled).toBe(false);
+  expect(capped.gates.propertyGeneration?.maxProperties).toBe(5);
+});
+
+test("propertyGeneration.enabled must be boolean", () => {
+  expect(() => validateConfig({ gates: { propertyGeneration: { enabled: "yes" } } })).toThrow(
+    /propertyGeneration\.enabled: expected a boolean/,
+  );
+});
+
+test("propertyGeneration.maxProperties must be a positive integer", () => {
+  expect(() => validateConfig({ gates: { propertyGeneration: { enabled: true, maxProperties: 0 } } })).toThrow(
+    /propertyGeneration\.maxProperties: expected a positive integer/,
+  );
+  expect(() => validateConfig({ gates: { propertyGeneration: { enabled: true, maxProperties: 2.5 } } })).toThrow(
+    /propertyGeneration\.maxProperties: expected a positive integer/,
+  );
+  expect(() => validateConfig({ gates: { propertyGeneration: { enabled: true, maxProperties: "5" } } })).toThrow(
+    /propertyGeneration\.maxProperties: expected a positive integer/,
+  );
+});
+
+test("unknown propertyGeneration key → ConfigError (strict: typos must not silently weaken the gate)", () => {
+  expect(() => validateConfig({ gates: { propertyGeneration: { enabled: true, cap: 5 } } })).toThrow(
+    /propertyGeneration: unknown key "cap"/,
+  );
+});

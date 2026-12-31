@@ -645,6 +645,16 @@ Coverage reports must be produced by the run: a committed report the command did
 rewrite is ignored. Diff coverage sees only files the report lists, so a new file no test
 imports may not be counted. An AI review whose diff had to be truncated routes to a human.
 
+**Property-generation gate (opt-in).** `gates.propertyGeneration.enabled: true` makes **one**
+model call (no tools) over the PR diff that drafts property-based tests — invariants the change
+must satisfy — and maps the strict JSON verdict the same way as AI review: `pass` → pass with the
+drafted properties riding in the evidence as adoptable suggestions, `fail` → fail naming concrete
+violations, `uncertain` → `needs-human`. The stage **never runs the generated tests**; adopting a
+property is a follow-up the author decides, so this is a review-shaped, report-only signal.
+Properties and violations are capped (`maxProperties`, default 5) so evidence stays bounded, and
+an unparseable response, provider error, missing API key, or truncated diff routes to a human —
+never a silent pass. An empty diff passes without a model call.
+
 **Test integrity (on by default).** A run ends `needs-human` when the branch deletes, renames or
 edits an existing test, switches one off (`skip`, `only`, an early return, a comment block), or
 changes test or lint settings (`bunfig.toml`, jest/vitest/pytest config, `tsconfig*.json`, Biome, ESLint and Ruff config, `package.json`

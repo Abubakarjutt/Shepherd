@@ -515,3 +515,49 @@ test("docs enabled without a base ref → docs-conformance errors fail-closed (v
   expect(JSON.stringify(docsEv?.details?.reason)).toContain("base ref required");
   expect(result.configuredGates).toBe(1); // docs-conformance never counts toward configured gates
 });
+
+// ── Property-based test generation wiring (propertyGeneration gate) ──────
+
+test("propertyGeneration disabled → contributes no evidence at all", async () => {
+  const result = await runConfiguredGates({
+    config: configWith({ propertyGeneration: { enabled: false } }),
+    sandbox,
+    cwd: cleanDir,
+    log: () => {},
+  });
+  expect(result.configuredGates).toBe(0);
+  expect(result.evidence.some((e) => e.stage === "property-generation")).toBe(false);
+});
+
+test("propertyGeneration enabled without a base ref → error evidence (diff cannot be produced)", async () => {
+  const result = await runConfiguredGates({
+    config: configWith({ propertyGeneration: { enabled: true } }),
+    sandbox,
+    cwd: cleanDir,
+    log: () => {},
+  });
+  expect(result.configuredGates).toBe(1);
+  const pg = result.evidence.find((e) => e.stage === "property-generation");
+  expect(pg?.status).toBe("error");
+  expect(String(pg?.details?.reason)).toContain("requires a base ref");
+});
+
+test("propertyGeneration enabled + docs-only change → adaptively skipped", async () => {
+  const { dir, baseSha } = await makeShapeRepo("docs");
+  const result = await runConfiguredGates({
+    config: configWith({ propertyGeneration: { enabled: true } }),
+    sandbox,
+    cwd: dir,
+    log: () => {},
+    baseRef: baseSha,
+  });
+  expect(result.configuredGates).toBe(1);
+  const pg = result.evidence.find((e) => e.stage === "property-generation");
+  expect(pg?.status).toBe("skip");
+  expect(String(pg?.details?.reason)).toContain("adaptive selection: docs-only change");
+});
+
+test("countConfiguredGates counts an enabled propertyGeneration gate", () => {
+  expect(countConfiguredGates(configWith({ propertyGeneration: { enabled: true } }))).toBe(1);
+  expect(countConfiguredGates(configWith({ propertyGeneration: { enabled: false } }))).toBe(0);
+});

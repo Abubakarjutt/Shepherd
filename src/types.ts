@@ -22,6 +22,7 @@ export type GateStageId =
   | "test-proof"
   | "spec-conformance"
   | "ai-review"
+  | "property-generation"
   | "advanced-tests"
   | "runtime"
   | "docs-conformance";
@@ -539,6 +540,8 @@ export interface ShepherdConfig {
       minDiff?: number;
     };
     aiReview?: { enabled: boolean; criteria?: string[] };
+    /** Opt-in: draft property-based tests for the change; never runs them. */
+    propertyGeneration?: { enabled: boolean; maxProperties?: number };
     /** On unless `enabled: false`: holds changes that could weaken the tests. */
     testIntegrity?: { enabled: boolean };
     /** Opt-in: break changed lines and require the tests to notice. */
