@@ -108,5 +108,5 @@ test("a configured check needs no allow rule, and a denied one still fails the t
 
 test("the system prompt mentions gate verification", () => {
   expect(CHAT_SYSTEM_PROMPT).toContain("run the project's tests, typecheck or gate");
-  expect(CHAT_SYSTEM_PROMPT).toContain("report what you ran and the actual result");
+  expect(CHAT_SYSTEM_PROMPT).toContain("available, and report what you ran and the actual result");
 });
