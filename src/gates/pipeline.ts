@@ -30,6 +30,7 @@
 
 import { ADVANCED_TEST_KINDS, isTrivialCommand } from "./commands";
 import { aiReviewStage } from "./stages/aireview";
+import { propertyGenStage } from "./stages/propertygen";
 import { commandStage } from "./stages/command";
 import { coverageStage } from "./stages/coverage";
 import { runtimeStage } from "./stages/runtime";
@@ -74,6 +75,7 @@ export function countConfiguredGates(config: ShepherdConfig): number {
     (g.security?.enabled ? 1 : 0) +
     (g.coverage?.enabled ? 1 : 0) +
     (g.aiReview?.enabled ? 1 : 0) +
+    (g.propertyGeneration?.enabled ? 1 : 0) +
     (g.runtime?.enabled ? 1 : 0)
   );
 }
@@ -420,6 +422,23 @@ export async function runConfiguredGates(options: PipelineOptions): Promise<Pipe
       durationMs: 0,
       details: { reason: "ai-review gate not enabled in config" },
     });
+  }
+
+  const pg = g.propertyGeneration;
+  if (pg?.enabled && adaptiveSkip) {
+    log("▶ property-generation: skipped — adaptive selection: docs-only change");
+    evidence.push(adaptiveSkipEvidence("property-generation"));
+  } else if (pg?.enabled) {
+    log("▶ property-generation: draft property-based tests");
+    const ev = await propertyGenStage({
+      config,
+      cwd,
+      ...(baseRef !== undefined ? { baseRef } : {}),
+      ...(pg.maxProperties !== undefined ? { maxProperties: pg.maxProperties } : {}),
+    });
+    evidence.push(ev);
+    const verdict = typeof ev.details?.verdict === "string" ? ` · ${ev.details.verdict}` : "";
+    log(`  ${ev.status}${verdict} · ${ev.durationMs}ms`);
   }
 
   return { evidence, configuredGates: countConfiguredGates(config) };

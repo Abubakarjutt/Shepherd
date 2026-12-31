@@ -78,12 +78,13 @@ const TOP_LEVEL_KEYS = new Set([
   "notifications",
   "localModels",
 ]);
-const GATE_KEYS = new Set(["tests", "lint", "typecheck", "build", "advanced", "security", "coverage", "aiReview", "runtime", "testIntegrity", "testProof"]);
+const GATE_KEYS = new Set(["tests", "lint", "typecheck", "build", "advanced", "security", "coverage", "aiReview", "propertyGeneration", "runtime", "testIntegrity", "testProof"]);
 const COMMAND_GATE_KEYS = new Set(["command", "timeoutMs"]);
 const ADVANCED_KEYS = new Set(["command", "timeoutMs", "kinds"]);
 const SECURITY_KEYS = new Set(["enabled", "sast", "audit", "allowlist"]);
 const COVERAGE_KEYS = new Set(["enabled", "command", "timeoutMs", "minOverall", "minDiff"]);
 const AIREVIEW_KEYS = new Set(["enabled", "criteria"]);
+const PROPERTYGEN_KEYS = new Set(["enabled", "maxProperties"]);
 const RUNTIME_KEYS = new Set(["enabled", "launch", "ready", "probes", "forbiddenLogPatterns", "timeoutMs", "readyTimeoutMs"]);
 const READY_HTTP_KEYS = new Set(["type", "url", "expectStatus", "timeoutMs"]);
 const READY_LOG_KEYS = new Set(["type", "pattern", "timeoutMs"]);
@@ -693,6 +694,16 @@ export function validateConfig(raw: Record<string, unknown>, path = "<config>"):
       }
       config.gates.testProof = { enabled: rec.enabled, ...(max !== undefined ? { maxMutants: max } : {}) };
     }
+    if (gates.propertyGeneration !== undefined) {
+      const rec = asMapping(gates.propertyGeneration, `${path}:gates.propertyGeneration`);
+      assertKeys(rec, PROPERTYGEN_KEYS, `${path}:gates.propertyGeneration`);
+      if (typeof rec.enabled !== "boolean") throw new ConfigError(`${path}:gates.propertyGeneration.enabled: expected a boolean`);
+      const max = rec.maxProperties;
+      if (max !== undefined && (typeof max !== "number" || !Number.isInteger(max) || max < 1)) {
+        throw new ConfigError(`${path}:gates.propertyGeneration.maxProperties: expected a positive integer`);
+      }
+      config.gates.propertyGeneration = { enabled: rec.enabled, ...(max !== undefined ? { maxProperties: max } : {}) };
+    }
     if (gates.runtime !== undefined) {
       const rec = asMapping(gates.runtime, `${path}:gates.runtime`);
       assertKeys(rec, RUNTIME_KEYS, `${path}:gates.runtime`);
@@ -1267,6 +1278,9 @@ gates:
   #     - "correctness"
   #     - "maintainability"
   #     - "security"
+  # propertyGeneration:  # opt-in — draft property-based tests for the change; never runs them
+  #   enabled: true       # (needs a provider below)
+  #   maxProperties: 5    # optional cap on drafted properties (default 5)
   # runtime:           # G5 — runtime verification: launch/drive/observe the REAL app
   #   enabled: true     # (thesis: passing tests are evidence, not proof). Requires sandbox.mode local.
   #   launch: "bun run serve"       # background process (own process group; reaped after verification)
