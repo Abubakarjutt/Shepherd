@@ -8,11 +8,11 @@ Wire gate verification into chat turns so the harness tracks and reminds about g
 
 ## Requirements
 
-R1: Recognize `shepherd gate` as a check command in CheckWatch so gate runs are tracked.
-R2: Recognize `bun run gate` (and similar package manager commands) as check commands.
-R3: Update CHAT_SYSTEM_PROMPT to mention gate verification alongside tests and typecheck.
-R4: Tests cover the new check command recognition for both `shepherd gate` and `bun run gate`.
-R5: Tests cover the system prompt update with verbatim assertions.
+- R1: Recognize `shepherd gate` as a check command in CheckWatch so gate runs are tracked.
+- R2: Recognize `bun run gate` (and similar package manager commands) as check commands.
+- R3: Update CHAT_SYSTEM_PROMPT to mention gate verification alongside tests and typecheck.
+- R4: Tests cover the new check command recognition for both `shepherd gate` and `bun run gate`.
+- R5: Tests cover the system prompt update with verbatim assertions.
 
 ## Out of scope
 
@@ -22,16 +22,16 @@ R5: Tests cover the system prompt update with verbatim assertions.
 
 ## Expected places
 
-- `src/chat/unchecked.ts` — add CHECKS pattern for `shepherd gate` and add `gate` to the bun/npm/pnpm/yarn pattern.
-- `src/chat/prompt.ts` — update CHAT_SYSTEM_PROMPT to mention gate verification.
-- `tests/chat-verify.test.ts` — add tests for the new check command recognition and system prompt assertions.
+- src/chat/unchecked.ts
+- src/chat/prompt.ts
+- tests/chat-verify.test.ts
 
 ## Acceptance checks
 
-- Full suite passes with no regressions.
-- Gate passes (all stages including test-proof).
-- New tests cover the check command recognition and system prompt update.
-- No trailing newline in the spec file.
+- A1: Full suite passes with no regressions.
+- A2: Gate passes (all stages including test-proof).
+- A3: New tests cover the check command recognition and system prompt update.
+- A4: No trailing newline in the spec file.
 
 ## Risks
 
