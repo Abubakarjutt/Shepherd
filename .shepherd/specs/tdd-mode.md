@@ -6,15 +6,15 @@ Implement Test-Driven Development (TDD) workflow enforcement in Shepherd: write 
 
 ## Requirements
 
-- **R1**: Add a `tdd` config section with an `enabled` boolean flag, following the `docs` config pattern
-- **R2**: Add a `tddMandate` function in src/chat/prompt.ts that generates TDD workflow instructions when enabled
-- **R3**: The TDD mandate must instruct: "Write tests FIRST, then write code to pass them. If a test fails, fix the code — never modify the test."
-- **R4**: Integrate the TDD mandate into the chat system prompt (alongside docsMandate when both are enabled)
-- **R5**: The TDD mandate should include pinned markers "TDD" and "tests-first" that tests can assert presence/absence
-- **R6**: Add config validation for the `tdd` section in src/config/index.ts
-- **R7**: Add the `tdd` key to TOP_LEVEL_KEYS in src/config/index.ts
-- **R8**: Add tests for TDD mandate presence/absence based on config
-- **R9**: The TDD mandate should be additive to the existing "test-driven" language in docsMandate (not replace it)
+- R1: Add a `tdd` config section with an `enabled` boolean flag, following the `docs` config pattern
+- R2: Add a `tddMandate` function in src/chat/prompt.ts that generates TDD workflow instructions when enabled
+- R3: The TDD mandate must instruct: "Write tests FIRST, then write code to pass them. If a test fails, fix the code — never modify the test."
+- R4: Integrate the TDD mandate into the chat system prompt (alongside docsMandate when both are enabled)
+- R5: The TDD mandate should include pinned markers "TDD" and "tests-first" that tests can assert presence/absence
+- R6: Add config validation for the `tdd` section in src/config/index.ts
+- R7: Add the `tdd` key to TOP_LEVEL_KEYS in src/config/index.ts
+- R8: Add tests for TDD mandate presence/absence based on config
+- R9: The TDD mandate should be additive to the existing "test-driven" language in docsMandate (not replace it)
 
 ## Out of scope
 
@@ -25,22 +25,23 @@ Implement Test-Driven Development (TDD) workflow enforcement in Shepherd: write 
 
 ## Expected places
 
-- src/types.ts: Add TddConfig interface and add `tdd?: TddConfig` to ShepherdConfig
-- src/config/index.ts: Add TDD_KEYS set, validate tdd section, add "tdd" to TOP_LEVEL_KEYS
-- src/chat/prompt.ts: Add tddMandate function, integrate into prompt assembly
-- tests/config.test.ts: Add tests for TDD config validation
-- tests/chat.test.ts or tests/prompt.test.ts: Add tests for TDD mandate presence/absence
+- src/types.ts
+- src/config/index.ts
+- src/chat/prompt.ts
+- src/chat/session.ts
+- tests/config.test.ts
+- tests/tdd-mandate.test.ts
 
 ## Acceptance checks
 
-- Config with `tdd: { enabled: true }` loads without error
-- Config with `tdd: { enabled: false }` loads without error
-- Config with invalid tdd keys throws ConfigError
-- tddMandate returns null when tdd is undefined or disabled
-- tddMandate returns mandate text when tdd is enabled
-- Mandate text contains "TDD" and "tests-first" markers
-- Mandate is integrated into chat system prompt when enabled
-- All existing tests pass (1696+ pass)
+- A1: Config with `tdd: { enabled: true }` loads without error
+- A2: Config with `tdd: { enabled: false }` loads without error
+- A3: Config with invalid tdd keys throws ConfigError
+- A4: tddMandate returns null when tdd is undefined or disabled
+- A5: tddMandate returns mandate text when tdd is enabled
+- A6: Mandate text contains "TDD" and "tests-first" markers
+- A7: Mandate is integrated into chat system prompt when enabled
+- A8: All existing tests pass
 
 ## Risks
 
