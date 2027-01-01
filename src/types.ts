@@ -25,7 +25,8 @@ export type GateStageId =
   | "property-generation"
   | "advanced-tests"
   | "runtime"
-  | "docs-conformance";
+  | "docs-conformance"
+  | "checkout-freeze";
 
 export type GateStatus = "pass" | "fail" | "error" | "skip";
 
