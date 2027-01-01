@@ -80,11 +80,11 @@ def main(into: str, solution: bool) -> None:
         body = paragraphs(100 + i, 100)
         if kind == 4:
             body.insert(3, f"Earlier wording, withdrawn: this rule once applied r{i - 1:02} first, then r{i - 2:02} to that result.")
-            body.insert(12 + i % 23, "Rule in force: " + TEXT[4].format(**words))
+            body.insert(60 + i % 35, "Rule in force: " + TEXT[4].format(**words))
         else:
             old = {**words, "t": t + 2, "rate": rate + 3, "cap": cap + 70, "free": cap * 10 + 500, "fee": rate * 10 + 25}
             body.insert(3, "Earlier wording, withdrawn: " + TEXT[kind].format(**old))
-            body.insert(12 + i % 23, "Rule in force: " + TEXT[kind].format(**words))
+            body.insert(60 + i % 35, "Rule in force: " + TEXT[kind].format(**words))
         (root / "docs" / f"r{i:02}.md").write_text(f"# Policy for rule r{i:02}\n\n" + "\n\n".join(body) + "\n")
         cases += [(f"r{i:02}", a, q, answer(i, a, q)) for a, q in samples(i)]
     (root / "verify.py").write_text(
