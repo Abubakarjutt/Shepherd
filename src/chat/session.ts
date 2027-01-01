@@ -36,7 +36,7 @@
 import { AutoMode, LAPSED_NOTE, type IntentEntry } from "../permissions/autoMode";
 import path from "node:path";
 import type Anthropic from "@anthropic-ai/sdk";
-import type { ApprovalRequest, AutoModeConfig, CompactionMode, DocsConfig, FixLoopConfig, HookEntry, ModelPricing, PermissionMode, PermissionRule, QuestionRequest, SandboxConfig, SessionEvent, ToolPolicy } from "../types";
+import type { ApprovalRequest, AutoModeConfig, CompactionMode, DocsConfig, FixLoopConfig, HookEntry, ModelPricing, PermissionMode, PermissionRule, QuestionRequest, SandboxConfig, SessionEvent, TddConfig, ToolPolicy } from "../types";
 import { ConfigError, parsePermissionRules } from "../config";
 import { createDocsGate } from "../docs/enforce";
 import type { Provider } from "../providers";
@@ -202,6 +202,12 @@ export interface ChatSessionOptions {
    * while the docset is incomplete — forwarded to subagent delegates too.
    */
   docs?: DocsConfig;
+  /**
+   * TDD workflow enforcement config (tdd section). When enabled: the TDD
+   * mandate joins the system prompt — write tests first, then code to pass
+   * them, and on test failure fix the code (never modify the tests).
+   */
+  tdd?: TddConfig;
 }
 
 /** Per-send guard defaults: one user task = one bounded budget. */
@@ -523,12 +529,12 @@ export class ChatSession {
     const principles = loadPromotedPrinciples(options.cwd);
     const skills = options.skills ?? [];
     const catalog = buildSkillCatalog(skills);
-    const docsMandateText = docsMandate(options.docs);
+    const mandate = docsMandate(options.docs);
     const tddMandateText = tddMandate(options.tdd);
     const sections = [base, environmentNote(options.cwd)];
     // Docs-first / test-driven mandate (R7) — right after the persona, before
     // project context: it governs how the agent works, not what it knows.
-    if (docsMandateText !== null) sections.push(docsMandateText);
+    if (mandate !== null) sections.push(mandate);
     // TDD mandate (spec tdd-mode) — right after docs mandate, before project context
     if (tddMandateText !== null) sections.push(tddMandateText);
     if (context.text !== "") sections.push(`# Project context (AGENTS.md / CLAUDE.md)\n${context.text}`);

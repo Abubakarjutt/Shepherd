@@ -27,6 +27,7 @@ import type {
   RuntimeProbe,
   RuntimeReadyProbe,
   ShepherdConfig,
+  TddConfig,
 } from "../types";
 
 export const DEFAULT_CONFIG_PATH = ".shepherd.yaml";
