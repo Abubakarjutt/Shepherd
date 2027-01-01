@@ -36,7 +36,7 @@
  */
 
 import { escapeRegExp, globMatch, isGlob } from "../glob";
-import { computeChangedFiles } from "../selection";
+import { computeChangedFiles, type ChangedFilesResult } from "../selection";
 import { RUNS_SUBDIR, STATE_DIR } from "../../sessions/rollout";
 import { namingText } from "../../specs/parser";
 import type { Spec } from "../../specs/parser";
@@ -47,6 +47,10 @@ export interface SpecConformanceOptions {
   spec: Spec;
   /** Detected base ref — the changed files are the diff against it. */
   baseRef?: string;
+  /** Frozen changed-files snapshot captured at pipeline start — when present,
+   *  conformance judges this snapshot instead of recomputing from the live
+   *  working tree. Backward-compatible: absent → compute from cwd/baseRef as before. */
+  frozenChangedFiles?: ChangedFilesResult;
 }
 
 /** The pure outcome: violations (fail), unlinked files and missed declared
@@ -198,7 +202,7 @@ export async function specConformanceStage(opts: SpecConformanceOptions): Promis
       },
     };
   }
-  const result = await computeChangedFiles(opts.cwd, base);
+  const result = opts.frozenChangedFiles ?? await computeChangedFiles(opts.cwd, base);
   const durationMs = Date.now() - started;
   if (!result.ok) {
     return {

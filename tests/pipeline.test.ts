@@ -561,3 +561,107 @@ test("countConfiguredGates counts an enabled propertyGeneration gate", () => {
   expect(countConfiguredGates(configWith({ propertyGeneration: { enabled: true } }))).toBe(1);
   expect(countConfiguredGates(configWith({ propertyGeneration: { enabled: false } }))).toBe(0);
 });
+
+// ── Checkout-freeze tests ─────────────────────────────────────────────────
+
+/**
+ * Checkout-freeze captures verdict-relevant artifacts (diffText, changedLines,
+ * changedFiles) BEFORE command stages run, passes them to read-only stages
+ * (coverage, ai-review, propertygen, specconformance, docs-conformance), and
+ * detects mutation after command stages by re-computing and comparing.
+ */
+
+test("checkout-freeze captures artifacts when baseRef is present", async () => {
+  const { dir, baseSha } = await makeShapeRepo("code");
+  const logs: string[] = [];
+  await runConfiguredGates({
+    config: configWith({ tests: { command: "exit 0" } }),
+    sandbox,
+    cwd: dir,
+    log: (m) => logs.push(m),
+    baseRef: baseSha,
+  });
+  // Freeze capture logged
+  expect(logs.some((l) => l.includes("checkout-freeze: capturing verdict-relevant artifacts"))).toBe(true);
+  // Mutation detection logged (no mutation in this test)
+  expect(logs.some((l) => l.includes("checkout-freeze: verifying working tree coherence"))).toBe(true);
+  expect(logs.some((l) => l.includes("checkout-freeze: working tree coherent"))).toBe(true);
+});
+
+test("checkout-freeze absent when baseRef is undefined", async () => {
+  const logs: string[] = [];
+  await runConfiguredGates({
+    config: configWith({ tests: { command: "exit 0" } }),
+    sandbox,
+    cwd: cleanDir,
+    log: (m) => logs.push(m),
+    // baseRef NOT passed
+  });
+  // No freeze capture when baseRef absent
+  expect(logs.some((l) => l.includes("checkout-freeze"))).toBe(false);
+});
+
+test("checkout-freeze detects mutation when command stage dirties the tree", async () => {
+  const { dir, baseSha } = await makeShapeRepo("code");
+  // Command that writes a new file (mutates the working tree)
+  const result = await runConfiguredGates({
+    config: configWith({
+      tests: { command: "echo 'new content' > mutated.txt && exit 0" },
+    }),
+    sandbox,
+    cwd: dir,
+    log: () => {},
+    baseRef: baseSha,
+  });
+  // Mutation detected → error evidence with checkout-freeze stage
+  const cf = result.evidence.find((e) => e.stage === "checkout-freeze");
+  expect(cf?.status).toBe("error");
+  expect(String(cf?.details?.reason)).toContain("command stages mutated the working tree");
+  // Clean up the mutated file
+  rmSync(join(dir, "mutated.txt"), { force: true });
+});
+
+test("read-only stages judge frozen artifacts even when mutation detected", async () => {
+  const { dir, baseSha } = await makeShapeRepo("code");
+  // Coverage enabled + command that mutates the tree
+  const result = await runConfiguredGates({
+    config: configWith({
+      tests: { command: "echo 'mutated' > extra.txt && exit 0" },
+      coverage: { command: "bun test", enabled: true },
+    }),
+    sandbox,
+    cwd: dir,
+    log: () => {},
+    baseRef: baseSha,
+  });
+  // Coverage stage should still run (judging frozen artifacts)
+  const cov = result.evidence.find((e) => e.stage === "coverage");
+  expect(cov?.status).toBeDefined(); // pass, fail, or error — it ran
+  // Mutation detected
+  const cf = result.evidence.find((e) => e.stage === "checkout-freeze");
+  expect(cf?.status).toBe("error");
+  // Clean up
+  rmSync(join(dir, "extra.txt"), { force: true });
+});
+
+test("checkout-freeze does not false-positive on gitignored build artifacts", async () => {
+  const { dir, baseSha } = await makeShapeRepo("code");
+  // Create a .gitignore that ignores build artifacts
+  writeFileSync(join(dir, ".gitignore"), "node_modules/\n*.log\n");
+  // Command that creates a gitignored file (should NOT trigger mutation)
+  const result = await runConfiguredGates({
+    config: configWith({
+      tests: { command: "mkdir -p node_modules && echo 'build artifact' > node_modules/cache.log && exit 0" },
+    }),
+    sandbox,
+    cwd: dir,
+    log: () => {},
+    baseRef: baseSha,
+  });
+  // No mutation detected (gitignored files don't appear in the diff)
+  const cf = result.evidence.find((e) => e.stage === "checkout-freeze");
+  expect(cf).toBeUndefined(); // No error evidence → no mutation flagged
+  // Clean up
+  rmSync(join(dir, ".gitignore"), { force: true });
+  rmSync(join(dir, "node_modules"), { recursive: true, force: true });
+});

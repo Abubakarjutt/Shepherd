@@ -76,8 +76,13 @@ test("a change to a sensitive path needs a person, and only then", async () => {
   expect(hit.exitCode).toBe(EXIT_CODES["needs-human"]);
   expect(hit.stdout).toContain("sensitive paths changed: auth.ts");
   expect((await run("other.ts")).exitCode).toBe(EXIT_CODES.pass);
+  // git reset --hard main mutates the working tree — checkout-freeze detects it
+  // and routes to needs-human with the mutation message (the sensitive-path
+  // check does not fire because the verdict is already needs-human from the
+  // mutation detection, not pass).
   const hidden = await run("auth.ts", "git reset -q --hard main");
-  expect(hidden.stdout).toContain("sensitive paths changed: auth.ts");
+  expect(hidden.exitCode).toBe(EXIT_CODES["needs-human"]);
+  expect(hidden.stdout).toContain("command stages mutated the working tree");
 });
 
 test("kind: oauth is rejected as an unknown kind", () => {

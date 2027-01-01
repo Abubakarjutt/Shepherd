@@ -19,7 +19,7 @@
  * docset check still runs first, so a broken docset fails even without one.
  */
 
-import { classifyFile, computeChangedFiles } from "../selection";
+import { classifyFile, computeChangedFiles, type ChangedFilesResult } from "../selection";
 import { STATE_DIR } from "../../sessions/rollout";
 import type { DocProblem } from "../../docs/docset";
 import { checkDocSet } from "../../docs/validate";
@@ -33,6 +33,10 @@ export interface DocsConformanceOptions {
   baseRef?: string;
   /** Loaded change spec (null/undefined = not loaded). */
   spec?: Spec | null;
+  /** Frozen changed-files snapshot captured at pipeline start — when present,
+   *  conformance judges this snapshot instead of recomputing from the live
+   *  working tree. Backward-compatible: absent → compute from cwd/baseRef as before. */
+  frozenChangedFiles?: ChangedFilesResult;
 }
 
 // Lists in evidence are bounded so a large change cannot blow the report.
@@ -108,7 +112,7 @@ export async function docsConformanceStage(opts: DocsConformanceOptions): Promis
       },
     };
   }
-  const result = await computeChangedFiles(opts.cwd, base);
+  const result = opts.frozenChangedFiles ?? await computeChangedFiles(opts.cwd, base);
   const durationMs = Date.now() - started;
   if (!result.ok) {
     return {

@@ -28,7 +28,7 @@
 import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { Evidence, SandboxConfig } from "../../types";
-import { changedLines } from "../diff";
+import { changedLines, type ChangedLinesResult } from "../diff";
 import { runCommand } from "../runner";
 
 export interface CoverageStageOptions {
@@ -43,6 +43,10 @@ export interface CoverageStageOptions {
   minDiff?: number;
   /** Detected base ref — required for minDiff. */
   baseRef?: string;
+  /** Frozen changed-lines snapshot captured at pipeline start — when present,
+   *  diff coverage judges this snapshot instead of recomputing from the live
+   *  working tree. Backward-compatible: absent → compute from cwd/baseRef as before. */
+  frozenChangedLines?: ChangedLinesResult;
 }
 
 interface CoverageData {
@@ -322,7 +326,7 @@ async function computeDiffCoverage(
     };
   }
 
-  const changed = await changedLines(opts.cwd, opts.baseRef);
+  const changed = opts.frozenChangedLines ?? await changedLines(opts.cwd, opts.baseRef);
   if (!changed.ok) {
     return { ok: false, error: changed.error };
   }

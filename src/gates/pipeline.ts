@@ -39,7 +39,9 @@ import { specConformanceStage } from "./stages/specconformance";
 import { docsConformanceStage } from "./stages/docs";
 import { testIntegrityStage } from "./stages/testIntegrity";
 import { testProofStage } from "./stages/testProof";
-import { adaptivelySkipped, selectChangeShape } from "./selection";
+import { adaptivelySkipped, computeChangedFiles, selectChangeShape } from "./selection";
+import { changedLines, diffText, type ChangedLinesResult, type DiffTextResult } from "./diff";
+import type { ChangedFilesResult } from "./selection";
 import type { Spec } from "../specs/parser";
 import type { Evidence, GateStageId, SandboxConfig, ShepherdConfig } from "../types";
 
@@ -61,6 +63,16 @@ export interface PipelineResult {
   evidence: Evidence[];
   /** Number of gates actually configured — zero means "verified nothing". */
   configuredGates: number;
+}
+
+/** Verdict-relevant artifacts captured at pipeline start, before any command
+ *  stage runs. Read-only stages judge these frozen snapshots instead of
+ *  recomputing from the live working tree after command stages may have
+ *  mutated it. */
+interface FrozenArtifacts {
+  diffText: DiffTextResult;
+  changedLines: ChangedLinesResult;
+  changedFiles: ChangedFilesResult;
 }
 
 /**
@@ -176,6 +188,23 @@ export async function runConfiguredGates(options: PipelineOptions): Promise<Pipe
     if (count > 0) log(String(ev.outputExcerpt));
   }
 
+  // Checkout-freeze: capture verdict-relevant artifacts BEFORE any command stage
+  // can mutate the working tree. Read-only stages judge these frozen snapshots
+  // instead of recomputing from the live tree after command stages may have
+  // written build artifacts, installed deps, or otherwise dirtied the checkout.
+  // When baseRef is absent (no diff context), frozen stays undefined and stages
+  // compute from cwd as before — backward-compatible.
+  let frozen: FrozenArtifacts | undefined;
+  if (baseRef !== undefined) {
+    log("▶ checkout-freeze: capturing verdict-relevant artifacts");
+    const [dt, cl, cf] = await Promise.all([
+      diffText(cwd, baseRef),
+      changedLines(cwd, baseRef),
+      computeChangedFiles(cwd, baseRef),
+    ]);
+    frozen = { diffText: dt, changedLines: cl, changedFiles: cf };
+  }
+
   const commandStages: Array<{ stage: GateStageId; command: string | undefined; timeoutMs: number }> = [
     { stage: "tests", command: g.tests?.command, timeoutMs: g.tests?.timeoutMs ?? defaultTimeout },
     { stage: "lint", command: g.lint?.command, timeoutMs: g.lint?.timeoutMs ?? defaultTimeout },
@@ -228,6 +257,72 @@ export async function runConfiguredGates(options: PipelineOptions): Promise<Pipe
     evidence.push(ev);
     const code = ev.exitCode !== undefined ? ` (exit ${ev.exitCode})` : "";
     log(`  ${ev.status}${code} · ${ev.durationMs}ms`);
+  }
+
+  // Checkout-freeze: detect mutation after command stages. Re-compute the
+  // verdict-relevant artifacts and compare against the frozen snapshots. If
+  // they differ, a command stage mutated the working tree in a way that
+  // affects the diff — route to needs-human (fail-closed). The frozen
+  // snapshots are still used by read-only stages below, so their verdicts
+  // remain coherent even when mutation is detected.
+  if (frozen !== undefined) {
+    log("▶ checkout-freeze: verifying working tree coherence");
+    const [dt2, cl2, cf2] = await Promise.all([
+      diffText(cwd, baseRef!),
+      changedLines(cwd, baseRef!),
+      computeChangedFiles(cwd, baseRef!),
+    ]);
+    // Compare only when both snapshots succeeded; an error in either is not
+    // mutation (it's a compute failure). If the re-compute failed but the
+    // freeze succeeded, that's suspicious but not actionable here.
+    let mutated = false;
+    if (dt2.ok && frozen.diffText.ok) {
+      mutated = dt2.text !== frozen.diffText.text || dt2.fileCount !== frozen.diffText.fileCount;
+    }
+    if (!mutated && cl2.ok && frozen.changedLines.ok) {
+      mutated = cl2.files.size !== frozen.changedLines.files.size;
+      if (!mutated) {
+        for (const [k, v] of cl2.files) {
+          const frozenSet = frozen.changedLines.files.get(k);
+          if (frozenSet === undefined || v.size !== frozenSet.size) {
+            mutated = true;
+            break;
+          }
+          for (const n of v) {
+            if (!frozenSet.has(n)) {
+              mutated = true;
+              break;
+            }
+          }
+          if (mutated) break;
+        }
+      }
+    }
+    if (!mutated && cf2.ok && frozen.changedFiles.ok) {
+      mutated = cf2.files.length !== frozen.changedFiles.files.length;
+      if (!mutated) {
+        for (let i = 0; i < cf2.files.length; i++) {
+          if (cf2.files[i] !== frozen.changedFiles.files[i]) {
+            mutated = true;
+            break;
+          }
+        }
+      }
+    }
+    if (mutated) {
+      log("▶ checkout-freeze: mutation detected — routing to needs-human");
+      evidence.push({
+        stage: "checkout-freeze",
+        status: "error",
+        durationMs: 0,
+        details: {
+          reason:
+            "command stages mutated the working tree in a way that affects the diff — read-only stages judge frozen snapshots, but the mutation is flagged for human review",
+        },
+      });
+    } else {
+      log("▶ checkout-freeze: working tree coherent");
+    }
   }
 
   // Opt-in, and only meaningful once the tests pass on the unbroken code.
@@ -333,6 +428,7 @@ export async function runConfiguredGates(options: PipelineOptions): Promise<Pipe
         ...(cov.minOverall !== undefined ? { minOverall: cov.minOverall } : {}),
         ...(cov.minDiff !== undefined ? { minDiff: cov.minDiff } : {}),
         ...(baseRef !== undefined ? { baseRef } : {}),
+        ...(frozen !== undefined ? { frozenChangedLines: frozen.changedLines } : {}),
       });
       evidence.push(ev);
       const overall = typeof ev.details?.overall === "number" ? ` · overall ${ev.details.overall}%` : "";
@@ -357,7 +453,12 @@ export async function runConfiguredGates(options: PipelineOptions): Promise<Pipe
   // this deterministic floor.
   if (spec !== null && spec !== undefined) {
     log(`▶ spec-conformance: ${spec.id}`);
-    const ev = await specConformanceStage({ cwd, spec, ...(baseRef !== undefined ? { baseRef } : {}) });
+    const ev = await specConformanceStage({
+      cwd,
+      spec,
+      ...(baseRef !== undefined ? { baseRef } : {}),
+      ...(frozen !== undefined ? { frozenChangedFiles: frozen.changedFiles } : {}),
+    });
     evidence.push(ev);
     const linked = typeof ev.details?.linkedCount === "number" ? ev.details.linkedCount : 0;
     const unlinked = typeof ev.details?.unlinkedCount === "number" ? ev.details.unlinkedCount : 0;
@@ -385,7 +486,13 @@ export async function runConfiguredGates(options: PipelineOptions): Promise<Pipe
   const docs = config.docs;
   if (docs !== undefined && docs.enabled) {
     log(`▶ docs-conformance: ${docs.dir}`);
-    const ev = await docsConformanceStage({ cwd, docs, ...(baseRef !== undefined ? { baseRef } : {}), spec });
+    const ev = await docsConformanceStage({
+      cwd,
+      docs,
+      ...(baseRef !== undefined ? { baseRef } : {}),
+      spec,
+      ...(frozen !== undefined ? { frozenChangedFiles: frozen.changedFiles } : {}),
+    });
     evidence.push(ev);
     const problems = typeof ev.details?.problemCount === "number" ? ev.details.problemCount : 0;
     const codeFiles = typeof ev.details?.codeFileCount === "number" ? ev.details.codeFileCount : 0;
@@ -411,6 +518,7 @@ export async function runConfiguredGates(options: PipelineOptions): Promise<Pipe
       ...(baseRef !== undefined ? { baseRef } : {}),
       ...(ar.criteria !== undefined ? { criteria: ar.criteria } : {}),
       spec,
+      ...(frozen !== undefined ? { frozenDiffText: frozen.diffText } : {}),
     });
     evidence.push(ev);
     const verdict = typeof ev.details?.verdict === "string" ? ` · ${ev.details.verdict}` : "";
@@ -435,6 +543,7 @@ export async function runConfiguredGates(options: PipelineOptions): Promise<Pipe
       cwd,
       ...(baseRef !== undefined ? { baseRef } : {}),
       ...(pg.maxProperties !== undefined ? { maxProperties: pg.maxProperties } : {}),
+      ...(frozen !== undefined ? { frozenDiffText: frozen.diffText } : {}),
     });
     evidence.push(ev);
     const verdict = typeof ev.details?.verdict === "string" ? ` · ${ev.details.verdict}` : "";

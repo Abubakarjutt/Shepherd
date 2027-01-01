@@ -17,7 +17,7 @@
  */
 
 import type { Evidence, ShepherdConfig } from "../../types";
-import { diffText } from "../diff";
+import { diffText, type DiffTextResult } from "../diff";
 import { ProviderError, ProviderResolutionError, resolveProvider } from "../../providers";
 import type { Provider } from "../../providers";
 import type { Spec } from "../../specs/parser";
@@ -46,6 +46,10 @@ export interface AiReviewStageOptions {
    *  tests can inject a MockProvider without any live API call. */
   provider?: Provider;
   providerName?: string;
+  /** Frozen diff-text snapshot captured at pipeline start — when present, the
+   *  review judges this snapshot instead of recomputing from the live working
+   *  tree. Backward-compatible: absent → compute from cwd/baseRef as before. */
+  frozenDiffText?: DiffTextResult;
 }
 
 interface ReviewVerdict {
@@ -90,7 +94,7 @@ export async function aiReviewStage(opts: AiReviewStageOptions): Promise<Evidenc
     );
   }
 
-  const diff = await diffText(opts.cwd, opts.baseRef, opts.maxDiffChars ?? DEFAULT_MAX_DIFF_CHARS);
+  const diff = opts.frozenDiffText ?? await diffText(opts.cwd, opts.baseRef, opts.maxDiffChars ?? DEFAULT_MAX_DIFF_CHARS);
   if (!diff.ok) {
     return err(diff.error);
   }
