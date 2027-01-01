@@ -61,7 +61,7 @@ import type { StopHookConfig } from "../hooks/stop";
 import { createQuestionTool } from "./question";
 import { createTodoTool } from "./todo";
 import type { TodoItem } from "./todo";
-import { CHAT_SYSTEM_PROMPT, docsMandate, environmentNote, PLAN_MODE_NOTE } from "./prompt";
+import { CHAT_SYSTEM_PROMPT, docsMandate, tddMandate, environmentNote, PLAN_MODE_NOTE } from "./prompt";
 import { createExitPlanModeTool, filterPlanModeTools } from "./planMode";
 import { loadProjectContext } from "../context/agents";
 import { appendSessionEvent, sessionsDir } from "./persistence";
@@ -523,11 +523,14 @@ export class ChatSession {
     const principles = loadPromotedPrinciples(options.cwd);
     const skills = options.skills ?? [];
     const catalog = buildSkillCatalog(skills);
-    const mandate = docsMandate(options.docs);
+    const docsMandateText = docsMandate(options.docs);
+    const tddMandateText = tddMandate(options.tdd);
     const sections = [base, environmentNote(options.cwd)];
     // Docs-first / test-driven mandate (R7) — right after the persona, before
     // project context: it governs how the agent works, not what it knows.
-    if (mandate !== null) sections.push(mandate);
+    if (docsMandateText !== null) sections.push(docsMandateText);
+    // TDD mandate (spec tdd-mode) — right after docs mandate, before project context
+    if (tddMandateText !== null) sections.push(tddMandateText);
     if (context.text !== "") sections.push(`# Project context (AGENTS.md / CLAUDE.md)\n${context.text}`);
     if (memory !== "")
       sections.push(

@@ -902,6 +902,30 @@ test("docs.require non-array → ConfigError", async () => {
   expect(() => loadConfig(p)).toThrow(/docs\.require: expected a non-empty array/);
 });
 
+// ── TDD config (spec tdd-mode) ──────────────────────────────────────────
+
+test("tdd section parses: enabled true", async () => {
+  const p = await writeConfig("tdd-enabled.yaml", `${MINIMAL_GATES}tdd:\n  enabled: true\n`);
+  const c = loadConfig(p);
+  expect(c.tdd).toEqual({ enabled: true });
+});
+
+test("tdd section parses: enabled false", async () => {
+  const p = await writeConfig("tdd-disabled.yaml", `${MINIMAL_GATES}tdd:\n  enabled: false\n`);
+  const c = loadConfig(p);
+  expect(c.tdd).toEqual({ enabled: false });
+});
+
+test("tdd.enabled non-boolean → ConfigError", async () => {
+  const p = await writeConfig("tdd-enabled-bad.yaml", `${MINIMAL_GATES}tdd:\n  enabled: "yes"\n`);
+  expect(() => loadConfig(p)).toThrow(/tdd\.enabled: expected a boolean/);
+});
+
+test("tdd with unknown key → ConfigError (strict config: typos must not silently disable)", async () => {
+  const p = await writeConfig("tdd-unknown.yaml", `${MINIMAL_GATES}tdd:\n  enabled: true\n  bogus: "value"\n`);
+  expect(() => loadConfig(p)).toThrow(/tdd: unknown key "bogus"/);
+});
+
 test("unknown docs key → ConfigError (strict: typos must not silently disable enforcement)", async () => {
   const p = await writeConfig("docs-typo.yaml", `${MINIMAL_GATES}docs:\n  enbled: true\n`);
   expect(() => loadConfig(p)).toThrow(/docs: unknown key "enbled"/);

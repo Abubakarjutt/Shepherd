@@ -505,6 +505,13 @@ export interface DocsConfig {
   require: DocKind[];
 }
 
+/** `tdd` config section: whether TDD workflow enforcement is on. When enabled,
+ *  the agent is instructed to write tests BEFORE code, then write code to pass
+ *  those tests, and on test failure fix the code (never modify the tests). */
+export interface TddConfig {
+  enabled: boolean;
+}
+
 /**
  * Deterministic tool policy judged inside runAgentTurn AFTER PreToolUse hooks
  * (so a hook rewrite is judged on its final merged input/resource) and BEFORE
@@ -569,6 +576,10 @@ export interface ShepherdConfig {
    *  Hand-built configs may omit it (treated as not enabled); loadConfig
    *  always fills the defaults via defaultConfig(). */
   docs?: DocsConfig;
+  /** TDD workflow enforcement (spec tdd-mode): when enabled, the agent is
+   *  instructed to write tests BEFORE code, then write code to pass those
+   *  tests, and on test failure fix the code (never modify the tests). */
+  tdd?: TddConfig;
   permissions: PermissionRule[];
   autoMode?: AutoModeConfig;
   /** Interactive chat settings. */
