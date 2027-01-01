@@ -42,6 +42,9 @@ test("the long tasks leave no way to read but read_file", () => {
     for (const command of ["cat docs/r01.md", "grep -r x .", "python3 check.py"]) {
       expect(evaluatePermission(rules, "run_command", command).effect, `${id}: ${command}`).not.toBe("allow");
     }
+    for (const tool of ["glob", "find_code", "file_api"]) {
+      expect(evaluatePermission(rules, tool, "any").effect, `${id}: ${tool}`).not.toBe("allow");
+    }
   }
   for (const id of ["rule-book", "deep-audit", "complex-rules"]) {
     const rules = parsePermissionRules(permissions(id), id, { localStore: true });
