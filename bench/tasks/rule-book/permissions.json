@@ -74,5 +74,17 @@
   "action": "run_command",
   "resource": "git",
   "effect": "deny"
+ },
+ {
+  "action": "glob",
+  "effect": "deny"
+ },
+ {
+  "action": "find_code",
+  "effect": "deny"
+ },
+ {
+  "action": "file_api",
+  "effect": "deny"
  }
 ]
