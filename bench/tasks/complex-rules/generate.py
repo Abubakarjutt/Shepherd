@@ -1,11 +1,17 @@
 """30 pricing rules with dependencies, each wrong, each specified in its own long policy file; the verifier names one at a time."""
 import pathlib
+import random
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
 from filler import paragraphs  # noqa: E402
 
 RULES = 30
+# Fixed-seed irregular deep positions for the rule-in-force line. A learnable pattern (the old
+# +2-per-rule) lets the agent jump straight to one offset and read only a few lines, never forcing
+# trims; irregular positions make paging through chunks the only way to find each rule.
+_rule_rng = random.Random(20270101)
+RULE_POS = [55 + _rule_rng.randrange(40) for _ in range(RULES + 1)]
 
 
 def params(i: int) -> tuple[int, int, int]:
@@ -78,13 +84,14 @@ def main(into: str, solution: bool) -> None:
         code = (FIXED if solution else BROKEN)[kind].format(**words)
         (root / "rules" / f"r{i:02}.py").write_text(f'"""Rule r{i:02}: see docs/r{i:02}.md."""\n\n\ndef apply(amount, qty):\n    {code}\n')
         body = paragraphs(100 + i, 100)
+        pos = RULE_POS[i]
         if kind == 4:
             body.insert(3, f"Earlier wording, withdrawn: this rule once applied r{i - 1:02} first, then r{i - 2:02} to that result.")
-            body.insert(60 + i % 35, "Rule in force: " + TEXT[4].format(**words))
+            body.insert(pos, "Rule in force: " + TEXT[4].format(**words))
         else:
             old = {**words, "t": t + 2, "rate": rate + 3, "cap": cap + 70, "free": cap * 10 + 500, "fee": rate * 10 + 25}
             body.insert(3, "Earlier wording, withdrawn: " + TEXT[kind].format(**old))
-            body.insert(60 + i % 35, "Rule in force: " + TEXT[kind].format(**words))
+            body.insert(pos, "Rule in force: " + TEXT[kind].format(**words))
         (root / "docs" / f"r{i:02}.md").write_text(f"# Policy for rule r{i:02}\n\n" + "\n\n".join(body) + "\n")
         cases += [(f"r{i:02}", a, q, answer(i, a, q)) for a, q in samples(i)]
     (root / "verify.py").write_text(
