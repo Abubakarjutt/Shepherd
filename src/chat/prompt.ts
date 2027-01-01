@@ -5,7 +5,7 @@
  * before asserting, verify before claiming done, never game the checks.
  */
 
-import type { DocsConfig } from "../types";
+import type { DocsConfig, TddConfig } from "../types";
 
 export const CHAT_SYSTEM_PROMPT = `You are Shepherd, an interactive coding agent working inside a local repository. You help the user write, debug, refactor, and understand code.
 
@@ -80,5 +80,23 @@ export function docsMandate(docs: DocsConfig | undefined): string | null {
     `- Docs-first: before writing or changing code, write or update the docset — it must exist and be well-formed (every required heading present with content). Code writes are BLOCKED by policy while the docset is incomplete; writes under ${dir}/ are always allowed, so start there.`,
     `- Test-driven: for each change, state the observable completion criterion first and prove it with a command you can re-run (the project's tests or typecheck) before claiming done.`,
     `- Change spec: code changes are verified against a change spec — write one under .shepherd/specs/<id>.md for the work, and reference it at verification time (SHEPHERD_SPEC or a \`Spec: <id>\` line in the PR description; the task runner names this file from the goal and loads it automatically).`,
+  ].join("\n");
+}
+
+/**
+ * TDD mandate (spec tdd-mode): appended to the chat system prompt when TDD
+ * enforcement is enabled; null when it is not — the mandate drops entirely, so
+ * a TDD-off workspace keeps the plain persona/goal with no TDD language. The
+ * phrases "TDD" and "tests-first" are the pinned mandate markers (tests assert
+ * their presence / absence), so the wording below must keep them.
+ */
+export function tddMandate(tdd: TddConfig | undefined): string | null {
+  if (tdd === undefined || !tdd.enabled) return null;
+  return [
+    `# TDD workflow (enforced in this workspace)`,
+    `The TDD mandate is mandatory here:`,
+    `- Tests-first: write tests BEFORE writing code. Run the tests — they should fail initially (red phase).`,
+    `- Code to pass: write code to make the tests pass (green phase). Refactor if needed.`,
+    `- Fix code, not tests: when a test fails, fix the code — never modify the test to make it pass.`,
   ].join("\n");
 }

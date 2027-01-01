@@ -27,6 +27,7 @@ import type {
   RuntimeProbe,
   RuntimeReadyProbe,
   ShepherdConfig,
+  TddConfig,
 } from "../types";
 
 export const DEFAULT_CONFIG_PATH = ".shepherd.yaml";
@@ -59,6 +60,7 @@ const TOP_LEVEL_KEYS = new Set([
   "sandbox",
   "enforcement",
   "docs",
+  "tdd",
   "permissions",
   "autoMode",
   "chat",
@@ -99,6 +101,7 @@ const SANDBOX_KEYS = new Set(["mode", "image", "network", "timeoutMs"]);
 const FIXLOOP_KEYS = new Set(["enabled", "maxIterations", "loopWindow", "loopMaxRepeats", "tokenBudget", "wallClockTimeoutMs", "mutationProbe"]);
 const TASK_KEYS = new Set(["maxTurns", "tokenBudget", "wallClockTimeoutMs", "stallLimit", "verify"]);
 const DOCS_KEYS = new Set(["enabled", "dir", "require"]);
+const TDD_KEYS = new Set(["enabled"]);
 const FANOUT_KEYS = new Set(["perTurn"]);
 const PERMISSION_KEYS = new Set(["action", "resource", "effect", "local"]);
 const PROVIDER_KEYS = new Set(["apiKeyEnv", "baseUrl", "kind", "model", "contextWindow", "reasoningEffort"]);
@@ -845,6 +848,20 @@ export function validateConfig(raw: Record<string, unknown>, path = "<config>"):
       dc.require = validatedDocKinds(rec.require, `${path}:docs`);
     }
     config.docs = dc;
+  }
+
+  // tdd (test-driven development enforcement): enabled boolean
+  if (raw.tdd !== undefined) {
+    const rec = asMapping(raw.tdd, `${path}:tdd`);
+    assertKeys(rec, TDD_KEYS, `${path}:tdd`);
+    const tc = { ...(config.tdd as TddConfig) };
+    if (rec.enabled !== undefined) {
+      if (typeof rec.enabled !== "boolean") {
+        throw new ConfigError(`${path}:tdd.enabled: expected a boolean`);
+      }
+      tc.enabled = rec.enabled;
+    }
+    config.tdd = tc;
   }
 
   if (raw.autoMode !== undefined) {
