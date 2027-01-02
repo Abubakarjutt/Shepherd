@@ -85,7 +85,7 @@ const COMMAND_GATE_KEYS = new Set(["command", "timeoutMs"]);
 const ADVANCED_KEYS = new Set(["command", "timeoutMs", "kinds"]);
 const SECURITY_KEYS = new Set(["enabled", "sast", "audit", "allowlist"]);
 const COVERAGE_KEYS = new Set(["enabled", "command", "timeoutMs", "minOverall", "minDiff"]);
-const AIREVIEW_KEYS = new Set(["enabled", "criteria"]);
+const AIREVIEW_KEYS = new Set(["enabled", "criteria", "provider"]);
 const PROPERTYGEN_KEYS = new Set(["enabled", "maxProperties"]);
 const RUNTIME_KEYS = new Set(["enabled", "launch", "ready", "probes", "forbiddenLogPatterns", "timeoutMs", "readyTimeoutMs"]);
 const READY_HTTP_KEYS = new Set(["type", "url", "expectStatus", "timeoutMs"]);
@@ -675,9 +675,12 @@ export function validateConfig(raw: Record<string, unknown>, path = "<config>"):
       }
       const criteria =
         rec.criteria !== undefined ? reqStringArray(rec, "criteria", `${path}:gates.aiReview`) : undefined;
+      const provider =
+        rec.provider !== undefined ? reqString(rec, "provider", `${path}:gates.aiReview`) : undefined;
       config.gates.aiReview = {
         enabled: rec.enabled,
         ...(criteria !== undefined ? { criteria } : {}),
+        ...(provider !== undefined ? { provider } : {}),
       };
     }
 

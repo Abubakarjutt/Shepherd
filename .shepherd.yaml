@@ -23,10 +23,18 @@ gates:
   testProof:
     enabled: true
 
+  # G4 — hosted AI review in CI. aiReview resolves its own named provider (the
+  # selector below), so the local chat surface keeps its free Splash default.
+  aiReview:
+    enabled: true
+    provider: "anthropic"
+
 enforcement: report-only
 
-# Provider for the interactive chat surface (and fix loop / AI review if ever
-# enabled). Local Splash server — free, user-requested; no API key needed.
+# Provider for the interactive chat surface (and fix loop). Local Splash
+# server — free, user-requested; no API key needed. The anthropic entry is for
+# hosted AI review in CI; it carries an explicit model so the repo defaultModel
+# (a Splash id) never leaks into AnthropicProvider.
 providers:
   splash:
     kind: openai
@@ -36,5 +44,9 @@ providers:
     kind: openai
     baseUrl: "http://localhost:11434/v1"
     model: "gemma4:e4b"
+  anthropic:
+    kind: anthropic
+    apiKeyEnv: "ANTHROPIC_API_KEY"
+    model: "claude-opus-5-5"
 defaultProvider: splash
 defaultModel: "local/qwen4" # /model lists what each server has now

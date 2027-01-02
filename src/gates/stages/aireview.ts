@@ -18,7 +18,7 @@
 
 import type { Evidence, ShepherdConfig } from "../../types";
 import { diffText, type DiffTextResult } from "../diff";
-import { ProviderError, ProviderResolutionError, resolveProvider } from "../../providers";
+import { ProviderError, ProviderResolutionError, resolveProvider, resolveProviderEntry } from "../../providers";
 import type { Provider } from "../../providers";
 import type { Spec } from "../../specs/parser";
 
@@ -111,8 +111,10 @@ export async function aiReviewStage(opts: AiReviewStageOptions): Promise<Evidenc
   if (opts.provider !== undefined) {
     resolved = { name: opts.providerName ?? opts.provider.name, provider: opts.provider };
   } else {
+    const named = opts.config.gates.aiReview?.provider;
     try {
-      resolved = resolveProvider(opts.config);
+      resolved =
+        named !== undefined ? resolveProviderEntry(opts.config, named) : resolveProvider(opts.config);
     } catch (e) {
       if (e instanceof ProviderResolutionError) {
         // Transparent: the message says exactly what is missing (env var, etc).

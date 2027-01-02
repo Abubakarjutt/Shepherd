@@ -18,9 +18,12 @@
 #     The workflow itself never fails the job; blocking comes from branch
 #     protection on the shepherd-gate check (verdict fail → conclusion
 #     failure → merge blocked). This is the thesis: verification decides.
-#   - zero model spend — no aiReview or coverage gate is configured and the
-#     fix loop is report-only-skipped, so CI makes no provider API calls.
-#     No API key is exposed at the job level (none is needed).
+#   - model spend — aiReview is enabled on .shepherd.yaml with provider
+#     anthropic, so CI makes hosted provider API calls on gated PRs. The
+#     ANTHROPIC_API_KEY secret is exposed at the job level; the gate process
+#     reads it, while gate commands still run with --network none and never
+#     see the key. Without the secret the ai-review stage fails closed to
+#     needs-human, never to a silent pass.
 
 name: shepherd-gate
 
@@ -46,6 +49,10 @@ jobs:
       # then probes origin/main, whose diff against the pushed commit is empty
       # — those stages pass vacuously there.
       SHEPHERD_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      # Hosted AI review (aiReview provider anthropic). The gate process reads
+      # this key outside the sandbox; untrusted gate commands never see it.
+      # Without the secret the ai-review stage fails closed to needs-human.
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

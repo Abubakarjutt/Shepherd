@@ -17,11 +17,17 @@ import { ProviderError } from "../src/providers";
 import { MockProvider, mockMessage } from "./mockProvider";
 
 const TEST_KEY_ENV = "SHEPHERD_AIREVIEW_TEST_KEY";
+const TEST_KEY_DEFAULT = "SHEPHERD_AIREVIEW_TEST_KEY_DEFAULT";
+const TEST_KEY_NAMED = "SHEPHERD_AIREVIEW_TEST_KEY_NAMED";
 afterAll(() => {
   delete process.env[TEST_KEY_ENV];
+  delete process.env[TEST_KEY_DEFAULT];
+  delete process.env[TEST_KEY_NAMED];
 });
 afterEach(() => {
   delete process.env[TEST_KEY_ENV];
+  delete process.env[TEST_KEY_DEFAULT];
+  delete process.env[TEST_KEY_NAMED];
 });
 
 const tempDirs: string[] = [];
@@ -263,6 +269,51 @@ test("missing API-key env → error naming the env var (resolution fails before 
   const reason = JSON.stringify(ev.details?.reason);
   expect(reason).toContain("ai-review unavailable:");
   expect(reason).toContain(TEST_KEY_ENV);
+});
+
+test("named provider resolves via the selector — failure names the named entry's key, not the default's", async () => {
+  const { dir, baseSha } = await makeRepo();
+  const ev = await aiReviewStage({
+    config: baseConfig({
+      providers: {
+        // The default provider (splash) is a keyless local entry; its key env
+        // is only reachable under the mutant where the stage ignores the
+        // selector — the reason must never name it.
+        splash: {
+          kind: "openai",
+          baseUrl: "http://localhost:8001/v1",
+          model: "local/qwen4",
+          apiKeyEnv: TEST_KEY_DEFAULT,
+        },
+        anthropic: { apiKeyEnv: TEST_KEY_NAMED, model: "claude-opus-5-5" },
+      },
+      defaultProvider: "splash",
+      gates: { aiReview: { enabled: true, provider: "anthropic" } },
+    }),
+    cwd: dir,
+    baseRef: baseSha,
+  });
+  expect(ev.status).toBe("error");
+  const reason = JSON.stringify(ev.details?.reason);
+  expect(reason).toContain("ai-review unavailable:");
+  expect(reason).toContain(TEST_KEY_NAMED);
+  expect(reason).not.toContain(TEST_KEY_DEFAULT);
+});
+
+test("missing named provider → 'not present in providers'", async () => {
+  const { dir, baseSha } = await makeRepo();
+  const ev = await aiReviewStage({
+    config: baseConfig({
+      providers: { anthropic: { apiKeyEnv: TEST_KEY_NAMED, model: "claude-opus-5-5" } },
+      gates: { aiReview: { enabled: true, provider: "ghost" } },
+    }),
+    cwd: dir,
+    baseRef: baseSha,
+  });
+  expect(ev.status).toBe("error");
+  const reason = JSON.stringify(ev.details?.reason);
+  expect(reason).toContain("ai-review unavailable:");
+  expect(reason).toContain("not present in providers");
 });
 
 // ── Prompt building ───────────────────────────────────────────────────────
