@@ -5,7 +5,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { modelChoices } from "../src/chat/models";
-import { loadLocalModels, switchServer, type LocalModel, type ServerControl } from "../src/providers/localModels";
+import { loadLocalModels, switchServer, systemControl, type LocalModel, type ServerControl } from "../src/providers/localModels";
 
 const a: LocalModel = { model: "a", provider: "s", command: "run-a" };
 const b: LocalModel = { model: "b", provider: "s", command: "run-b" };
@@ -86,6 +86,13 @@ describe("switchServer", () => {
     expect((await switchServer(url, b, [a, b], m.control)).id).toBe("b");
     expect(m.calls).toEqual(["stop 7", "run-b"]);
   });
+});
+
+// A pid beyond any platform's pid_max is dead everywhere, so the probes'
+// negative path holds even where pgrep or ps is absent (the gate container).
+test("the real process probes report no children and no life for a pid that does not exist", () => {
+  expect(systemControl.children(99999999)).toEqual([]);
+  expect(systemControl.alive(99999999)).toBe(false);
 });
 
 test("launch commands come from the home config only", () => {
