@@ -31,6 +31,10 @@ export interface ServerControl {
   list(baseUrl: string): Promise<ServedModel[]>;
   /** The process listening on a local port, if any. */
   listener(port: number): number | undefined;
+  /** The direct children of a process — the engine a server spawns. */
+  children(pid: number): number[];
+  /** Whether a process id is still alive. */
+  alive(pid: number): boolean;
   stop(pid: number): void;
   /** Runs a command that outlives Shepherd; `failed` turns true if it exits. */
   start(command: string, log: string): { failed(): boolean };
@@ -43,9 +47,22 @@ const listenerPid = (port: number): number | undefined => {
   return Number.isInteger(pid) && pid > 0 ? pid : undefined;
 };
 
+const childPids = (pid: number): number[] => {
+  const found = spawnSync("pgrep", ["-P", String(pid)], { encoding: "utf8" });
+  const lines = (found.stdout ?? "").trim().split("\n");
+  return lines.filter(Boolean).map(Number).filter(Number.isInteger);
+};
+
+const pidAlive = (pid: number): boolean => {
+  const found = spawnSync("ps", ["-p", String(pid), "-o", "pid="], { encoding: "utf8" });
+  return Boolean(found.stdout?.trim());
+};
+
 export const systemControl: ServerControl = {
   list: (baseUrl) => listServedModels(baseUrl),
   listener: listenerPid,
+  children: childPids,
+  alive: pidAlive,
   stop: (pid) => process.kill(pid, "SIGINT"),
   start: (command, log) => {
     mkdirSync(join(log, ".."), { recursive: true });
@@ -69,7 +86,9 @@ const START_TRIES = 120;
 /**
  * Restarts the server at `baseUrl` with `target`. `declared` is every command
  * known for this provider. Throws with a plain reason; if the new model fails
- * to start, the one that was running is started again.
+ * to start, the one that was running is started again. Before launching, the
+ * engine children of the stopped server are waited for — they hold the memory
+ * budget the new engine needs — and that wait is best-effort.
  */
 export async function switchServer(
   baseUrl: string,
@@ -92,9 +111,14 @@ export async function switchServer(
     if (previous === undefined) {
       throw new Error(`port ${String(port)} is in use by a server Shepherd has no launch command for — stop it yourself`);
     }
+    const engines = control.children(pid);
     control.stop(pid);
     for (let i = 0; control.listener(port) !== undefined; i++) {
       if (i >= STOP_TRIES) throw new Error(`the server on port ${String(port)} did not stop`);
+      await control.sleep(1000);
+    }
+    for (let i = 0; engines.length > 0 && i < STOP_TRIES; i++) {
+      if (engines.every((p) => !control.alive(p))) break;
       await control.sleep(1000);
     }
   }
