@@ -184,6 +184,29 @@ test("unknown coverage/aiReview keys → ConfigError", () => {
   expect(() => validateConfig({ gates: { aiReview: { enabled: true, prompt: "x" } } })).toThrow(ConfigError);
 });
 
+test("aiReview provider parses and rejects non-string", async () => {
+  const p = await writeConfig(
+    "aireview-provider.yaml",
+    `gates:
+  aiReview:
+    enabled: true
+    provider: "anthropic"
+`,
+  );
+  const c = loadConfig(p);
+  expect(c.gates.aiReview?.provider).toBe("anthropic");
+  // Absent provider → undefined (backward compatible).
+  const none = await writeConfig("aireview-noprovider.yaml", "gates:\n  aiReview:\n    enabled: true\n");
+  expect(loadConfig(none).gates.aiReview?.provider).toBeUndefined();
+  // Non-string or empty → ConfigError naming the path.
+  expect(() =>
+    validateConfig({ gates: { aiReview: { enabled: true, provider: 42 } } }),
+  ).toThrow(/gates\.aiReview\.provider/);
+  expect(() =>
+    validateConfig({ gates: { aiReview: { enabled: true, provider: "" } } }),
+  ).toThrow(/gates\.aiReview\.provider/);
+});
+
 // ── A2: runtime gate config ─────────────────────────────────────────────
 
 test("runtime gate full shape validated", () => {

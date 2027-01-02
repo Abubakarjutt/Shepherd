@@ -547,7 +547,7 @@ export interface ShepherdConfig {
       /** Diff (changed-lines) coverage threshold, 0–100; requires lcov.info + a base ref. */
       minDiff?: number;
     };
-    aiReview?: { enabled: boolean; criteria?: string[] };
+    aiReview?: { enabled: boolean; criteria?: string[]; provider?: string };
     /** Opt-in: draft property-based tests for the change; never runs them. */
     propertyGeneration?: { enabled: boolean; maxProperties?: number };
     /** On unless `enabled: false`: holds changes that could weaken the tests. */
