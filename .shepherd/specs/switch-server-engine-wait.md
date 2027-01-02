@@ -10,7 +10,7 @@ switchServer stops the running model before launching the chosen one, but it wai
 - R2: After the listener is gone, switchServer waits — bounded, in the same 1-second steps as the stop loop — until every captured child pid is no longer alive (through a new `alive(pid)` control method), then launches the target. When the budget runs out it launches anyway: the engine wait is a mitigation, not a precondition, so a lingering engine cannot leave the machine with no server running.
 - R3: ServerControl gains `children(pid: number): number[]` and `alive(pid: number): boolean`; systemControl implements them with `pgrep -P` and `ps -p` on this machine.
 - R4: Existing behavior is unchanged: no stop and no wait when nothing runs or the target is already served; the listener-death wait and the restore-on-failure path stay as they are.
-- R5: Changes existing tests: `tests/local-models.test.ts` — the fake machine implements the two new control methods (its engine is released immediately by default, so existing tests keep their call order); two new tests cover the wait (launch happens only after the engine exits) and the best-effort path (launch happens when the engine never exits). No existing assertion changes.
+- R5: Changes existing tests: `tests/local-models.test.ts` — the fake machine implements the two new control methods (its engine is released immediately by default, so existing tests keep their call order); three new tests cover the wait (launch happens only after the engine exits), the best-effort path (launch happens when the engine never exits), and the real process probes (a nonexistent pid reports no children and no life — the mutants on the probe lines are proven). No existing assertion changes.
 - R6: Verification: `bun run test`, `bun run typecheck`, `bun run lint` pass with the new tests included.
 
 ## Out of scope
@@ -28,7 +28,7 @@ switchServer stops the running model before launching the chosen one, but it wai
 
 ## Acceptance checks
 
-- A1: `bun run test` passes with the two new engine-wait tests; the suite grows by two.
+- A1: `bun run test` passes with the three new tests; the suite grows by three.
 - A2: `bun run typecheck` (tsc --noEmit) passes — the new control methods are typed and the mock implements them.
 - A3: `bun run lint` passes.
 - A4: A machine whose engine lingers after the stop launches the target only after the engine exits; a machine whose engine never exits still launches (best-effort); the restore path is untouched.
